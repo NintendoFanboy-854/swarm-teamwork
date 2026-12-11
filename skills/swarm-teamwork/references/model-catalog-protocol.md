@@ -23,6 +23,8 @@ Schema for each entry in `model-catalog.json`:
       "vendor": "anthropic | google | openai | other | unknown",
       "reasoning_variant": "high | medium | low | thinking | default",
       "capability_tier": "deep_reasoning | strong_coding | balanced | fast_high_quota | unknown",
+      "cost_tier": "low | medium | high | premium | unknown",
+      "pricing_note": "e.g. OpenRouter/vendor per-1M token cost or quota burn note, or unknown",
       "last_verified": "YYYY-MM-DD",
       "confidence": "verified | partial | user_confirmed | unverified",
       "source_urls": [
@@ -58,28 +60,28 @@ Run this flow as the **first mandatory technical step in Phase 0** (before Phase
 3. **Zero web calls for cached models:** Never re-fetch from the web for any model that is already `user_confirmed` or has `last_verified <= 30 days` (even if `unverified`). If all candidate models are already covered by cache, skip web lookup completely.
 4. **Incremental web lookup only for unseen or expired models:** Only when genuinely unseen model IDs (not in `model-catalog.json`) or expired (`> 30 days`) non-`user_confirmed` entries appear and web search is permitted, run a focused read-only lookup (or short-lived `model-profiler` worker) for **only those delta IDs** and write the updated entries back to `model-catalog.json` immediately.
 5. **Strict three-tier source order:**
-   - **Tier 1 (Machine-readable registries):** Check public metadata feeds such as OpenRouter Models API (`https://openrouter.ai/api/v1/models`) or LiteLLM model metadata (`models.litellm.ai`) for context window, tool support, and basic positioning.
+   - **Tier 1 (Machine-readable registries):** Check public metadata feeds such as OpenRouter Models API (`https://openrouter.ai/api/v1/models`) or LiteLLM model metadata (`models.litellm.ai`) for context window, tool support, pricing (`cost_tier` and `pricing_note`), and basic positioning.
    - **Tier 2 (Official Model Cards and Prompting Guides):** Search official vendor pages for deep capability boundaries, known weaknesses, and prompting preferences:
      - Anthropic: `https://platform.claude.ai/docs/en/resources/model-cards` and `https://docs.anthropic.com/en/docs/build-with-claude/prompt-engineering/overview`
      - Google DeepMind: `https://deepmind.google/discover/model-cards/` and `https://ai.google.dev/gemini-api/docs/models/gemini`
      - OpenAI: `https://platform.openai.com/docs/models` and `https://platform.openai.com/docs/guides/prompt-engineering`
    - **Tier 3 (Independent benchmarks):** Optionally supplement with objective coding and latency benchmarks (for example Artificial Analysis) when official cards lack coding detail.
-6. **Honest handling of unreleased, private, or preview models:** If a live `swarm` model ID (such as an internal preview or codename) has no verifiable public model card, **do not guess or invent capabilities**. Write an entry with `"confidence": "unverified"`, `"capability_tier": "unknown"`, empty `source_urls`, and explicitly flag it for user confirmation.
-7. **Mandatory User Confirmation of Capabilities and Tiers (No Silent Lock-In):**
-   - Present a concise table of live models with quota showing `Model ID | Display Name / Variant | Live Quota | Capability Tier | Confidence | Suggested Roles`.
-   - Ask the user via `ask_question` to confirm or adjust the capability tiers and preferred reasoning variants (including the plain-language escape option per [communication-rules.md](./communication-rules.md)).
-   - Never silently finalize model capabilities, reasoning tiers, or role assignments without user confirmation, unless the user already supplied exact model IDs for every role in their opening prompt.
-   - Whenever the user confirms or corrects a model's tier (especially for `unverified` preview models), write that confirmation back to `~/.gemini/config/swarm-teamwork/model-catalog.json` with `"confidence": "user_confirmed"` and today's `last_verified` date so future runs reuse it cleanly.
+6. **Honest handling of unreleased, private, or preview models:** If a live `swarm` model ID (such as an internal preview or codename) has no verifiable public model card, **do not guess or invent capabilities or pricing**. Write an entry with `"confidence": "unverified"`, `"capability_tier": "unknown"`, `"cost_tier": "unknown"`, `"pricing_note": "unknown"`, empty `source_urls`, and explicitly flag it for user confirmation.
+7. **Mandatory User Confirmation of Capabilities, Cost Tiers, and Budget Posture (No Silent Lock-In):**
+   - Present a concise table of live models with quota showing `Model ID | Display Name / Variant | Live Quota | Capability Tier | Cost / Burn Tier | Confidence | Suggested Roles`.
+   - Ask the user via `ask_question` to confirm or adjust the capability and cost tiers, preferred reasoning variants, and the project's **cost posture** (`quality-first`, `balanced`, or `quota-saving`, plus the plain-language escape option per [communication-rules.md](./communication-rules.md)).
+   - Never silently finalize model capabilities, cost tiers, reasoning variants, or role assignments without user confirmation, unless the user already supplied exact model IDs for every role in their opening prompt.
+   - Whenever the user confirms or corrects a model's capability or cost tier (especially for `unverified` preview models), write that confirmation back to `~/.gemini/config/swarm-teamwork/model-catalog.json` with `"confidence": "user_confirmed"` and today's `last_verified` date so future runs reuse it cleanly.
 
-## 3. Role-to-Model Matching Rules
+## 3. Role-to-Model Matching Rules (Capability + Cost Efficiency)
 
-When proposing the Checkpoint 1 mapping table:
+When proposing the Checkpoint 1 mapping table, balance capability against token cost, turn count, and remaining quota according to the user's chosen cost posture:
 
-- **Program Lead / Orchestrator / Architecture**: Match models with strong multi-file reasoning, structured planning, and stable long-horizon tool adherence.
-- **Module Implementers**: Match strong coding models with healthy remaining quota for sustained edit-and-test turns.
-- **Independent Verifiers / Challengers / Final Auditor**: Prefer strong reasoning models; when two or more capable model families are available, recommend cross-model pairing (a different vendor/family from the implementer) to reduce shared blind spots.
-- **Read-Only Explorers / Profilers / Routine Docs**: Fast, high-quota models work well when deep synthesis is not needed.
-- **Fallback Pairing**: Every assigned role must pair with a live fallback model that currently has non-zero remaining quota (or AI-credit coverage).
+- **Program Lead / Orchestrator / Architecture / Hard Debugging**: Match `deep_reasoning` models with strong multi-file synthesis and planning stability. Even under a `quota-saving` posture, keep strong reasoning on architecture decisions and tricky root-cause debugging while keeping turn counts short.
+- **Module Implementers**: Match `strong_coding` models with healthy remaining quota and sensible `cost_tier` for sustained edit-and-test turns; avoid burning `premium` reasoning quota on mechanical or repetitive edits.
+- **Independent Verifiers / Challengers / Final Auditor**: Prefer strong reasoning models; when two or more capable model families are available, recommend cross-model pairing (a different vendor/family from the implementer) to reduce shared blind spots. Under `quota-saving`, reserve `premium` models for `final-auditor` and high-risk reviews while using `balanced` models for routine checks.
+- **Read-Only Explorers / Profilers / Routine Docs**: Use `low` or `medium` `cost_tier` (`fast_high_quota`) models so broad file scans and mechanical checks do not drain scarce high-tier quota.
+- **Fallback Pairing**: Every assigned role must pair with a live fallback model that currently has non-zero remaining quota (or AI-credit coverage), preferring a lower or comparable `cost_tier` fallback when quota is tight.
 
 ## 4. Vendor-Aware Brief Adaptation
 
