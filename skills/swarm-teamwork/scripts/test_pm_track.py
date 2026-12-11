@@ -101,6 +101,7 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertEqual(data["workers"], {})
         self.assertEqual(data["raid"], {})
         self.assertEqual(data["burnup_history"], [])
+        self.assertEqual(data["replan_log"], [])
 
     def test_subprocess_cli_execution(self) -> None:
         proc = subprocess.run(
@@ -1168,6 +1169,880 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertIn("independent verifier", err)
         self.assertIn("[worker]", err)
         self.assertIn("worker-name-exceeding-24-chars", err)
+
+    def complete_task(self, task_id: str, verifier: str = "crit-1") -> None:
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                task_id,
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "unit",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                task_id,
+                "--verifier",
+                verifier,
+                "--verdict",
+                "pass",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", task_id, "--status", "done")[0],
+            0,
+        )
+
+    def test_update_task_validation_and_replan_log(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Next")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "Closed", "--status", "closed")
+        self.run_cli("add-milestone", "--id", "M4", "--title", "Dropped", "--status", "dropped")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Base",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/base.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Service",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "src/service.py",
+            "--deps",
+            "T-01",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "RetireMe",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "src/old.py",
+        )
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-03",
+                "--status",
+                "cancelled",
+                "--reason",
+                "Not needed",
+            )[0],
+            0,
+        )
+
+        # Reject invalid milestone targets (missing, closed, dropped)
+        self.assertNotEqual(
+            self.run_cli("update-task", "--id", "T-02", "--milestone", "M99")[0], 0
+        )
+        self.assertNotEqual(
+            self.run_cli("update-task", "--id", "T-02", "--milestone", "M3")[0], 0
+        )
+        self.assertNotEqual(
+            self.run_cli("update-task", "--id", "T-02", "--milestone", "M4")[0], 0
+        )
+
+        # Reject missing dep, retired dep, self-dep, and cycle introduction
+        self.assertNotEqual(
+            self.run_cli("update-task", "--id", "T-02", "--deps", "T-99")[0], 0
+        )
+        code_ret_dep, _, err_ret_dep = self.run_cli(
+            "update-task", "--id", "T-02", "--deps", "T-03"
+        )
+        self.assertNotEqual(code_ret_dep, 0)
+        self.assertIn("retired", err_ret_dep.lower())
+        self.assertNotEqual(
+            self.run_cli("update-task", "--id", "T-02", "--deps", "T-02")[0], 0
+        )
+        code_cyc, _, err_cyc = self.run_cli(
+            "update-task", "--id", "T-01", "--deps", "T-02"
+        )
+        self.assertNotEqual(code_cyc, 0)
+        self.assertIn("cycle", err_cyc.lower())
+
+        # Reject file overlap with active task T-01, but allow taking retired T-03's file
+        code_ov, _, err_ov = self.run_cli(
+            "update-task", "--id", "T-02", "--files", "./src/base.py"
+        )
+        self.assertNotEqual(code_ov, 0)
+        self.assertIn("overlap", err_ov.lower())
+
+        # Reject invalid PERT ordering
+        self.assertNotEqual(
+            self.run_cli("update-task", "--id", "T-02", "--optimistic", "5", "--likely", "2")[0],
+            0,
+        )
+
+        # Valid update across fields (including claiming retired T-03's src/old.py)
+        code_ok, _, err_ok = self.run_cli(
+            "update-task",
+            "--id",
+            "T-02",
+            "--title",
+            "Service v2",
+            "--milestone",
+            "M2",
+            "--owner-worker",
+            "impl-4",
+            "--files",
+            "src/service.py,src/old.py",
+            "--deps",
+            "T-01",
+            "--optimistic",
+            "2",
+            "--likely",
+            "4",
+            "--pessimistic",
+            "8",
+            "--wave",
+            "future",
+            "--reason",
+            "Re-scoped for M2",
+        )
+        self.assertEqual(code_ok, 0, err_ok)
+        data = self.load_state()
+        t2 = data["tasks"]["T-02"]
+        self.assertEqual(t2["title"], "Service v2")
+        self.assertEqual(t2["milestone"], "M2")
+        self.assertEqual(t2["owner_worker"], "impl-4")
+        self.assertEqual(t2["files"], ["src/service.py", "src/old.py"])
+        self.assertEqual(t2["optimistic"], 2.0)
+        self.assertEqual(t2["likely"], 4.0)
+        self.assertEqual(t2["pessimistic"], 8.0)
+        self.assertEqual(t2["wave"], "future")
+
+        # Check replan_log entry
+        log_entry = data["replan_log"][-1]
+        self.assertEqual(log_entry["action"], "update-task")
+        self.assertEqual(log_entry["target"], "T-02")
+        self.assertEqual(log_entry["reason"], "Re-scoped for M2")
+        self.assertIn("title:", log_entry["detail"])
+        self.assertTrue(log_entry["timestamp"])
+
+        # Reject updating cancelled/superseded task and done task
+        self.assertNotEqual(
+            self.run_cli("update-task", "--id", "T-03", "--title", "Revived")[0], 0
+        )
+        self.complete_task("T-01")
+        code_done, _, err_done = self.run_cli(
+            "update-task", "--id", "T-01", "--title", "MutateDone"
+        )
+        self.assertNotEqual(code_done, 0)
+        self.assertIn("done", err_done.lower())
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_supersede_task_rewire_detach_guards_and_file_lock_release(self) -> None:
+        self.init_default(depth=1, wip_author=1, wip_review=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Legacy auth",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/auth.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "OAuth auth",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "src/oauth.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "API routes",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "src/routes.py",
+            "--deps",
+            "T-01,T-02",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-04",
+            "--milestone",
+            "M1",
+            "--title",
+            "Cycle target",
+            "--owner-worker",
+            "impl-4",
+            "--files",
+            "src/cycle.py",
+            "--deps",
+            "T-03",
+        )
+
+        # Put T-01 in_progress to test WIP release upon superseding
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")[0],
+            0,
+        )
+
+        # Reject invalid flag combos and bad --replaced-by
+        self.assertNotEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-01",
+                "--reason",
+                "bad",
+                "--rewire-deps",
+            )[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-01",
+                "--reason",
+                "bad",
+                "--replaced-by",
+                "T-02",
+                "--rewire-deps",
+                "--detach-deps",
+            )[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-01",
+                "--reason",
+                "bad",
+                "--replaced-by",
+                "T-99",
+            )[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-01",
+                "--reason",
+                "bad",
+                "--replaced-by",
+                "T-01",
+            )[0],
+            0,
+        )
+
+        # Must fail when downstream T-03 still depends on T-01 without rewire/detach
+        c_dep, _, err_dep = self.run_cli(
+            "supersede-task",
+            "--id",
+            "T-01",
+            "--replaced-by",
+            "T-02",
+            "--reason",
+            "Switching to OAuth",
+        )
+        self.assertNotEqual(c_dep, 0)
+        self.assertIn("T-03", err_dep)
+
+        # Rewiring T-01 -> T-04 would create cycle T-03 -> T-04 -> T-03; must fail
+        c_cyc, _, err_cyc = self.run_cli(
+            "supersede-task",
+            "--id",
+            "T-01",
+            "--replaced-by",
+            "T-04",
+            "--rewire-deps",
+            "--reason",
+            "Cycle test",
+        )
+        self.assertNotEqual(c_cyc, 0)
+        self.assertIn("cycle", err_cyc.lower())
+
+        # Rewire T-01 -> T-02 cleanly; T-03 deps deduplicate from [T-01, T-02] to [T-02]
+        c_ok, _, err_ok = self.run_cli(
+            "supersede-task",
+            "--id",
+            "T-01",
+            "--replaced-by",
+            "T-02",
+            "--rewire-deps",
+            "--reason",
+            "Switching to OAuth",
+        )
+        self.assertEqual(c_ok, 0, err_ok)
+        data = self.load_state()
+        self.assertEqual(data["tasks"]["T-01"]["status"], "superseded")
+        self.assertEqual(data["tasks"]["T-01"]["retired_reason"], "Switching to OAuth")
+        self.assertEqual(data["tasks"]["T-01"]["replaced_by"], "T-02")
+        self.assertEqual(data["tasks"]["T-03"]["deps"], ["T-02"])
+
+        # WIP slot freed (wip_author=1): T-02 can now enter in_progress
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-02", "--status", "in_progress")[0],
+            0,
+        )
+
+        # File lock on src/auth.py released: a new task T-05 can own src/auth.py and validate passes
+        self.assertEqual(
+            self.run_cli(
+                "add-task",
+                "--id",
+                "T-05",
+                "--milestone",
+                "M1",
+                "--title",
+                "New auth shim",
+                "--owner-worker",
+                "impl-5",
+                "--files",
+                "src/auth.py",
+                "--deps",
+                "T-04",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # Test --detach-deps with --status cancelled on T-04 (T-05 depends on T-04)
+        c_det, _, err_det = self.run_cli(
+            "supersede-task",
+            "--id",
+            "T-04",
+            "--status",
+            "cancelled",
+            "--detach-deps",
+            "--reason",
+            "Feature cut",
+        )
+        self.assertEqual(c_det, 0, err_det)
+        data2 = self.load_state()
+        self.assertEqual(data2["tasks"]["T-04"]["status"], "cancelled")
+        self.assertIsNone(data2["tasks"]["T-04"]["replaced_by"])
+        self.assertEqual(data2["tasks"]["T-05"]["deps"], [])
+
+        # Reject retiring a done task
+        self.complete_task("T-02")
+        c_done, _, err_done = self.run_cli(
+            "supersede-task",
+            "--id",
+            "T-02",
+            "--reason",
+            "Too late",
+        )
+        self.assertNotEqual(c_done, 0)
+        self.assertIn("done", err_done.lower())
+
+        # Reject using a retired task as --replaced-by
+        c_ret_rep, _, err_ret_rep = self.run_cli(
+            "supersede-task",
+            "--id",
+            "T-05",
+            "--replaced-by",
+            "T-01",
+            "--reason",
+            "Invalid target",
+        )
+        self.assertNotEqual(c_ret_rep, 0)
+        self.assertIn("retired", err_ret_rep.lower())
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_validate_dangling_dep_and_milestone_close_retired_exemption(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Done work",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/a.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Cancelled work",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "src/b.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "Active consumer",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "src/c.py",
+            "--deps",
+            "T-02",
+        )
+        self.complete_task("T-01")
+
+        # Tamper T-02 to superseded while T-03 still depends on it -> validate MUST fail
+        data = self.load_state()
+        data["tasks"]["T-02"]["status"] = "superseded"
+        self.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        v_code, _, v_err = self.run_cli("validate")
+        self.assertNotEqual(v_code, 0)
+        self.assertIn("[deps]", v_err)
+        self.assertIn("T-03", v_err)
+        self.assertIn("T-02", v_err)
+
+        # Retire T-03 too; now M1 has 1 done + 2 retired tasks -> close-milestone & validate pass
+        data["tasks"]["T-03"]["status"] = "cancelled"
+        self.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        c_ok, _, c_err = self.run_cli("close-milestone", "--id", "M1")
+        self.assertEqual(c_ok, 0, c_err)
+        v_ok, _, v_ok_err = self.run_cli("validate")
+        self.assertEqual(v_ok, 0, v_ok_err)
+
+        # If a closed milestone has a non-retired incomplete task, validate catches it
+        data = self.load_state()
+        data["tasks"]["T-03"]["status"] = "todo"
+        data["tasks"]["T-03"]["deps"] = []
+        self.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        v_inc, _, v_inc_err = self.run_cli("validate")
+        self.assertNotEqual(v_inc, 0)
+        self.assertIn("incomplete task", v_inc_err.lower())
+
+    def test_activate_milestone_and_deactivate_others(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Phase 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Phase 2")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "Closed", "--status", "closed")
+        self.run_cli("add-milestone", "--id", "M4", "--title", "Completed", "--status", "completed")
+        self.run_cli("add-milestone", "--id", "M5", "--title", "Dropped", "--status", "dropped")
+
+        # Reject activating closed, completed, or dropped milestones
+        for bad_ms in ("M3", "M4", "M5"):
+            self.assertNotEqual(
+                self.run_cli("activate-milestone", "--id", bad_ms)[0], 0
+            )
+
+        # Activate M2 with --deactivate-others
+        code, _, err = self.run_cli(
+            "activate-milestone",
+            "--id",
+            "M2",
+            "--deactivate-others",
+            "--reason",
+            "Pivot to Phase 2",
+        )
+        self.assertEqual(code, 0, err)
+        data = self.load_state()
+        self.assertTrue(data["milestones"]["M2"]["active"])
+        self.assertEqual(data["milestones"]["M2"]["status"], "active")
+        self.assertFalse(data["milestones"]["M1"]["active"])
+        self.assertNotIn(data["milestones"]["M1"]["status"], ("closed", "completed", "dropped"))
+        self.assertEqual(data["replan_log"][-1]["action"], "activate-milestone")
+        self.assertEqual(data["replan_log"][-1]["target"], "M2")
+        self.assertEqual(data["replan_log"][-1]["reason"], "Pivot to Phase 2")
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_drop_milestone_guards_and_detach_deps(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Optional", "--active")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "DoneMs", "--status", "closed")
+        self.run_cli("add-milestone", "--id", "M4", "--title", "HasDone")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-opt",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M2",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M2",
+            "--title",
+            "Optional feature",
+            "--owner-worker",
+            "impl-opt",
+            "--files",
+            "src/opt.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Core integration",
+            "--owner-worker",
+            "impl-core",
+            "--files",
+            "src/core.py",
+            "--deps",
+            "T-01",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M4",
+            "--title",
+            "Completed task",
+            "--owner-worker",
+            "impl-core",
+            "--files",
+            "src/done.py",
+        )
+        self.complete_task("T-03")
+
+        # Guard 1: cannot drop closed milestone
+        self.assertNotEqual(
+            self.run_cli("drop-milestone", "--id", "M3", "--reason", "test")[0], 0
+        )
+
+        # Guard 2: cannot drop milestone with a done task
+        c_done, _, err_done = self.run_cli(
+            "drop-milestone", "--id", "M4", "--reason", "cut"
+        )
+        self.assertNotEqual(c_done, 0)
+        self.assertIn("T-03", err_done)
+
+        # Guard 3: cannot drop milestone with active worker assigned
+        c_wrk, _, err_wrk = self.run_cli(
+            "drop-milestone", "--id", "M2", "--reason", "cut optional"
+        )
+        self.assertNotEqual(c_wrk, 0)
+        self.assertIn("impl-opt", err_wrk)
+
+        # Kill worker; now Guard 4 triggers because external T-02 depends on T-01
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-opt")[0], 0)
+        c_ext, _, err_ext = self.run_cli(
+            "drop-milestone", "--id", "M2", "--reason", "cut optional"
+        )
+        self.assertNotEqual(c_ext, 0)
+        self.assertIn("T-02", err_ext)
+
+        # Pass --detach-deps -> succeeds, cancels T-01, detaches T-02, drops M2
+        c_ok, _, err_ok = self.run_cli(
+            "drop-milestone",
+            "--id",
+            "M2",
+            "--reason",
+            "cut optional",
+            "--detach-deps",
+        )
+        self.assertEqual(c_ok, 0, err_ok)
+        data = self.load_state()
+        self.assertEqual(data["milestones"]["M2"]["status"], "dropped")
+        self.assertFalse(data["milestones"]["M2"]["active"])
+        self.assertEqual(data["milestones"]["M2"]["dropped_reason"], "cut optional")
+        self.assertEqual(data["tasks"]["T-01"]["status"], "cancelled")
+        self.assertIn("cut optional", data["tasks"]["T-01"]["retired_reason"])
+        self.assertEqual(data["tasks"]["T-02"]["deps"], [])
+        self.assertEqual(data["replan_log"][-1]["action"], "drop-milestone")
+        self.assertEqual(data["replan_log"][-1]["target"], "M2")
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_set_profile_and_legacy_file_without_replan_log(self) -> None:
+        self.init_default(depth=1)
+        # Simulate an older schedule.json missing replan_log
+        raw = self.load_state()
+        raw.pop("replan_log", None)
+        self.state_file.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+        self.assertEqual(self.run_cli("validate")[0], 0)
+        self.assertEqual(
+            self.run_cli("render", "--out", str(self.progress_file))[0], 0
+        )
+        self.assertIn("## 8. Plan Evolution Log", self.progress_file.read_text(encoding="utf-8"))
+
+        code, _, err = self.run_cli(
+            "set-profile",
+            "--profile",
+            "Exploratory Prototype",
+            "--reason",
+            "Requirements changed mid-flight",
+        )
+        self.assertEqual(code, 0, err)
+        data = self.load_state()
+        self.assertEqual(data["profile"], "Exploratory Prototype")
+        self.assertEqual(len(data["replan_log"]), 1)
+        entry = data["replan_log"][0]
+        self.assertEqual(entry["action"], "set-profile")
+        self.assertEqual(entry["target"], "project")
+        self.assertEqual(entry["detail"], "Contract-First V-Model -> Exploratory Prototype")
+        self.assertEqual(entry["reason"], "Requirements changed mid-flight")
+
+    def test_render_excludes_retired_tasks_and_includes_section_8(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Delivery", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Active core",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/core.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Superseded draft",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "src/draft.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "Cancelled extra",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "src/extra.py",
+        )
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-02",
+                "--status",
+                "superseded",
+                "--replaced-by",
+                "T-01",
+                "--reason",
+                "Consolidated into T-01",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-03",
+                "--status",
+                "cancelled",
+                "--reason",
+                "Out of scope",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "set-profile",
+                "--profile",
+                "Lean Iterative",
+                "--reason",
+                "Reduced scope",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-seq", "--seq", "42")[0], 0)
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # Verify burnup snapshot excludes retired tasks (1 active, 0 done)
+        snap = self.load_state()["burnup_history"][-1]
+        self.assertEqual(snap["total_tasks"], 1)
+        self.assertEqual(snap["done_tasks"], 0)
+
+        code, _, err = self.run_cli("render", "--out", str(self.progress_file))
+        self.assertEqual(code, 0, err)
+        md = self.progress_file.read_text(encoding="utf-8")
+
+        # Overview shows active completion (0/1) and retired count (2)
+        self.assertIn("`0/1` tasks at 100%", md)
+        self.assertIn("| Retired Tasks | `2`", md)
+
+        # Active CPM graph (Section 2) and Schedule (Section 3) exclude T-02 and T-03
+        sec2_start = md.index("## 2. Task Dependency Graph")
+        sec4_start = md.index("## 4. Scope vs Completion Burnup")
+        cpm_and_sched = md[sec2_start:sec4_start]
+        self.assertIn("T-01", cpm_and_sched)
+        self.assertNotIn("T-02", cpm_and_sched)
+        self.assertNotIn("T-03", cpm_and_sched)
+
+        # Section 8 renders Plan Evolution Log Markdown table
+        sec8_start = md.index("## 8. Plan Evolution Log")
+        sec8 = md[sec8_start:]
+        self.assertIn("| Timestamp | Action | Target | Change | Reason |", sec8)
+        self.assertIn("`supersede-task`", sec8)
+        self.assertIn("`T-02`", sec8)
+        self.assertIn("Consolidated into T-01", sec8)
+        self.assertIn("`set-profile`", sec8)
+        self.assertIn("Contract-First V-Model -> Lean Iterative", sec8)
+
+        # Forbidden prose/syntax checks still hold
+        self.assertNotIn("gantt", md.lower())
+        self.assertNotIn("\x21", md)
+        self.assertNotIn("\u2014", md)
+
+    def test_set_task_status_rejects_retired_and_add_task_rejects_closed_or_dropped_milestone(
+        self,
+    ) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Open", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Closed", "--status", "closed")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "Completed", "--status", "completed")
+        self.run_cli("add-milestone", "--id", "M4", "--title", "Dropped", "--status", "dropped")
+
+        # add-task rejects closed, completed, and dropped milestones
+        for bad_ms in ("M2", "M3", "M4"):
+            code, _, err = self.run_cli(
+                "add-task",
+                "--id",
+                f"T-{bad_ms}",
+                "--milestone",
+                bad_ms,
+                "--title",
+                "Disallowed",
+                "--owner-worker",
+                "impl-1",
+                "--files",
+                f"src/{bad_ms}.py",
+            )
+            self.assertNotEqual(code, 0)
+            self.assertIn(bad_ms, err)
+
+        # add-task succeeds on open milestone
+        self.assertEqual(
+            self.run_cli(
+                "add-task",
+                "--id",
+                "T-01",
+                "--milestone",
+                "M1",
+                "--title",
+                "Allowed",
+                "--owner-worker",
+                "impl-1",
+                "--files",
+                "src/ok.py",
+            )[0],
+            0,
+        )
+
+        # set-task-status rejects superseded and cancelled, directing caller to supersede-task
+        for retired_status in ("superseded", "cancelled"):
+            code, _, err = self.run_cli(
+                "set-task-status",
+                "--id",
+                "T-01",
+                "--status",
+                retired_status,
+            )
+            self.assertNotEqual(code, 0)
+            self.assertIn("supersede-task", err)
+
+        # Retire via supersede-task, then verify set-task-status cannot mutate a retired task
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-01",
+                "--status",
+                "cancelled",
+                "--reason",
+                "Removed",
+            )[0],
+            0,
+        )
+        code_revive, _, err_revive = self.run_cli(
+            "set-task-status",
+            "--id",
+            "T-01",
+            "--status",
+            "todo",
+        )
+        self.assertNotEqual(code_revive, 0)
+        self.assertIn("retired", err_revive.lower())
+        self.assertEqual(self.run_cli("validate")[0], 0)
 
 
 if __name__ == "__main__":

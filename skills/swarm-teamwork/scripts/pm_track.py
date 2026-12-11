@@ -24,14 +24,24 @@ from typing import Any
 SCHEMA_VERSION = 1
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 RESERVED_WORKER_NAMES = {"all", "coordinator"}
-VALID_TASK_STATUSES = ("todo", "in_progress", "in_review", "done", "blocked")
+VALID_TASK_STATUSES = (
+    "todo",
+    "in_progress",
+    "in_review",
+    "done",
+    "blocked",
+    "superseded",
+    "cancelled",
+)
+RETIRED_TASK_STATUSES = {"superseded", "cancelled"}
 VALID_WAVES = ("active", "future")
 VALID_WORKSPACES = ("inherit", "share", "branch")
 VALID_INTEGRITY_MODES = ("development", "demo", "benchmark")
 VALID_RAID_KINDS = ("risk", "assumption", "issue", "dependency")
 VALID_RAID_SEVERITIES = ("low", "medium", "high")
-VALID_MILESTONE_STATUSES = ("planned", "active", "closed", "completed")
+VALID_MILESTONE_STATUSES = ("planned", "active", "closed", "completed", "dropped")
 CLOSED_MILESTONE_STATUSES = {"closed", "completed"}
+DROPPED_MILESTONE_STATUSES = {"dropped"}
 EPSILON = 1e-9
 
 
@@ -90,6 +100,7 @@ def load_schedule(path: Path) -> dict[str, Any]:
         data = json.load(handle)
     if not isinstance(data, dict):
         raise ValueError(f"State file must contain a JSON object: {path}")
+    data.setdefault("replan_log", [])
     return data
 
 
@@ -237,6 +248,36 @@ def is_milestone_closed(milestone: dict[str, Any]) -> bool:
     return status in CLOSED_MILESTONE_STATUSES or bool(milestone.get("closed"))
 
 
+def is_milestone_dropped(milestone: dict[str, Any]) -> bool:
+    """Return True if a milestone is marked dropped."""
+    status = str(milestone.get("status", "")).lower()
+    return status in DROPPED_MILESTONE_STATUSES
+
+
+def is_task_retired(task: dict[str, Any]) -> bool:
+    """Return True if a task is superseded or cancelled."""
+    return task.get("status") in RETIRED_TASK_STATUSES
+
+
+def append_replan_log(
+    data: dict[str, Any],
+    action: str,
+    target: str,
+    detail: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Append a structured plan evolution entry to replan_log."""
+    entry = {
+        "timestamp": utc_now(),
+        "action": action,
+        "target": target,
+        "detail": detail,
+        "reason": reason,
+    }
+    data.setdefault("replan_log", []).append(entry)
+    return entry
+
+
 def validate_schedule(data: dict[str, Any]) -> list[str]:
     """Validate all schedule invariants and return a list of error strings."""
     errors: list[str] = []
@@ -245,30 +286,45 @@ def validate_schedule(data: dict[str, Any]) -> list[str]:
     workers: dict[str, Any] = data.get("workers", {})
     raid_items: dict[str, Any] = data.get("raid", {})
 
-    # (b) All task dependencies exist (and milestones exist)
+    dropped_milestones = {
+        mid for mid, m in milestones.items() if is_milestone_dropped(m)
+    }
+
+    # (b) All task dependencies exist (and milestones exist); non-retired tasks cannot depend on retired tasks
     for tid in sorted(tasks):
         task = tasks[tid]
         ms_id = task.get("milestone")
         if ms_id not in milestones:
             errors.append(f"[deps] Task '{tid}' references unknown milestone '{ms_id}'.")
+        task_retired = is_task_retired(task)
         for dep_id in task.get("deps", []):
             if dep_id not in tasks:
                 errors.append(f"[deps] Task '{tid}' depends on missing task '{dep_id}'.")
+            elif not task_retired and is_task_retired(tasks[dep_id]):
+                errors.append(
+                    f"[deps] Non-retired task '{tid}' depends on retired task '{dep_id}' "
+                    f"(status '{tasks[dep_id].get('status')}')."
+                )
 
-    # (a) DAG acyclicity via Kahn's algorithm
-    deps_map = {tid: list(tasks[tid].get("deps", [])) for tid in tasks}
-    _, cycle_nodes, blocked_nodes = detect_cycles_kahn(sorted(tasks), deps_map)
+    # (a) DAG acyclicity via Kahn's algorithm across non-retired tasks
+    non_retired_ids = sorted(tid for tid, t in tasks.items() if not is_task_retired(t))
+    non_retired_set = set(non_retired_ids)
+    deps_map = {
+        tid: [d for d in tasks[tid].get("deps", []) if d in non_retired_set]
+        for tid in non_retired_ids
+    }
+    _, cycle_nodes, blocked_nodes = detect_cycles_kahn(non_retired_ids, deps_map)
     if cycle_nodes:
         msg = f"[dag] Cycle detected involving tasks: {', '.join(cycle_nodes)}."
         if blocked_nodes:
             msg += f" Downstream blocked tasks: {', '.join(blocked_nodes)}."
         errors.append(msg)
 
-    # (c) Disjoint file ownership across all non-done tasks
+    # (c) Disjoint file ownership across all non-done, non-retired tasks
     file_owners: dict[str, list[str]] = {}
     for tid in sorted(tasks):
         task = tasks[tid]
-        if task.get("status") == "done":
+        if task.get("status") == "done" or is_task_retired(task):
             continue
         for raw_file in task.get("files", []):
             norm = normalize_path(str(raw_file))
@@ -282,14 +338,20 @@ def validate_schedule(data: dict[str, Any]) -> list[str]:
                 f"[ownership] Overlapping non-done ownership for '{norm_path}': {', '.join(owners)}."
             )
 
-    # (d) WIP counts
+    # (d) WIP counts (ignore retired tasks and dropped milestones)
     wip_author = int(data.get("wip_author", 3))
     wip_review = int(data.get("wip_review", 2))
     in_progress_tasks = sorted(
-        tid for tid, t in tasks.items() if t.get("status") == "in_progress"
+        tid
+        for tid, t in tasks.items()
+        if t.get("status") == "in_progress"
+        and t.get("milestone") not in dropped_milestones
     )
     in_review_tasks = sorted(
-        tid for tid, t in tasks.items() if t.get("status") == "in_review"
+        tid
+        for tid, t in tasks.items()
+        if t.get("status") == "in_review"
+        and t.get("milestone") not in dropped_milestones
     )
     if len(in_progress_tasks) > wip_author:
         errors.append(
@@ -309,10 +371,11 @@ def validate_schedule(data: dict[str, Any]) -> list[str]:
             for done_err in check_task_done_requirements(data, task):
                 errors.append(f"[binary-100] {done_err}")
 
-    # (f) No closed/completed milestone has open high-severity RAID items or active workers
+    # (f) No closed/completed milestone has open high-severity RAID items, incomplete non-retired tasks, or active workers
     closed_milestones = {
         mid for mid, m in milestones.items() if is_milestone_closed(m)
     }
+    inactive_milestones = closed_milestones | dropped_milestones
     for mid in sorted(closed_milestones):
         for rid in sorted(raid_items):
             item = raid_items[rid]
@@ -326,17 +389,33 @@ def validate_schedule(data: dict[str, Any]) -> list[str]:
                     f"{item.get('title', '')}."
                 )
 
+        # Incomplete non-retired tasks inside closed milestone
+        for tid in sorted(tasks):
+            t = tasks[tid]
+            if (
+                t.get("milestone") == mid
+                and t.get("status") != "done"
+                and not is_task_retired(t)
+            ):
+                errors.append(
+                    f"[milestone] Closed milestone '{mid}' has incomplete task '{tid}' "
+                    f"(status '{t.get('status')}')."
+                )
+
         # Active workers assigned to this closed milestone
         ms_task_owners = {
             t.get("owner_worker")
             for t in tasks.values()
-            if t.get("milestone") == mid and t.get("owner_worker")
+            if t.get("milestone") == mid
+            and not is_task_retired(t)
+            and t.get("owner_worker")
         }
         other_active_task_owners = {
             t.get("owner_worker")
             for t in tasks.values()
-            if t.get("milestone") not in closed_milestones
+            if t.get("milestone") not in inactive_milestones
             and t.get("status") != "done"
+            and not is_task_retired(t)
             and t.get("owner_worker")
         }
         for wname in sorted(workers):
@@ -535,26 +614,51 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     workers: dict[str, Any] = data.get("workers", {})
     raid_items: dict[str, Any] = data.get("raid", {})
     burnup_history: list[dict[str, Any]] = data.get("burnup_history", [])
+    replan_log: list[dict[str, Any]] = data.get("replan_log", [])
 
-    in_progress_count = sum(1 for t in tasks.values() if t.get("status") == "in_progress")
-    in_review_count = sum(1 for t in tasks.values() if t.get("status") == "in_review")
-    total_tasks = len(tasks)
-    done_tasks = sum(1 for t in tasks.values() if t.get("status") == "done")
+    dropped_milestones = {
+        mid for mid, m in milestones.items() if is_milestone_dropped(m)
+    }
+    active_tasks = {
+        tid: t for tid, t in tasks.items() if not is_task_retired(t)
+    }
+    retired_tasks_count = len(tasks) - len(active_tasks)
+
+    in_progress_count = sum(
+        1
+        for t in active_tasks.values()
+        if t.get("status") == "in_progress"
+        and t.get("milestone") not in dropped_milestones
+    )
+    in_review_count = sum(
+        1
+        for t in active_tasks.values()
+        if t.get("status") == "in_review"
+        and t.get("milestone") not in dropped_milestones
+    )
+    total_tasks = len(active_tasks)
+    done_tasks = sum(1 for t in active_tasks.values() if t.get("status") == "done")
 
     active_milestone_ids = [
         mid
         for mid in sorted(milestones)
-        if milestones[mid].get("active") and not is_milestone_closed(milestones[mid])
+        if milestones[mid].get("active")
+        and not is_milestone_closed(milestones[mid])
+        and not is_milestone_dropped(milestones[mid])
     ]
     if active_milestone_ids:
         scope_ids = sorted(
-            tid for tid, t in tasks.items() if t.get("milestone") in active_milestone_ids
+            tid for tid, t in active_tasks.items() if t.get("milestone") in active_milestone_ids
         )
         scope_label = ", ".join(
             f"{mid} ({milestones[mid].get('title', '')})" for mid in active_milestone_ids
         )
     else:
-        scope_ids = sorted(tasks.keys())
+        scope_ids = sorted(
+            tid
+            for tid, t in active_tasks.items()
+            if t.get("milestone") not in dropped_milestones
+        )
         scope_label = "All milestones (none marked active)"
 
     cpm_metrics, project_duration, critical_ids = compute_cpm(tasks, scope_ids)
@@ -582,6 +686,7 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         f"| WIP Status | Authoring `{in_progress_count}/{wip_author}` \\| Review `{in_review_count}/{wip_review}` |"
     )
     lines.append(f"| Overall Completion | `{done_tasks}/{total_tasks}` tasks at 100% |")
+    lines.append(f"| Retired Tasks | `{retired_tasks_count}` (superseded or cancelled) |")
     lines.append(f"| Active Milestone Scope | {escape_md_cell(scope_label)} |")
     lines.append(
         f"| Critical Path Duration (PERT) | `{project_duration:.2f} +/- {cp_sigma:.2f}` |"
@@ -796,6 +901,24 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         lines.extend(ledger_rows)
     lines.append("")
 
+    # 8. Plan evolution log
+    lines.append("## 8. Plan Evolution Log")
+    lines.append("")
+    if not replan_log:
+        lines.append("No plan changes recorded.")
+    else:
+        lines.append("| Timestamp | Action | Target | Change | Reason |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- |")
+        for entry in replan_log:
+            lines.append(
+                f"| `{escape_md_cell(str(entry.get('timestamp', '-')))}` "
+                f"| `{escape_md_cell(str(entry.get('action', '-')))}` "
+                f"| `{escape_md_cell(str(entry.get('target', '-')))}` "
+                f"| {escape_md_cell(str(entry.get('detail', '-')))} "
+                f"| {escape_md_cell(str(entry.get('reason', '-')))} |"
+            )
+    lines.append("")
+
     return "\n".join(lines)
 
 
@@ -820,6 +943,7 @@ def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
         "workers": {},
         "raid": {},
         "burnup_history": [],
+        "replan_log": [],
     }
     save_schedule(state_path, data)
     print(f"Initialized schedule at {state_path} for project '{args.project}'.")
@@ -833,7 +957,11 @@ def cmd_add_milestone(args: argparse.Namespace, state_path: Path) -> int:
         print(f"Error: Milestone '{args.id}' already exists.", file=sys.stderr)
         return 1
     status = args.status if args.status else ("active" if args.active else "planned")
-    active_flag = bool(args.active) if status not in CLOSED_MILESTONE_STATUSES else False
+    active_flag = (
+        bool(args.active)
+        if status not in CLOSED_MILESTONE_STATUSES and status not in DROPPED_MILESTONE_STATUSES
+        else False
+    )
     if status == "active":
         active_flag = True
     milestones[args.id] = {
@@ -853,6 +981,12 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
     if args.id not in milestones:
         print(f"Error: Milestone '{args.id}' not found.", file=sys.stderr)
         return 1
+    if is_milestone_dropped(milestones[args.id]):
+        print(
+            f"Error: Cannot close milestone '{args.id}' because it is already dropped.",
+            file=sys.stderr,
+        )
+        return 1
 
     blockers: list[str] = []
     for rid, item in sorted(data.get("raid", {}).items()):
@@ -864,10 +998,20 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
             blockers.append(f"open high-severity RAID '{rid}'")
 
     tasks = data.get("tasks", {})
+    for tid, t in sorted(tasks.items()):
+        if (
+            t.get("milestone") == args.id
+            and t.get("status") != "done"
+            and not is_task_retired(t)
+        ):
+            blockers.append(f"incomplete task '{tid}' ({t.get('status')})")
+
     ms_owners = {
         t.get("owner_worker")
         for t in tasks.values()
-        if t.get("milestone") == args.id and t.get("owner_worker")
+        if t.get("milestone") == args.id
+        and not is_task_retired(t)
+        and t.get("owner_worker")
     }
     for wname, worker in sorted(data.get("workers", {}).items()):
         if worker.get("status") == "active" and (
@@ -891,6 +1035,188 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
+def cmd_activate_milestone(args: argparse.Namespace, state_path: Path) -> int:
+    data = load_schedule(state_path)
+    milestones = data.get("milestones", {})
+    if args.id not in milestones:
+        print(f"Error: Milestone '{args.id}' not found.", file=sys.stderr)
+        return 1
+
+    ms = milestones[args.id]
+    if is_milestone_closed(ms) or is_milestone_dropped(ms):
+        print(
+            f"Error: Cannot activate milestone '{args.id}' because its status is '{ms.get('status')}'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    ms["active"] = True
+    ms["status"] = "active"
+
+    deactivated: list[str] = []
+    if args.deactivate_others:
+        for other_id, other_ms in sorted(milestones.items()):
+            if other_id == args.id:
+                continue
+            if is_milestone_closed(other_ms) or is_milestone_dropped(other_ms):
+                continue
+            if other_ms.get("active") or other_ms.get("status") == "active":
+                other_ms["active"] = False
+                if other_ms.get("status") == "active":
+                    other_ms["status"] = "planned"
+                deactivated.append(other_id)
+
+    detail = "active=True, status=active"
+    if deactivated:
+        detail += f"; deactivated {', '.join(deactivated)}"
+    reason = args.reason.strip() if args.reason and args.reason.strip() else "milestone activation"
+    append_replan_log(data, "activate-milestone", args.id, detail, reason)
+    save_schedule(state_path, data)
+    print(f"Activated milestone '{args.id}'.")
+    return 0
+
+
+def cmd_drop_milestone(args: argparse.Namespace, state_path: Path) -> int:
+    data = load_schedule(state_path)
+    milestones = data.get("milestones", {})
+    if args.id not in milestones:
+        print(f"Error: Milestone '{args.id}' not found.", file=sys.stderr)
+        return 1
+
+    reason = args.reason.strip()
+    if not reason:
+        print("Error: --reason must be non-empty.", file=sys.stderr)
+        return 1
+
+    ms = milestones[args.id]
+    if is_milestone_closed(ms):
+        print(
+            f"Error: Cannot drop milestone '{args.id}' because it is already closed/completed "
+            f"(status '{ms.get('status')}').",
+            file=sys.stderr,
+        )
+        return 1
+    if is_milestone_dropped(ms):
+        print(f"Error: Milestone '{args.id}' is already dropped.", file=sys.stderr)
+        return 1
+
+    tasks = data.get("tasks", {})
+    done_in_ms = sorted(
+        tid
+        for tid, t in tasks.items()
+        if t.get("milestone") == args.id and t.get("status") == "done"
+    )
+    if done_in_ms:
+        print(
+            f"Error: Cannot drop milestone '{args.id}' because it contains done tasks: "
+            f"{', '.join(done_in_ms)}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    ms_non_retired_tasks = {
+        tid: t
+        for tid, t in tasks.items()
+        if t.get("milestone") == args.id and not is_task_retired(t)
+    }
+    ms_non_retired_ids = set(ms_non_retired_tasks.keys())
+
+    inactive_other_milestones = {
+        mid
+        for mid, m in milestones.items()
+        if mid == args.id or is_milestone_closed(m) or is_milestone_dropped(m)
+    }
+    ms_owners = {
+        t.get("owner_worker")
+        for t in ms_non_retired_tasks.values()
+        if t.get("owner_worker")
+    }
+    ms_in_flight_owners = {
+        t.get("owner_worker")
+        for t in ms_non_retired_tasks.values()
+        if t.get("status") in ("in_progress", "in_review") and t.get("owner_worker")
+    }
+    other_active_task_owners = {
+        t.get("owner_worker")
+        for t in tasks.values()
+        if t.get("milestone") not in inactive_other_milestones
+        and t.get("status") != "done"
+        and not is_task_retired(t)
+        and t.get("owner_worker")
+    }
+
+    active_workers = sorted(
+        wname
+        for wname, w in data.get("workers", {}).items()
+        if w.get("status") == "active"
+        and (
+            w.get("milestone") == args.id
+            or wname in ms_in_flight_owners
+            or (
+                w.get("milestone") is None
+                and wname in ms_owners
+                and wname not in other_active_task_owners
+            )
+        )
+    )
+    if active_workers:
+        print(
+            f"Error: Cannot drop milestone '{args.id}' while active workers are assigned: "
+            f"{', '.join(active_workers)}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    external_dependents: dict[str, list[str]] = {}
+    for tid, t in sorted(tasks.items()):
+        if tid in ms_non_retired_ids or is_task_retired(t):
+            continue
+        hit_deps = [d for d in t.get("deps", []) if d in ms_non_retired_ids]
+        if hit_deps:
+            external_dependents[tid] = hit_deps
+
+    if external_dependents and not args.detach_deps:
+        details = ", ".join(
+            f"{tid} (depends on {', '.join(deps)})"
+            for tid, deps in external_dependents.items()
+        )
+        print(
+            f"Error: Cannot drop milestone '{args.id}' because external non-retired tasks "
+            f"depend on its tasks: {details}. Pass --detach-deps to detach them.",
+            file=sys.stderr,
+        )
+        return 1
+
+    now = utc_now()
+    if external_dependents and args.detach_deps:
+        for tid in external_dependents:
+            tasks[tid]["deps"] = [
+                d for d in tasks[tid].get("deps", []) if d not in ms_non_retired_ids
+            ]
+            tasks[tid]["updated_at"] = now
+
+    cancelled_ids = sorted(ms_non_retired_ids)
+    for tid in cancelled_ids:
+        tasks[tid]["status"] = "cancelled"
+        tasks[tid]["retired_reason"] = f"Milestone '{args.id}' dropped: {reason}"
+        tasks[tid].setdefault("replaced_by", None)
+        tasks[tid]["updated_at"] = now
+
+    ms["active"] = False
+    ms["status"] = "dropped"
+    ms["dropped_reason"] = reason
+
+    detail_parts = ["status -> dropped"]
+    if cancelled_ids:
+        detail_parts.append(f"cancelled tasks: {', '.join(cancelled_ids)}")
+    if external_dependents:
+        detail_parts.append(f"detached deps on: {', '.join(sorted(external_dependents))}")
+    append_replan_log(data, "drop-milestone", args.id, "; ".join(detail_parts), reason)
+    save_schedule(state_path, data)
+    print(f"Dropped milestone '{args.id}' ({len(cancelled_ids)} task(s) cancelled).")
+    return 0
+
+
 def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
     data = load_schedule(state_path)
     milestones = data.get("milestones", {})
@@ -900,6 +1226,14 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
         return 1
     if args.milestone not in milestones:
         print(f"Error: Milestone '{args.milestone}' does not exist.", file=sys.stderr)
+        return 1
+    target_ms = milestones[args.milestone]
+    if is_milestone_closed(target_ms) or is_milestone_dropped(target_ms):
+        print(
+            f"Error: Cannot add task '{args.id}' to milestone '{args.milestone}' "
+            f"because its status is '{target_ms.get('status')}'.",
+            file=sys.stderr,
+        )
         return 1
     if args.optimistic < 0 or args.likely < 0 or args.pessimistic < 0:
         print("Error: PERT estimates must be non-negative.", file=sys.stderr)
@@ -949,6 +1283,22 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
     current_status = task.get("status", "todo")
     new_status = args.status
 
+    if new_status in RETIRED_TASK_STATUSES:
+        print(
+            f"Error: Cannot set status '{new_status}' via set-task-status. "
+            "Use 'supersede-task' so dependency checks and replan_log are enforced.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if is_task_retired(task):
+        print(
+            f"Error: Cannot change status of retired task '{args.id}' "
+            f"(status '{current_status}').",
+            file=sys.stderr,
+        )
+        return 1
+
     if new_status == "in_progress" and current_status != "in_progress":
         wip_author = int(data.get("wip_author", 3))
         active_count = sum(1 for t in tasks.values() if t.get("status") == "in_progress")
@@ -985,6 +1335,328 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
     task["updated_at"] = utc_now()
     save_schedule(state_path, data)
     print(f"Task '{args.id}' status set to '{new_status}'.")
+    return 0
+
+
+def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
+    data = load_schedule(state_path)
+    milestones = data.get("milestones", {})
+    tasks = data.get("tasks", {})
+    if args.id not in tasks:
+        print(f"Error: Task '{args.id}' not found.", file=sys.stderr)
+        return 1
+
+    task = tasks[args.id]
+    current_status = task.get("status", "todo")
+    if current_status == "done" or is_task_retired(task):
+        print(
+            f"Error: Cannot update task '{args.id}' because its status is '{current_status}'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.title is not None and not args.title.strip():
+        print("Error: --title must be non-empty.", file=sys.stderr)
+        return 1
+    if args.owner_worker is not None and not args.owner_worker.strip():
+        print("Error: --owner-worker must be non-empty.", file=sys.stderr)
+        return 1
+
+    new_milestone = args.milestone if args.milestone is not None else task.get("milestone")
+    if args.milestone is not None:
+        if new_milestone not in milestones:
+            print(f"Error: Milestone '{new_milestone}' does not exist.", file=sys.stderr)
+            return 1
+        target_ms = milestones[new_milestone]
+        if is_milestone_closed(target_ms) or is_milestone_dropped(target_ms):
+            print(
+                f"Error: Cannot move task '{args.id}' to milestone '{new_milestone}' "
+                f"(status '{target_ms.get('status')}').",
+                file=sys.stderr,
+            )
+            return 1
+
+    new_opt = float(args.optimistic) if args.optimistic is not None else float(task.get("optimistic", 1.0))
+    new_likely = float(args.likely) if args.likely is not None else float(task.get("likely", 2.0))
+    new_pess = float(args.pessimistic) if args.pessimistic is not None else float(task.get("pessimistic", 3.0))
+    if any(v is not None for v in (args.optimistic, args.likely, args.pessimistic)):
+        if new_opt < 0 or new_likely < 0 or new_pess < 0:
+            print("Error: PERT estimates must be non-negative.", file=sys.stderr)
+            return 1
+        if not (new_opt <= new_likely <= new_pess):
+            print(
+                "Error: PERT estimates must satisfy optimistic <= likely <= pessimistic.",
+                file=sys.stderr,
+            )
+            return 1
+
+    new_deps = (
+        parse_csv_list(args.deps, normalize_paths=False)
+        if args.deps is not None
+        else list(task.get("deps", []))
+    )
+    if args.deps is not None:
+        if args.id in new_deps:
+            print(f"Error: Task '{args.id}' cannot depend on itself.", file=sys.stderr)
+            return 1
+        for dep_id in new_deps:
+            if dep_id not in tasks:
+                print(
+                    f"Error: Dependency task '{dep_id}' does not exist.",
+                    file=sys.stderr,
+                )
+                return 1
+            if is_task_retired(tasks[dep_id]):
+                print(
+                    f"Error: Cannot depend on retired task '{dep_id}' "
+                    f"(status '{tasks[dep_id].get('status')}').",
+                    file=sys.stderr,
+                )
+                return 1
+
+        non_retired_ids = sorted(tid for tid, t in tasks.items() if not is_task_retired(t))
+        non_retired_set = set(non_retired_ids)
+        candidate_deps_map = {
+            tid: (
+                [d for d in new_deps if d in non_retired_set]
+                if tid == args.id
+                else [d for d in tasks[tid].get("deps", []) if d in non_retired_set]
+            )
+            for tid in non_retired_ids
+        }
+        _, cycle_nodes, _ = detect_cycles_kahn(non_retired_ids, candidate_deps_map)
+        if cycle_nodes:
+            print(
+                f"Error: Updating dependencies on '{args.id}' introduces a DAG cycle "
+                f"involving: {', '.join(cycle_nodes)}.",
+                file=sys.stderr,
+            )
+            return 1
+
+    new_files = (
+        parse_csv_list(args.files, normalize_paths=True)
+        if args.files is not None
+        else list(task.get("files", []))
+    )
+    if args.files is not None:
+        other_file_owners: dict[str, list[str]] = {}
+        for tid, other in sorted(tasks.items()):
+            if tid == args.id:
+                continue
+            if other.get("status") == "done" or is_task_retired(other):
+                continue
+            for raw_file in other.get("files", []):
+                norm = normalize_path(str(raw_file))
+                if norm:
+                    other_file_owners.setdefault(norm, []).append(tid)
+        overlaps = [
+            f"'{path_str}' (owned by {', '.join(other_file_owners[path_str])})"
+            for path_str in new_files
+            if path_str in other_file_owners
+        ]
+        if overlaps:
+            print(
+                f"Error: File ownership overlap for task '{args.id}': {'; '.join(overlaps)}.",
+                file=sys.stderr,
+            )
+            return 1
+
+    changes: list[str] = []
+    if args.title is not None and args.title != task.get("title"):
+        changes.append(f"title: {task.get('title')} -> {args.title}")
+        task["title"] = args.title
+    if args.milestone is not None and new_milestone != task.get("milestone"):
+        changes.append(f"milestone: {task.get('milestone')} -> {new_milestone}")
+        task["milestone"] = new_milestone
+    if args.owner_worker is not None and args.owner_worker != task.get("owner_worker"):
+        changes.append(f"owner_worker: {task.get('owner_worker')} -> {args.owner_worker}")
+        task["owner_worker"] = args.owner_worker
+    if args.files is not None and new_files != task.get("files", []):
+        changes.append(f"files: {task.get('files', [])} -> {new_files}")
+        task["files"] = new_files
+    if args.deps is not None and new_deps != task.get("deps", []):
+        changes.append(f"deps: {task.get('deps', [])} -> {new_deps}")
+        task["deps"] = new_deps
+    if args.optimistic is not None and new_opt != float(task.get("optimistic", 1.0)):
+        changes.append(f"optimistic: {task.get('optimistic')} -> {new_opt}")
+        task["optimistic"] = new_opt
+    if args.likely is not None and new_likely != float(task.get("likely", 2.0)):
+        changes.append(f"likely: {task.get('likely')} -> {new_likely}")
+        task["likely"] = new_likely
+    if args.pessimistic is not None and new_pess != float(task.get("pessimistic", 3.0)):
+        changes.append(f"pessimistic: {task.get('pessimistic')} -> {new_pess}")
+        task["pessimistic"] = new_pess
+    if args.wave is not None and args.wave != task.get("wave"):
+        changes.append(f"wave: {task.get('wave')} -> {args.wave}")
+        task["wave"] = args.wave
+
+    task["updated_at"] = utc_now()
+    detail = "; ".join(changes) if changes else "no field changes"
+    reason = args.reason.strip() if args.reason and args.reason.strip() else "plan update"
+    append_replan_log(data, "update-task", args.id, detail, reason)
+    save_schedule(state_path, data)
+    print(f"Updated task '{args.id}': {detail}.")
+    return 0
+
+
+def cmd_supersede_task(args: argparse.Namespace, state_path: Path) -> int:
+    data = load_schedule(state_path)
+    tasks = data.get("tasks", {})
+    if args.id not in tasks:
+        print(f"Error: Task '{args.id}' not found.", file=sys.stderr)
+        return 1
+
+    reason = args.reason.strip()
+    if not reason:
+        print("Error: --reason must be non-empty.", file=sys.stderr)
+        return 1
+
+    task = tasks[args.id]
+    current_status = task.get("status", "todo")
+    if current_status == "done":
+        print(
+            f"Error: Cannot retire task '{args.id}' because it is already 'done'.",
+            file=sys.stderr,
+        )
+        return 1
+    if is_task_retired(task):
+        print(
+            f"Error: Task '{args.id}' is already retired (status '{current_status}').",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.rewire_deps and args.detach_deps:
+        print(
+            "Error: --rewire-deps and --detach-deps cannot be used together.",
+            file=sys.stderr,
+        )
+        return 1
+    if args.rewire_deps and not args.replaced_by:
+        print(
+            "Error: --rewire-deps requires --replaced-by.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.replaced_by is not None:
+        if args.replaced_by == args.id:
+            print(
+                f"Error: Task '{args.id}' cannot be replaced by itself.",
+                file=sys.stderr,
+            )
+            return 1
+        if args.replaced_by not in tasks:
+            print(
+                f"Error: Replacement task '{args.replaced_by}' does not exist.",
+                file=sys.stderr,
+            )
+            return 1
+        if is_task_retired(tasks[args.replaced_by]):
+            print(
+                f"Error: Replacement task '{args.replaced_by}' is retired "
+                f"(status '{tasks[args.replaced_by].get('status')}').",
+                file=sys.stderr,
+            )
+            return 1
+
+    downstream = sorted(
+        tid
+        for tid, t in tasks.items()
+        if tid != args.id
+        and not is_task_retired(t)
+        and args.id in t.get("deps", [])
+    )
+
+    rewired_map: dict[str, list[str]] = {}
+    if args.rewire_deps and args.replaced_by:
+        for tid in downstream:
+            new_dep_list: list[str] = []
+            seen: set[str] = set()
+            for d in tasks[tid].get("deps", []):
+                mapped = args.replaced_by if d == args.id else d
+                if mapped not in seen:
+                    seen.add(mapped)
+                    new_dep_list.append(mapped)
+            rewired_map[tid] = new_dep_list
+
+        remaining_ids = sorted(
+            tid for tid, t in tasks.items() if tid != args.id and not is_task_retired(t)
+        )
+        remaining_set = set(remaining_ids)
+        candidate_deps_map = {
+            tid: [
+                d
+                for d in (rewired_map[tid] if tid in rewired_map else tasks[tid].get("deps", []))
+                if d in remaining_set
+            ]
+            for tid in remaining_ids
+        }
+        _, cycle_nodes, _ = detect_cycles_kahn(remaining_ids, candidate_deps_map)
+        if cycle_nodes:
+            print(
+                f"Error: Rewiring dependencies from '{args.id}' to '{args.replaced_by}' "
+                f"introduces a DAG cycle involving: {', '.join(cycle_nodes)}.",
+                file=sys.stderr,
+            )
+            return 1
+    elif args.detach_deps:
+        for tid in downstream:
+            rewired_map[tid] = [d for d in tasks[tid].get("deps", []) if d != args.id]
+    elif downstream:
+        print(
+            f"Error: Cannot retire task '{args.id}' because non-retired downstream task(s) "
+            f"depend on it: {', '.join(downstream)}. Pass --rewire-deps with --replaced-by, "
+            "or pass --detach-deps.",
+            file=sys.stderr,
+        )
+        return 1
+
+    now = utc_now()
+    for tid, updated_deps in rewired_map.items():
+        tasks[tid]["deps"] = updated_deps
+        tasks[tid]["updated_at"] = now
+
+    task["status"] = args.status
+    task["retired_reason"] = reason
+    task["replaced_by"] = args.replaced_by
+    task["updated_at"] = now
+
+    detail_parts = [f"status -> {args.status}"]
+    if args.replaced_by:
+        detail_parts.append(f"replaced_by={args.replaced_by}")
+    if downstream and args.rewire_deps:
+        detail_parts.append(f"rewired deps on {', '.join(downstream)}")
+    elif downstream and args.detach_deps:
+        detail_parts.append(f"detached deps on {', '.join(downstream)}")
+    append_replan_log(data, "supersede-task", args.id, "; ".join(detail_parts), reason)
+    save_schedule(state_path, data)
+    print(f"Marked task '{args.id}' as '{args.status}'.")
+    return 0
+
+
+def cmd_set_profile(args: argparse.Namespace, state_path: Path) -> int:
+    data = load_schedule(state_path)
+    new_profile = args.profile.strip()
+    reason = args.reason.strip()
+    if not new_profile:
+        print("Error: --profile must be non-empty.", file=sys.stderr)
+        return 1
+    if not reason:
+        print("Error: --reason must be non-empty.", file=sys.stderr)
+        return 1
+
+    old_profile = str(data.get("profile", ""))
+    data["profile"] = new_profile
+    append_replan_log(
+        data,
+        "set-profile",
+        "project",
+        f"{old_profile} -> {new_profile}",
+        reason,
+    )
+    save_schedule(state_path, data)
+    print(f"Updated project profile: '{old_profile}' -> '{new_profile}'.")
     return 0
 
 
@@ -1242,11 +1914,12 @@ def cmd_set_seq(args: argparse.Namespace, state_path: Path) -> int:
     data = load_schedule(state_path)
     data["last_milestone_seq"] = int(args.seq)
     tasks = data.get("tasks", {})
+    active_tasks = [t for t in tasks.values() if not is_task_retired(t)]
     snapshot = {
         "seq": int(args.seq),
         "timestamp": utc_now(),
-        "total_tasks": len(tasks),
-        "done_tasks": sum(1 for t in tasks.values() if t.get("status") == "done"),
+        "total_tasks": len(active_tasks),
+        "done_tasks": sum(1 for t in active_tasks if t.get("status") == "done"),
     }
     data.setdefault("burnup_history", []).append(snapshot)
     save_schedule(state_path, data)
@@ -1335,6 +2008,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_cms.add_argument("--force", action="store_true", help="Force close even with open high RAID or active workers.")
     p_cms.set_defaults(handler=cmd_close_milestone)
 
+    p_ams = sub.add_parser("activate-milestone", parents=[file_parent], help="Activate an open milestone.")
+    p_ams.add_argument("--id", required=True, help="Milestone ID to activate.")
+    p_ams.add_argument(
+        "--deactivate-others",
+        action="store_true",
+        help="Deactivate other open milestones without closing them.",
+    )
+    p_ams.add_argument("--reason", default="milestone activation", help="Reason for activation.")
+    p_ams.set_defaults(handler=cmd_activate_milestone)
+
+    p_dms = sub.add_parser("drop-milestone", parents=[file_parent], help="Drop an open milestone and cancel its remaining tasks.")
+    p_dms.add_argument("--id", required=True, help="Milestone ID to drop.")
+    p_dms.add_argument("--reason", required=True, help="Reason for dropping the milestone.")
+    p_dms.add_argument(
+        "--detach-deps",
+        action="store_true",
+        help="Remove dependencies on cancelled milestone tasks from external non-retired tasks.",
+    )
+    p_dms.set_defaults(handler=cmd_drop_milestone)
+
     p_task = sub.add_parser("add-task", parents=[file_parent], help="Add a task.")
     p_task.add_argument("--id", required=True, help="Task ID (for example T-01).")
     p_task.add_argument("--milestone", required=True, help="Milestone ID.")
@@ -1348,9 +2041,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_task.add_argument("--wave", choices=VALID_WAVES, default="active", help="Planning wave (active or future).")
     p_task.set_defaults(handler=cmd_add_task)
 
+    p_utask = sub.add_parser("update-task", parents=[file_parent], help="Update fields of an active non-done task.")
+    p_utask.add_argument("--id", required=True, help="Task ID.")
+    p_utask.add_argument("--title", default=None, help="New task title.")
+    p_utask.add_argument("--milestone", default=None, help="New milestone ID.")
+    p_utask.add_argument("--owner-worker", default=None, help="New owning worker name.")
+    p_utask.add_argument("--files", default=None, help="Comma-separated relative file paths (replaces existing list).")
+    p_utask.add_argument("--deps", default=None, help="Comma-separated dependency task IDs (replaces existing list).")
+    p_utask.add_argument("--optimistic", type=float, default=None, help="New PERT optimistic duration (O).")
+    p_utask.add_argument("--likely", type=float, default=None, help="New PERT most likely duration (M).")
+    p_utask.add_argument("--pessimistic", type=float, default=None, help="New PERT pessimistic duration (P).")
+    p_utask.add_argument("--wave", choices=VALID_WAVES, default=None, help="New planning wave.")
+    p_utask.add_argument("--reason", default="plan update", help="Reason for the update (default: plan update).")
+    p_utask.set_defaults(handler=cmd_update_task)
+
+    p_stask = sub.add_parser("supersede-task", parents=[file_parent], help="Retire a task as superseded or cancelled.")
+    p_stask.add_argument("--id", required=True, help="Task ID to retire.")
+    p_stask.add_argument(
+        "--status",
+        choices=("superseded", "cancelled"),
+        default="superseded",
+        help="Retired status (default: superseded).",
+    )
+    p_stask.add_argument("--reason", required=True, help="Reason for retiring the task.")
+    p_stask.add_argument("--replaced-by", default=None, help="Optional replacement task ID.")
+    p_stask.add_argument(
+        "--rewire-deps",
+        action="store_true",
+        help="Replace this task with --replaced-by in downstream non-retired tasks.",
+    )
+    p_stask.add_argument(
+        "--detach-deps",
+        action="store_true",
+        help="Remove this task from downstream non-retired tasks.",
+    )
+    p_stask.set_defaults(handler=cmd_supersede_task)
+
+    p_prof = sub.add_parser("set-profile", parents=[file_parent], help="Update the project process profile.")
+    p_prof.add_argument("--profile", required=True, help="New process profile name.")
+    p_prof.add_argument("--reason", required=True, help="Reason for profile change.")
+    p_prof.set_defaults(handler=cmd_set_profile)
+
     p_status = sub.add_parser("set-task-status", parents=[file_parent], help="Update task status with governance checks.")
     p_status.add_argument("--id", required=True, help="Task ID.")
-    p_status.add_argument("--status", choices=VALID_TASK_STATUSES, required=True, help="New task status.")
+    p_status.add_argument(
+        "--status",
+        choices=VALID_TASK_STATUSES,
+        required=True,
+        help="New task status (use supersede-task for superseded or cancelled).",
+    )
     p_status.add_argument("--commit", default=None, help="Optional git commit SHA.")
     p_status.set_defaults(handler=cmd_set_task_status)
 

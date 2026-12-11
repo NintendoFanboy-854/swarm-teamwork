@@ -1,25 +1,39 @@
 # Swarm Teamwork
 
-An open-source Antigravity plugin that runs structured software engineering workflows purely on native `swarm`, without `subagent` orchestration. Instead of forcing one default template or hardcoded model list, it composes engineering building blocks dynamically across milestones and subsystems, repeats self-similar iterative refinement across task, milestone, and project scales (bounded by external immutable verification and iteration caps), scales hierarchy from 1 to 3 tiers, profiles live models dynamically from public sources, and enforces machine-checked progress tracking.
+Swarm Teamwork is an open-source Antigravity plugin that runs non-linear, self-similar software engineering workflows purely on native `swarm` workers.
+
+Every run begins with live model confirmation before any planning. The coordinator plans only the active wave in detail, composes process building blocks as evidence arrives, and updates plans during execution in a script-checked ledger. Team depth scales from 1 to 3 tiers, and final audit can reopen engineering waves if structural flaws appear.
 
 ## What Is Included
 
-- `skills/swarm-teamwork/SKILL.md`: Main coordinator runbook for `/swarm-teamwork`.
-- `skills/swarm-teamwork/references/communication-rules.md`: Plain-language communication, term explanation, beginner-friendly default escape options, premise checking, and factual evidence rules passed to all workers.
-- `skills/swarm-teamwork/references/environment-setup.md`: Virtual environment discovery without requiring `conda init`, named environment enumeration, non-installing discovery guardrails, and conditional Mainland China package mirror guidance.
-- `skills/swarm-teamwork/references/process-selector.md`: Dynamically composable engineering building blocks (Focused, Spiral Spike-First, Contract-First V-Model, Strangler Migration, Investigation/Review), self-similar iterative refinement across scales (external immutable verification + bounded iteration budget), integrity modes, five design artifacts, layered testing, security checks, retrospectives, and isolated bootstrapping verification.
-- `skills/swarm-teamwork/references/hierarchy-and-anti-stall.md`: Adaptive 1/2/3-tier governance, flat-board pointer rules, portable `share` to `inherit` patch handoff, parent/tier orphan cleanup, stall monitoring, quota switching, 3-round loop recovery, and restart/compaction recovery.
-- `skills/swarm-teamwork/references/model-catalog-protocol.md`: Zero-hardcoded model registry schema, lazy `model-profiler` worker workflow, `unverified` handling for private or preview models, and vendor prompting format adaptation.
-- `skills/swarm-teamwork/scripts/pm_track.py`: Zero-dependency Python standard library CLI for `schedule.json` validation (DAG cycle check, disjoint file ownership, WIP caps, rolling-wave CPM/PERT, binary 0/100 command log capture, RAID checks, parent/tier tree tracking) and automatic `PROGRESS.md` rendering.
+- `skills/swarm-teamwork/SKILL.md`: Main coordinator runbook for `/swarm-teamwork`. It uses three blocks: Mandatory Start, Recursive Engineering State Loop, and Convergence Audit with Macro Re-Entry.
+- `skills/swarm-teamwork/references/communication-rules.md`: Rules for plain language, explaining terms, beginner default options, premise checks, and verifiable evidence. Every worker reads this file first.
+- `skills/swarm-teamwork/references/environment-setup.md`: Virtual environment discovery without requiring `conda init`, named environment listing, guardrails against automatic runtime installs, and conditional Mainland China (`loc=CN`) mirror guidance.
+- `skills/swarm-teamwork/references/process-selector.md`: Composable engineering building blocks (Focused, Spiral Spike-First, Contract-First V-Model, Strangler Migration, Investigation/Review) and the Active-Wave Horizon Rule. It also covers artifact critique before coding, live replanning commands, macro re-entry, integrity modes, testing depth, security checks, and isolated bootstrapping.
+- `skills/swarm-teamwork/references/hierarchy-and-anti-stall.md`: Adaptive 1, 2, or 3 tier governance, short board pointers, portable `share` to `inherit` patch handoffs, and orphan cleanup. It also covers stall monitoring, quota switching, 3-round loop recovery, and restart or compaction recovery.
+- `skills/swarm-teamwork/references/model-catalog-protocol.md`: Model registry schema with no hardcoded model names, local cache lookup before web search, and live capability and cost tier confirmation. It also covers `unverified` handling for private models and vendor brief formatting.
+- `skills/swarm-teamwork/scripts/pm_track.py`: Python standard library CLI for validating `schedule.json` (DAG cycles, disjoint file ownership, WIP caps, CPM/PERT math, command logs, RAID items, and worker trees). It also runs live replanning and generates `PROGRESS.md`, including Section 8 (Plan Evolution Log).
 - `skills/swarm-teamwork/scripts/test_pm_track.py`: Standard library unit tests for `pm_track.py`.
 
-## Workflow Overview
+## Workflow Architecture (v0.3.0)
 
-1. **Priority 1 Model Capability, Cost & Tier Confirmation + Workspace Grounding**: Immediately query live models via `swarm{action:"models", all:true}`, load cached profiles from `~/.gemini/config/swarm-teamwork/model-catalog.json` first (fetching incrementally only for unseen or expired models), confirm model capabilities, cost/burn tiers, reasoning variants, and cost posture with the user, and inspect the repository read-only.
-2. **Scoping Interview**: Walk down unresolved decision branches one question at a time in plain language using `ask_question`, confirming goals, verification criteria, integrity strictness, and initial engineering building blocks. Skip with `[skip-interview]` (Priority 1 model confirmation still runs).
-3. **Artifacts and Schedule Blueprint (Checkpoint 1)**: Write `REQUEST.md`, `DECISIONS.md`, `CONTRACTS.md` (when applicable), `PLAN.md`, and initialize `schedule.json`, map roles to the confirmed live model tiers with fallbacks, and wait for user approval of scope, initial composable pattern mix, hierarchy depth, and final role-to-model table.
-4. **Pure-Swarm Tiered Execution and Iterative Refinement**: Scale hierarchy from 1 to 3 tiers based on project size. Repeat the self-verifying clarify, build, verify, refine, and reflect loop at task and milestone scales, reshaping process patterns as risks change. Keep board posts to 2-to-5 line pointers while storing detailed specs, patches, and logs on disk. Merge verified changes in small batches with immediate integration checks and automated `PROGRESS.md` updates.
-5. **Independent Final Audit and Delivery (Checkpoint 2)**: The coordinator spawns a fresh `final-auditor` worker directly to re-run end-to-end checks against `REQUEST.md` and integrity rules before presenting verified deliverables.
+1. **Block A: Mandatory Start (Before Any Planning)**: Query live models with `swarm{action:"models", all:true}` and read `~/.gemini/config/swarm-teamwork/model-catalog.json` first. Run web lookup only for unseen or expired models. Confirm capabilities, cost tiers, reasoning variants, and budget posture with the user. Then inspect the workspace, Python environments, and external facts read-only. This block runs even with `[skip-interview]`.
+2. **Block B: Recursive Engineering State Loop**: Move freely across `Scoping <-> Discovery / Spike <-> Contracts & Active-Wave Plan <-> Execution & Small-Batch Integration <-> Independent Verification & Critique <-> Reflect & Live Replan` as evidence arrives.
+   - **Active-Wave Horizon Rule**: Keep future milestones coarse and provisional. Register concrete tasks in `schedule.json` only for the active wave.
+   - **Self-Similar Cycles Everywhere**: Repeat the same five steps (`clarify -> draft or build -> independent external verification -> refine defects -> reflect and reshape`, capped at 3 rounds) for code and for complex design artifacts (`REQUEST.md`, `CONTRACTS.md`, `PLAN.md`).
+   - **Mandatory Replan Check After Each Wave**: After each wave or surprise finding, re-evaluate remaining milestones, append a short retrospective to `DECISIONS.md`, and update `schedule.json` with live replanning commands.
+   - Pause at Checkpoint 1 (scope, active wave plan, and role mapping table) before adding engineering workers. Pause during execution only when assumptions fail, external contracts need approval, or a blocker requires user input.
+3. **Block C: Convergence Audit and Delivery (Checkpoint 2 with Macro Re-Entry)**: The coordinator adds a fresh `final-auditor` directly to run end-to-end checks and isolated bootstrapping for developer tools or plugins. Localized tactical defects trigger targeted fixes and re-audit. Architectural, contract, or requirement flaws trigger macro re-entry into Block B for a new refinement wave instead of a temporary workaround patch.
+
+## Live Replanning Commands
+
+`skills/swarm-teamwork/scripts/pm_track.py` records plan changes in `schedule.json` and renders them into Section 8 (`Plan Evolution Log`) of `PROGRESS.md`:
+
+- `update-task`: Revise an unfinished task's title, milestone, owner, files, dependencies, PERT estimates, or wave while checking DAG cycles and disjoint file ownership.
+- `supersede-task`: Mark an unfinished task `superseded` or `cancelled`, release its file locks, and optionally rewire (`--rewire-deps --replaced-by <id>`) or detach (`--detach-deps`) downstream dependencies.
+- `activate-milestone`: Promote a provisional or refinement milestone to active work (optionally with `--deactivate-others`).
+- `drop-milestone`: Drop an unclosed milestone that has no `done` tasks or active workers, cancelling its remaining unfinished tasks.
+- `set-profile`: Record a switch in active engineering building blocks during execution (for example `spike -> contract+strangler`) with a reason.
 
 ## Installation
 
@@ -37,7 +51,7 @@ Antigravity automatically discovers the plugin and loads `/swarm-teamwork` on yo
 /swarm-teamwork Build a local sync CLI with full contract tests and migration support
 ```
 
-To skip the interactive scoping interview when requirements are already documented:
+Skip the interactive scoping interview when requirements are already documented (Block A model confirmation and workspace grounding still run):
 
 ```text
 /swarm-teamwork [skip-interview] Implement the specification in REQUEST.md
@@ -45,7 +59,7 @@ To skip the interactive scoping interview when requirements are already document
 
 ## Testing the Tracking Script
 
-Run the included standard library test suite from the plugin directory:
+Run the standard library test suite from the plugin directory:
 
 ```bash
 python -m unittest discover -s skills/swarm-teamwork/scripts -p "test_*.py" -v
