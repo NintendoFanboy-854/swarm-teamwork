@@ -7,7 +7,10 @@ Never hardcode model names, rankings, or default model assignments inside this p
 Store the user's machine-local cache outside the plugin directory so updates to the plugin never wipe local profiles and the plugin repository stays free of stale model lists:
 
 - Recommended global cache path: `~/.gemini/config/swarm-teamwork/model-catalog.json` (on Windows: `%USERPROFILE%\.gemini\config\swarm-teamwork\model-catalog.json`).
-- Staleness window: treat entries older than **30 days** (`last_verified`) as stale unless the user asks to keep or refresh them.
+- **Strict cache-first rule (never re-fetch on every run):** Always read `model-catalog.json` before making any web call. Reuse all cached entries with **zero web requests** when:
+  - `confidence` is `user_confirmed` (never auto-refreshed from the web unless the user explicitly asks to refresh), OR
+  - `last_verified` is within **30 days** (including `unverified` private/preview models, so the coordinator never wastes web calls re-searching an unreleased model every run).
+- Only query the web incrementally for **newly unseen** model IDs absent from `model-catalog.json` or expired (`> 30 days`) non-`user_confirmed` entries, and write every result back to `model-catalog.json` immediately.
 
 Schema for each entry in `model-catalog.json`:
 
@@ -18,8 +21,10 @@ Schema for each entry in `model-catalog.json`:
     "<exact-model-id>": {
       "display_name": "Human-readable model name",
       "vendor": "anthropic | google | openai | other | unknown",
+      "reasoning_variant": "high | medium | low | thinking | default",
+      "capability_tier": "deep_reasoning | strong_coding | balanced | fast_high_quota | unknown",
       "last_verified": "YYYY-MM-DD",
-      "confidence": "verified | partial | unverified",
+      "confidence": "verified | partial | user_confirmed | unverified",
       "source_urls": [
         "https://..."
       ],
@@ -44,21 +49,27 @@ Schema for each entry in `model-catalog.json`:
 }
 ```
 
-## 2. Lazy Auto-Profiling Flow (`model-profiler` Worker)
+## 2. Priority 1 Upfront Discovery, Profiling, and Tier Confirmation
 
-Run this flow during Phase 2 right after calling `swarm{action:"models", all:true}`:
+Run this flow as the **first mandatory technical step in Phase 0** (before Phase 1 scoping and before planning any team roles, even when `[skip-interview]` is passed):
 
-1. **Diff against local cache:** Read `~/.gemini/config/swarm-teamwork/model-catalog.json` (if it exists) and compare against the live models returned by `swarm{action:"models", all:true}` that have remaining quota or AI-credit coverage.
-2. **Skip profiling if everything needed is fresh:** If the candidate models already have fresh (`<= 30 days`) entries, use them directly without extra web calls.
-3. **Profile unknown or stale models on demand:** If live models are missing or stale (and web search is permitted), either run a brief read-only lookup before Checkpoint 1 or spawn a short-lived read-only `model-profiler` worker pinned to a known stable model (or the coordinator's current model) to research only the missing/stale model IDs.
-4. **Strict three-tier source order:**
+1. **Inspect live inventory first:** Call `swarm{action:"models", all:true}` to fetch every live model ID, display name, reasoning variant, remaining quota, and quota notes.
+2. **Read local cache first (cache-first, delta-only):** Read `~/.gemini/config/swarm-teamwork/model-catalog.json` (if it exists) and compare against live models that have remaining quota or AI-credit coverage.
+3. **Zero web calls for cached models:** Never re-fetch from the web for any model that is already `user_confirmed` or has `last_verified <= 30 days` (even if `unverified`). If all candidate models are already covered by cache, skip web lookup completely.
+4. **Incremental web lookup only for unseen or expired models:** Only when genuinely unseen model IDs (not in `model-catalog.json`) or expired (`> 30 days`) non-`user_confirmed` entries appear and web search is permitted, run a focused read-only lookup (or short-lived `model-profiler` worker) for **only those delta IDs** and write the updated entries back to `model-catalog.json` immediately.
+5. **Strict three-tier source order:**
    - **Tier 1 (Machine-readable registries):** Check public metadata feeds such as OpenRouter Models API (`https://openrouter.ai/api/v1/models`) or LiteLLM model metadata (`models.litellm.ai`) for context window, tool support, and basic positioning.
    - **Tier 2 (Official Model Cards and Prompting Guides):** Search official vendor pages for deep capability boundaries, known weaknesses, and prompting preferences:
      - Anthropic: `https://platform.claude.ai/docs/en/resources/model-cards` and `https://docs.anthropic.com/en/docs/build-with-claude/prompt-engineering/overview`
      - Google DeepMind: `https://deepmind.google/discover/model-cards/` and `https://ai.google.dev/gemini-api/docs/models/gemini`
      - OpenAI: `https://platform.openai.com/docs/models` and `https://platform.openai.com/docs/guides/prompt-engineering`
    - **Tier 3 (Independent benchmarks):** Optionally supplement with objective coding and latency benchmarks (for example Artificial Analysis) when official cards lack coding detail.
-5. **Honest handling of unreleased, private, or preview models:** If a live `swarm` model ID (such as an internal preview or codename) has no verifiable public model card, **do not guess or invent capabilities**. Write an entry with `"confidence": "unverified"`, empty `source_urls`, and note in the Checkpoint 1 role table: `"No public model card found; confirm role fit manually."`
+6. **Honest handling of unreleased, private, or preview models:** If a live `swarm` model ID (such as an internal preview or codename) has no verifiable public model card, **do not guess or invent capabilities**. Write an entry with `"confidence": "unverified"`, `"capability_tier": "unknown"`, empty `source_urls`, and explicitly flag it for user confirmation.
+7. **Mandatory User Confirmation of Capabilities and Tiers (No Silent Lock-In):**
+   - Present a concise table of live models with quota showing `Model ID | Display Name / Variant | Live Quota | Capability Tier | Confidence | Suggested Roles`.
+   - Ask the user via `ask_question` to confirm or adjust the capability tiers and preferred reasoning variants (including the plain-language escape option per [communication-rules.md](./communication-rules.md)).
+   - Never silently finalize model capabilities, reasoning tiers, or role assignments without user confirmation, unless the user already supplied exact model IDs for every role in their opening prompt.
+   - Whenever the user confirms or corrects a model's tier (especially for `unverified` preview models), write that confirmation back to `~/.gemini/config/swarm-teamwork/model-catalog.json` with `"confidence": "user_confirmed"` and today's `last_verified` date so future runs reuse it cleanly.
 
 ## 3. Role-to-Model Matching Rules
 

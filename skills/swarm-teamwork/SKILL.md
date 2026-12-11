@@ -25,7 +25,7 @@ Before speaking with the user or adding any worker, read [communication-rules.md
 | [environment-setup.md](./references/environment-setup.md) | Phases 0 and 1. Uninitialized conda/venv discovery without `conda init`, environment selection, and conditional mirror guidance. |
 | [process-selector.md](./references/process-selector.md) | Phases 1, 2, 4, and 5. Composable process building blocks, self-similar iterative refinement, integrity modes, artifacts, testing depth, and bootstrapping. |
 | [hierarchy-and-anti-stall.md](./references/hierarchy-and-anti-stall.md) | Phases 2 to 5. 1/2/3-tier scaling, board pointer rules, patch handoffs, stall, quota, loop, orphan, and compaction recovery. |
-| [model-catalog-protocol.md](./references/model-catalog-protocol.md) | Phases 2 and 3. Machine-local model cache, lazy `model-profiler` workflow, `unverified` handling, and vendor brief formats. |
+| [model-catalog-protocol.md](./references/model-catalog-protocol.md) | Priority 1 (Phase 0) and Phases 2 to 3. Mandatory upfront model capability and tier confirmation, local cache, lazy `model-profiler`, and vendor brief formats. |
 | [pm_track.py](./scripts/pm_track.py) | Phases 2 to 5. Machine-checked `schedule.json` validation, real command verification, sign-offs, and `PROGRESS.md` rendering. |
 
 ## Core Principles
@@ -40,13 +40,18 @@ Before speaking with the user or adding any worker, read [communication-rules.md
 5. **Separate creation from final audit.** Spawn a fresh `final-auditor` directly from `coordinator` before Checkpoint 2. Never reuse an implementer or milestone lead for final sign-off.
 6. **Keep the single board clean.** Store detailed specs, briefs, reviews, patches, and command logs on disk under `<artifact_dir>/`. Limit `swarm add` briefs and board posts to 2-to-5 line pointers.
 
-## Phase 0: Parse Input and Explore Workspace
+## Phase 0: Priority 1 Model Capability & Tier Confirmation + Workspace Grounding
 
 1. Inspect the request after `/swarm-teamwork`:
    - If empty, ask the user what project or engineering task they want to run, then stop.
-   - If a leading `[skip-interview]` flag is present, skip Phase 1 and move directly to Phase 2.
-   - Record any user-supplied target paths, constraints, existing specifications, or model preferences.
-2. Explore the workspace read-only before asking any questions:
+   - If a leading `[skip-interview]` flag is present, still execute **Step 2 (Model Capability and Tier Confirmation)** and **Step 3 (Workspace Grounding)** before skipping Phase 1.
+   - Record any user-supplied target paths, constraints, existing specifications, or explicit model preferences.
+2. **Priority 1 (Mandatory before scoping or planning): Confirm live models, capabilities, and tiers.** Follow [model-catalog-protocol.md](./references/model-catalog-protocol.md):
+   - Immediately call `swarm{action:"models", all:true}` to inspect every live model ID, display name, reasoning variant, and remaining quota.
+   - **Cache-first (zero unnecessary web requests):** Read `~/.gemini/config/swarm-teamwork/model-catalog.json` first and reuse every `user_confirmed` or fresh (`<= 30 days`, including `unverified`) entry with zero web calls. Only run incremental web profiling for genuinely unseen model IDs or expired (`> 30 days`) non-`user_confirmed` entries, and write results straight back to `model-catalog.json`.
+   - Present a concise **Live Model Capability & Tier Table** (`Model ID | Display Name / Variant | Live Quota | Capability Tier | Confidence | Suggested Roles`) and ask the user via `ask_question` to confirm or adjust the model capability and tier positioning (including the plain-language escape option per [communication-rules.md](./references/communication-rules.md)).
+   - Never silently decide model capabilities, reasoning tiers, or model assignments without explicit user confirmation (skip this question only if the user already specified exact model IDs for every role in their opening prompt). Persist any user-confirmed tier adjustments for `unverified` or custom models back into `model-catalog.json` as `user_confirmed`.
+3. Explore the workspace read-only before asking any project-scoping questions:
    - Inspect directory layout, languages, build/test toolchain, existing docs, and active repository rules.
    - When the task involves external libraries, APIs, standards, or architecture trade-offs (and network access is allowed), run targeted `search_web` grounding alongside workspace inspection so scoping questions and `(Recommended)` options rest on current verifiable facts.
    - For Python projects or Python tooling, follow [environment-setup.md](./references/environment-setup.md): never stop at `PATH` and never auto-install a runtime without user approval. Discover environment managers (`conda`/`mamba`/`micromamba`/`miniforge`/`anaconda` including uninitialized installs and `~/.conda/environments.txt`, `uv`, `poetry`, `pipenv`, local `.venv`/`venv`) and enumerate all named virtual environments.
@@ -85,10 +90,9 @@ Read [process-selector.md](./references/process-selector.md), [hierarchy-and-ant
    - Run [pm_track.py](./scripts/pm_track.py) with `--file <artifact_dir>/schedule.json`: call `init` (`--project`, `--profile` accepting any concise dynamic label such as `dynamic` or `spike+contract`, `--depth`, `--wip-author`, `--wip-review`, `--integrity-mode`).
    - Register milestones (`add-milestone`), active-wave tasks with disjoint `--files`, dependencies, and PERT estimates (`add-task`), and initial risks (`add-raid`).
    - Run `pm_track.py validate` to verify DAG acyclicity, disjoint file ownership, and WIP caps. Then run `pm_track.py render --out <artifact_dir>/PROGRESS.md`. Never hand-edit `PROGRESS.md`.
-4. **Query live models and run lazy profiling:**
-   - Call `swarm{action:"models", all:true}` to inspect every live model and its remaining quota.
-   - Follow [model-catalog-protocol.md](./references/model-catalog-protocol.md): diff live models against the local machine cache. If candidate models are missing or older than 30 days, run the read-only `model-profiler` workflow using the three-tier public source order. Mark models without public cards as `unverified` and never invent capabilities.
-   - Match each role to a live primary model and a live fallback model. When multiple strong model families are available, recommend cross-model pairing for verification and `final-auditor`.
+4. **Map roles to the confirmed model tiers:**
+   - Using the model capabilities, reasoning tiers, and live quotas confirmed in Phase 0 (re-checking `swarm{action:"models", all:true}` if quotas may have changed), match each role to a live primary model and a live fallback model.
+   - When multiple strong model families are available and confirmed, recommend cross-model pairing for verification and `final-auditor`.
 5. **Present Checkpoint 1 and wait for approval:**
    - Link `REQUEST.md`, `DECISIONS.md`, `CONTRACTS.md` (if created), `PLAN.md`, and `PROGRESS.md`.
    - State the process profile, hierarchy depth, integrity mode, and any conditional checkpoints.

@@ -1,7 +1,7 @@
 {
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/NintendoFanboy-854/swarm-teamwork",
   "description": "Run adaptive software engineering lifecycles purely on Antigravity swarm with four-axis process selection, 1-to-3-tier hierarchy, live model card profiling, DAG/CPM progress tracking, independent verification, and anti-stall monitoring.",
