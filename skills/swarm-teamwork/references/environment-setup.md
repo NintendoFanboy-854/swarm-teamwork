@@ -37,12 +37,14 @@ Whenever a task involves Python or runs Python tooling, present the discovered m
 
 ## 3. Conditional Mainland China Package Mirror Guidance
 
-Check mirror setup only when **both** conditions hold:
+Check mirror setup only when **all** of these conditions hold:
 - The task needs to install Python packages (`pip`, `uv`, `conda`, `mamba`, etc.).
-- Phase 0 read-only signals indicate Mainland China network conditions, such as:
-  - System timezone `Asia/Shanghai` / China Standard Time (UTC+8) or locale `zh-CN` / `zh_CN`.
-  - Existing domestic mirror settings in user config (`pip.ini`, `pip.conf`, `~/.condarc`, or `PIP_INDEX_URL`).
-  - Default official PyPI or conda package repositories are unreachable or slow.
+- The user does not already have a working mirror configured in local config (`pip.ini`, `pip.conf`, `~/.condarc`, or `PIP_INDEX_URL`).
+- **Live network verification** confirms Mainland China egress or blocked/slow official repositories:
+  1. Run a lightweight read-only IP geolocation check (with a 2 to 3 second timeout, when network access is permitted), such as `https://www.cloudflare.com/cdn-cgi/trace` (checking `loc=CN`) or `https://ipinfo.io/country` (checking `CN`).
+  2. **Only** ISO country/region code `CN` counts as Mainland China. Codes such as `MO` (Macau), `HK` (Hong Kong), `TW` (Taiwan), `SG` (Singapore), or other regions must **not** trigger Mainland China mirror prompts.
+  3. **Never** use system timezone (`UTC+8`, `Asia/Shanghai`) or OS locale (`zh-CN`) to assume Mainland China, because users in Macau, Hong Kong, Taiwan, Singapore, overseas regions, or behind non-CN proxies share those settings while having direct access to official sources.
+  4. If IP geolocation cannot be reached or is blocked by policy, do not guess; only offer mirror switching if a quick `HEAD` probe to `https://pypi.org/simple/` or an actual install fails or times out.
 
 ### Asking the User in Phase 1
 
