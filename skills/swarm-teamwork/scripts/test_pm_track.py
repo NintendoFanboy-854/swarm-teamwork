@@ -8,10 +8,15 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -107,6 +112,7 @@ class PmTrackTestCase(unittest.TestCase):
         proc = subprocess.run(
             [
                 sys.executable,
+                "-B",
                 str(SCRIPT_DIR / "pm_track.py"),
                 "-f",
                 str(self.state_file),
@@ -1112,7 +1118,9 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertIn("`24`", md)
         self.assertIn("WIP Status", md)
         self.assertIn("flowchart LR", md)
-        self.assertIn("classDef critical", md)
+        self.assertIn("[CRIT]", md)
+        self.assertNotIn("classDef", md)
+        self.assertNotIn("style ", md)
         self.assertIn("xychart-beta", md)
         self.assertIn("100%", md)
         self.assertIn("0%", md)
@@ -2662,6 +2670,7 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertEqual(c_json, 0, err_json)
         data = json.loads(out_json)
         models = data["models"]
+        self.assertEqual(data["unassigned_todo_tasks"], 0)
         self.assertEqual(
             models["model-alpha"],
             {
@@ -2671,6 +2680,8 @@ class PmTrackTestCase(unittest.TestCase):
                 "total_rejection_rounds": 1,
                 "verify_runs": 4,
                 "verify_failures": 2,
+                "reviews_total": 0,
+                "reviews_rejected": 0,
             },
         )
         self.assertEqual(
@@ -2682,6 +2693,8 @@ class PmTrackTestCase(unittest.TestCase):
                 "total_rejection_rounds": 2,
                 "verify_runs": 0,
                 "verify_failures": 0,
+                "reviews_total": 0,
+                "reviews_rejected": 0,
             },
         )
         self.assertEqual(
@@ -2693,16 +2706,31 @@ class PmTrackTestCase(unittest.TestCase):
                 "total_rejection_rounds": 0,
                 "verify_runs": 1,
                 "verify_failures": 0,
+                "reviews_total": 0,
+                "reviews_rejected": 0,
             },
         )
-        self.assertNotIn("model-verifier", models)
+        self.assertEqual(
+            models["model-verifier"],
+            {
+                "tasks_total": 0,
+                "tasks_done": 0,
+                "first_pass_done": 0,
+                "total_rejection_rounds": 0,
+                "verify_runs": 0,
+                "verify_failures": 0,
+                "reviews_total": 6,
+                "reviews_rejected": 3,
+            },
+        )
 
         # 2. Markdown output
         c_md, out_md, err_md = self.run_cli("model-stats", "--format", "markdown")
         self.assertEqual(c_md, 0, err_md)
         self.assertIn("| Model | Tasks Total | Tasks Done | First-Pass Done |", out_md)
-        self.assertIn("| `model-alpha` | 3 | 2 | 1 | 1 | 4 | 2 |", out_md)
-        self.assertIn("| `model-beta` | 1 | 0 | 0 | 2 | 0 | 0 |", out_md)
+        self.assertIn("| `model-alpha` | 3 | 2 | 1 | 1 | 4 | 2 | 0 | 0 |", out_md)
+        self.assertIn("| `model-beta` | 1 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |", out_md)
+        self.assertIn("| `model-verifier` | 0 | 0 | 0 | 0 | 0 | 0 | 6 | 3 |", out_md)
         self.assertNotIn("\x21", out_md)
         self.assertNotIn("\u2014", out_md)
 
@@ -2734,13 +2762,15 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertEqual(c_cat, 0, err_cat)
         cat_payload = json.loads(out_cat)
         self.assertEqual(cat_payload["catalog_updated"], ["model-alpha", "model-beta"])
-        self.assertEqual(cat_payload["unmatched_models"], ["model-unlisted"])
+        self.assertEqual(cat_payload["unmatched_models"], ["model-unlisted", "model-verifier"])
 
         merged = json.loads(catalog_path.read_text(encoding="utf-8"))
         # Existing fields preserved
         self.assertEqual(merged["models"]["model-alpha"]["display_name"], "Alpha Coding")
         self.assertEqual(merged["models"]["model-alpha"]["strengths"], ["Fast refactors"])
-        # local_stats attached accurately
+        self.assertEqual(merged["models"]["model-alpha"]["variant_evidence"], "local_observed")
+        self.assertNotIn("variant_evidence", merged["models"]["model-beta"])
+        # local_stats attached accurately with by_project breakdown
         alpha_local = merged["models"]["model-alpha"]["local_stats"]
         self.assertEqual(alpha_local["tasks_total"], 3)
         self.assertEqual(alpha_local["tasks_done"], 2)
@@ -2748,6 +2778,9 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertEqual(alpha_local["total_rejection_rounds"], 1)
         self.assertEqual(alpha_local["verify_runs"], 4)
         self.assertEqual(alpha_local["verify_failures"], 2)
+        self.assertEqual(alpha_local["reviews_total"], 0)
+        self.assertEqual(alpha_local["reviews_rejected"], 0)
+        self.assertIn("DemoApp", alpha_local["by_project"])
         self.assertTrue(alpha_local["updated_at"])
         self.assertEqual(merged["models"]["model-beta"]["local_stats"]["total_rejection_rounds"], 2)
         # Unused catalog entry untouched and unlisted model not invented
@@ -2759,6 +2792,849 @@ class PmTrackTestCase(unittest.TestCase):
         c_no_cat, _, err_no_cat = self.run_cli("model-stats", "--catalog", str(missing_cat))
         self.assertEqual(c_no_cat, 0, err_no_cat)
         self.assertFalse(missing_cat.exists())
+
+    def test_atomic_write_text_and_file_lock_safety(self) -> None:
+        target = self.root / "atomic.json"
+        pm_track.atomic_write_text(target, '{"ok": 1}\n')
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": 1}\n')
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+        # Failed os.replace must clean up temp file and leave original intact
+        with mock.patch("pm_track_lib.storage.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                pm_track.atomic_write_text(target, '{"ok": 2}\n')
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": 1}\n')
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+        # Advisory lock prevents concurrent acquisition and times out cleanly
+        lock_file = target.parent / f"{target.name}.lock"
+        with pm_track.file_lock(target, timeout=1.0):
+            self.assertTrue(lock_file.exists())
+            with self.assertRaises(TimeoutError):
+                with pm_track.file_lock(target, timeout=0.12):
+                    pass
+
+        # Thread contention: waiter acquires lock as soon as holder releases
+        acquired_after_release = threading.Event()
+        errors: list[BaseException] = []
+
+        def waiter() -> None:
+            try:
+                with pm_track.file_lock(target, timeout=2.0):
+                    acquired_after_release.set()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with pm_track.file_lock(target, timeout=1.0):
+            t = threading.Thread(target=waiter)
+            t.start()
+            time.sleep(0.1)
+            self.assertFalse(acquired_after_release.is_set())
+        t.join(timeout=3.0)
+        self.assertEqual(errors, [])
+        self.assertTrue(acquired_after_release.is_set())
+
+        # CLI handles TimeoutError with exit code 1
+        self.init_default(depth=1)
+        with pm_track.file_lock(self.state_file, timeout=1.0):
+            with mock.patch(
+                "pm_track_lib.commands.file_lock",
+                side_effect=TimeoutError("lock busy"),
+            ):
+                code, _, err = self.run_cli(
+                    "add-milestone", "--id", "M1", "--title", "Blocked"
+                )
+        self.assertEqual(code, 1)
+        self.assertIn("lock busy", err)
+
+    def test_switch_model_command_and_guards(self) -> None:
+        self.init_default(depth=1)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker",
+                "--name",
+                "impl-a",
+                "--parent",
+                "coordinator",
+                "--tier",
+                "1",
+                "--role",
+                "implementer",
+                "--model",
+                "model-v1",
+                "--workspace",
+                "share",
+            )[0],
+            0,
+        )
+
+        # Reject missing worker, empty model, empty reason
+        self.assertNotEqual(
+            self.run_cli(
+                "switch-model", "--name", "ghost", "--model", "model-v2", "--reason", "quota"
+            )[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.run_cli(
+                "switch-model", "--name", "impl-a", "--model", "   ", "--reason", "quota"
+            )[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.run_cli(
+                "switch-model", "--name", "impl-a", "--model", "model-v2", "--reason", "  "
+            )[0],
+            0,
+        )
+
+        # Switch twice and verify history + replan_log
+        c1, _, e1 = self.run_cli(
+            "switch-model",
+            "--name",
+            "impl-a",
+            "--model",
+            "model-v2",
+            "--reason",
+            "vendor quota exhaustion",
+        )
+        self.assertEqual(c1, 0, e1)
+        c2, _, e2 = self.run_cli(
+            "switch-model",
+            "--name",
+            "impl-a",
+            "--model",
+            "model-v3",
+            "--reason",
+            "faster turnaround",
+            file_after=True,
+        )
+        self.assertEqual(c2, 0, e2)
+
+        state = self.load_state()
+        worker = state["workers"]["impl-a"]
+        self.assertEqual(worker["model"], "model-v3")
+        self.assertEqual(len(worker["model_history"]), 2)
+        self.assertEqual(worker["model_history"][0]["from_model"], "model-v1")
+        self.assertEqual(worker["model_history"][0]["to_model"], "model-v2")
+        self.assertEqual(worker["model_history"][0]["reason"], "vendor quota exhaustion")
+        self.assertTrue(worker["model_history"][0]["timestamp"])
+        self.assertEqual(worker["model_history"][1]["from_model"], "model-v2")
+        self.assertEqual(worker["model_history"][1]["to_model"], "model-v3")
+        self.assertEqual(state["replan_log"][-1]["action"], "switch-model")
+        self.assertEqual(state["replan_log"][-1]["target"], "impl-a")
+        self.assertEqual(state["replan_log"][-1]["detail"], "model-v2 -> model-v3")
+
+        # Reject switching a killed worker
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-a")[0], 0)
+        ck, _, ek = self.run_cli(
+            "switch-model",
+            "--name",
+            "impl-a",
+            "--model",
+            "model-v4",
+            "--reason",
+            "should fail",
+        )
+        self.assertNotEqual(ck, 0)
+        self.assertIn("killed", ek.lower())
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_vendor_cooldown_set_clear_and_render(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+
+        # Missing --until without --clear fails
+        c_bad, _, err_bad = self.run_cli("vendor-cooldown", "--vendor", "Anthropic")
+        self.assertNotEqual(c_bad, 0)
+        self.assertIn("--until", err_bad)
+
+        # Set cooldown with mixed-case vendor name (normalized lowercase)
+        c1, _, e1 = self.run_cli(
+            "vendor-cooldown",
+            "--vendor",
+            "Anthropic",
+            "--until",
+            "2026-12-12T06:00:00Z",
+            "--reason",
+            "rate limit hit",
+        )
+        self.assertEqual(c1, 0, e1)
+        c2, _, e2 = self.run_cli(
+            "vendor-cooldown",
+            "--vendor",
+            "OpenAI",
+            "--until",
+            "30m",
+        )
+        self.assertEqual(c2, 0, e2)
+
+        state = self.load_state()
+        self.assertIn("anthropic", state["vendor_cooldowns"])
+        self.assertIn("openai", state["vendor_cooldowns"])
+        self.assertEqual(
+            state["vendor_cooldowns"]["anthropic"]["until"], "2026-12-12T06:00:00Z"
+        )
+        self.assertEqual(
+            state["vendor_cooldowns"]["anthropic"]["reason"], "rate limit hit"
+        )
+        self.assertEqual(state["vendor_cooldowns"]["openai"]["reason"], "quota cooldown")
+        self.assertTrue(state["vendor_cooldowns"]["anthropic"]["updated_at"])
+        self.assertEqual(state["replan_log"][-1]["action"], "vendor-cooldown")
+        self.assertEqual(state["replan_log"][-1]["target"], "openai")
+
+        # Render includes Active Vendor Cooldowns in Section 1
+        r1, _, r1_err = self.run_cli("render", "--out", str(self.progress_file))
+        self.assertEqual(r1, 0, r1_err)
+        md = self.progress_file.read_text(encoding="utf-8")
+        sec1 = md[md.index("## 1. Project Overview") : md.index("## 2. Task Dependency Graph")]
+        self.assertIn("### Active Vendor Cooldowns", sec1)
+        self.assertIn("`anthropic`", sec1)
+        self.assertIn("`2026-12-12T06:00:00Z`", sec1)
+        self.assertIn("rate limit hit", sec1)
+        self.assertIn("`openai`", sec1)
+        self.assertNotIn("\x21", md)
+        self.assertNotIn("\u2014", md)
+
+        # Clear both cooldowns and verify Section 1 omits the table
+        self.assertEqual(
+            self.run_cli("vendor-cooldown", "--vendor", "ANTHROPIC", "--clear")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("vendor-cooldown", "--vendor", "openai", "--clear")[0], 0
+        )
+        self.assertEqual(self.load_state()["vendor_cooldowns"], {})
+        r2, _, r2_err = self.run_cli("render", "--out", str(self.progress_file))
+        self.assertEqual(r2, 0, r2_err)
+        md_after = self.progress_file.read_text(encoding="utf-8")
+        self.assertNotIn("### Active Vendor Cooldowns", md_after)
+
+    def test_model_stats_multi_project_legacy_local_observed_verifiers_and_unassigned_todo(
+        self,
+    ) -> None:
+        # Project A schedule
+        sched_a = self.root / "project_a.json"
+        self.state_file = sched_a
+        self.assertEqual(
+            self.run_cli(
+                "init",
+                "--project",
+                "ProjectA",
+                "--profile",
+                "Focused",
+                "--depth",
+                "1",
+            )[0],
+            0,
+        )
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        for wname, role, model in (
+            ("impl-a", "implementer", "model-verified"),
+            ("impl-b", "implementer", "model-unverified"),
+            ("impl-idle", "implementer", "model-no-activity"),
+            ("crit-a", "verifier", "model-inferred"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker",
+                    "--name",
+                    wname,
+                    "--parent",
+                    "coordinator",
+                    "--tier",
+                    "1",
+                    "--role",
+                    role,
+                    "--model",
+                    model,
+                    "--workspace",
+                    "share",
+                )[0],
+                0,
+            )
+
+        # Tasks: T-01 done (model-verified), T-02 done (model-unverified), T-03 todo with idle worker,
+        # T-04 todo unassigned (owner not in workers), T-05 todo empty owner (tampered empty string)
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "One",
+            "--owner-worker",
+            "impl-a",
+            "--files",
+            "a.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Two",
+            "--owner-worker",
+            "impl-b",
+            "--files",
+            "b.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "Idle",
+            "--owner-worker",
+            "impl-idle",
+            "--files",
+            "c.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-04",
+            "--milestone",
+            "M1",
+            "--title",
+            "FutureUnassigned",
+            "--owner-worker",
+            "not-spawned-yet",
+            "--files",
+            "d.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-05",
+            "--milestone",
+            "M1",
+            "--title",
+            "FutureBlank",
+            "--owner-worker",
+            "",
+            "--files",
+            "e.py",
+        )
+
+        # Complete T-01 with 1 fail + 1 pass signoff by crit-a; complete T-02 first-pass by crit-a
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-a",
+                "--verdict",
+                "fail",
+                "--round",
+                "1",
+            )[0],
+            0,
+        )
+        self.complete_task("T-01", verifier="crit-a")
+        self.complete_task("T-02", verifier="crit-a")
+
+        # Catalog with legacy flat local_stats on model-verified + various variant_evidence states
+        catalog_path = self.root / "catalog.json"
+        catalog_data = {
+            "schema_version": 1,
+            "models": {
+                "model-verified": {
+                    "display_name": "Verified Model",
+                    "variant_evidence": "variant_verified",
+                    "local_stats": {
+                        "tasks_total": 5,
+                        "tasks_done": 4,
+                        "first_pass_done": 3,
+                        "total_rejection_rounds": 2,
+                        "verify_runs": 6,
+                        "verify_failures": 1,
+                        "updated_at": "2026-01-01T00:00:00Z",
+                    },
+                },
+                "model-unverified": {
+                    "display_name": "Unverified Model",
+                    "variant_evidence": "unverified",
+                },
+                "model-inferred": {
+                    "display_name": "Inferred Verifier",
+                    "variant_evidence": "inferred_from_family",
+                },
+                "model-no-activity": {
+                    "display_name": "Idle Model",
+                    "variant_evidence": "unverified",
+                },
+            },
+        }
+        catalog_path.write_text(json.dumps(catalog_data, indent=2), encoding="utf-8")
+
+        # First merge for ProjectA
+        c1, out1, err1 = self.run_cli("model-stats", "--catalog", str(catalog_path))
+        self.assertEqual(c1, 0, err1)
+        p1 = json.loads(out1)
+        self.assertEqual(p1["unassigned_todo_tasks"], 2)
+        self.assertNotIn("unknown", p1["models"])
+        self.assertEqual(p1["models"]["model-inferred"]["reviews_total"], 3)
+        self.assertEqual(p1["models"]["model-inferred"]["reviews_rejected"], 1)
+
+        # Second merge for ProjectA must be idempotent (no double-counting!)
+        c1b, _, err1b = self.run_cli("model-stats", "--catalog", str(catalog_path))
+        self.assertEqual(c1b, 0, err1b)
+
+        cat_after_a = json.loads(catalog_path.read_text(encoding="utf-8"))
+        mv = cat_after_a["models"]["model-verified"]
+        # variant_verified must NOT be downgraded
+        self.assertEqual(mv["variant_evidence"], "variant_verified")
+        # Legacy flat stats preserved under _legacy and summed with ProjectA
+        self.assertIn("_legacy", mv["local_stats"]["by_project"])
+        self.assertIn("ProjectA", mv["local_stats"]["by_project"])
+        self.assertEqual(mv["local_stats"]["tasks_total"], 6)
+        self.assertEqual(mv["local_stats"]["tasks_done"], 5)
+        self.assertEqual(mv["local_stats"]["verify_runs"], 7)
+
+        # unverified + inferred_from_family with observed activity upgrade to local_observed
+        self.assertEqual(
+            cat_after_a["models"]["model-unverified"]["variant_evidence"], "local_observed"
+        )
+        self.assertEqual(
+            cat_after_a["models"]["model-inferred"]["variant_evidence"], "local_observed"
+        )
+        # model-no-activity has 0 tasks_done, 0 verify_runs, 0 reviews_total -> stays unverified
+        self.assertEqual(
+            cat_after_a["models"]["model-no-activity"]["variant_evidence"], "unverified"
+        )
+
+        # Project B schedule merges additively without overwriting ProjectA or _legacy
+        sched_b = self.root / "project_b.json"
+        self.state_file = sched_b
+        self.assertEqual(
+            self.run_cli(
+                "init",
+                "--project",
+                "ProjectB",
+                "--profile",
+                "Focused",
+                "--depth",
+                "1",
+            )[0],
+            0,
+        )
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-b2",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-verified",
+            "--workspace",
+            "share",
+        )
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "crit-b2",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "verifier",
+            "--model",
+            "model-inferred",
+            "--workspace",
+            "inherit",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "B task",
+            "--owner-worker",
+            "impl-b2",
+            "--files",
+            "b2.py",
+        )
+        self.complete_task("T-01", verifier="crit-b2")
+
+        c2, _, err2 = self.run_cli("model-stats", "--catalog", str(catalog_path))
+        self.assertEqual(c2, 0, err2)
+        cat_after_b = json.loads(catalog_path.read_text(encoding="utf-8"))
+        mv_b = cat_after_b["models"]["model-verified"]["local_stats"]
+        self.assertEqual(set(mv_b["by_project"].keys()), {"_legacy", "ProjectA", "ProjectB"})
+        # 5 (_legacy) + 1 (ProjectA) + 1 (ProjectB) = 7
+        self.assertEqual(mv_b["tasks_total"], 7)
+        self.assertEqual(mv_b["tasks_done"], 6)
+        mi_b = cat_after_b["models"]["model-inferred"]["local_stats"]
+        self.assertEqual(set(mi_b["by_project"].keys()), {"ProjectA", "ProjectB"})
+        self.assertEqual(mi_b["reviews_total"], 4)
+        self.assertEqual(mi_b["reviews_rejected"], 1)
+
+    def test_gc_expanded_cleanups_archive_seq_and_repo_worktrees(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M0", "--title", "Audit", "--active")
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli("add-milestone", "--id", "M10", "--title", "Future")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-m0",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M0",
+        )
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-live",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M1",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-06",
+            "--milestone",
+            "M0",
+            "--title",
+            "M0 task",
+            "--owner-worker",
+            "impl-m0",
+            "--files",
+            "src/m0.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-07",
+            "--milestone",
+            "M1",
+            "--title",
+            "Active task",
+            "--owner-worker",
+            "impl-live",
+            "--files",
+            "src/m1.py",
+        )
+        self.complete_task("T-06")
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-m0")[0], 0)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M0")[0], 0)
+
+        art = self.root / "artifacts"
+        for sub in (
+            "briefs",
+            "reviews",
+            "logs",
+            "snapshots/M0",
+            "snapshots/M0-final",
+            "snapshots/M01",
+            "snapshots/M1",
+        ):
+            (art / sub).mkdir(parents=True, exist_ok=True)
+
+        # Role-named briefs for killed vs live workers
+        (art / "briefs" / "impl-m0.md").write_text("killed brief", encoding="utf-8")
+        (art / "briefs" / "impl-live.md").write_text("live brief", encoding="utf-8")
+        # Review variants for done task T-06 vs active T-07
+        (art / "reviews" / "T-06-r1.md").write_text("r1", encoding="utf-8")
+        (art / "reviews" / "T-06-cold.md").write_text("cold", encoding="utf-8")
+        (art / "reviews" / "T-06-signoff.md").write_text("signoff", encoding="utf-8")
+        (art / "reviews" / "T-07-cold.md").write_text("live-cold", encoding="utf-8")
+        # Stage reports + excluded core/lock files + non-matching M01/M10 files
+        (art / "AUDIT_M0_REPORT.md").write_text("audit m0", encoding="utf-8")
+        (art / "m0_summary.md").write_text("summary m0", encoding="utf-8")
+        (art / "M01_report.md").write_text("not m0", encoding="utf-8")
+        (art / "M10_report.md").write_text("m10 open", encoding="utf-8")
+        for core_name in (
+            "REQUEST.md",
+            "DECISIONS.md",
+            "CONTRACTS.md",
+            "PLAN.md",
+            "PROGRESS.md",
+            "schedule.json",
+            "M0_extra.lock",
+        ):
+            (art / core_name).write_text("keep", encoding="utf-8")
+        # Snapshot files
+        (art / "snapshots" / "M0" / "s.txt").write_text("snap0", encoding="utf-8")
+        (art / "snapshots" / "M0-final" / "s.txt").write_text("snap0f", encoding="utf-8")
+        (art / "snapshots" / "M01" / "s.txt").write_text("snap01", encoding="utf-8")
+        (art / "snapshots" / "M1" / "s.txt").write_text("snap1", encoding="utf-8")
+
+        # Set up a real temporary git repo with one linked worktree if git is available
+        repo_dir = self.root / "repo"
+        linked_wt = self.root / "repo-wt-leftover"
+        has_git = shutil.which("git") is not None
+        if has_git:
+            repo_dir.mkdir()
+            for git_cmd in (
+                ["git", "-C", str(repo_dir), "init"],
+                ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
+                ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+            ):
+                subprocess.run(git_cmd, check=True, capture_output=True)
+            (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "add", "README.md"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "commit", "-m", "initial"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_dir),
+                    "worktree",
+                    "add",
+                    "-b",
+                    "wt-leftover",
+                    str(linked_wt),
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+        # Dry run without --seq emits staleness warning + worktree warning without modifying state
+        gc_dry_args = [
+            "gc",
+            "--artifact-dir",
+            str(art),
+            "--dry-run",
+            "--archive-closed-milestones",
+        ]
+        if has_git:
+            gc_dry_args.extend(["--repo-dir", str(repo_dir)])
+        c_dry, out_dry, err_dry = self.run_cli(*gc_dry_args)
+        self.assertEqual(c_dry, 0)
+        dry_data = json.loads(out_dry)
+        self.assertTrue(any("last_milestone_seq" in w for w in dry_data["warnings"]))
+        self.assertIn("last_milestone_seq", err_dry)
+        if has_git:
+            self.assertEqual(len(dry_data["linked_worktrees"]), 1)
+            self.assertTrue(any("worktree" in w.lower() for w in dry_data["warnings"]))
+            self.assertIn("worktree", err_dry.lower())
+
+        # Dry run with --seq must NOT update last_milestone_seq
+        c_dry_seq, _, _ = self.run_cli(
+            "gc", "--artifact-dir", str(art), "--dry-run", "--seq", "30"
+        )
+        self.assertEqual(c_dry_seq, 0)
+        self.assertEqual(self.load_state()["last_milestone_seq"], 0)
+
+        # Real run with --archive-closed-milestones and --seq 42
+        gc_real_args = [
+            "gc",
+            "--artifact-dir",
+            str(art),
+            "--archive-closed-milestones",
+            "--seq",
+            "42",
+        ]
+        if has_git:
+            gc_real_args.extend(["--repo-dir", str(repo_dir)])
+        c_real, out_real, _ = self.run_cli(*gc_real_args)
+        self.assertEqual(c_real, 0)
+        real_data = json.loads(out_real)
+        # No staleness warning when --seq is provided
+        self.assertFalse(any("last_milestone_seq" in w for w in real_data["warnings"]))
+
+        # Verify removals
+        self.assertFalse((art / "briefs" / "impl-m0.md").exists())
+        self.assertTrue((art / "briefs" / "impl-live.md").exists())
+        self.assertFalse((art / "reviews" / "T-06-r1.md").exists())
+        self.assertFalse((art / "reviews" / "T-06-cold.md").exists())
+        self.assertFalse((art / "reviews" / "T-06-signoff.md").exists())
+        self.assertTrue((art / "reviews" / "T-07-cold.md").exists())
+
+        # Verify stage reports archived and core/lock/non-matching files preserved
+        self.assertFalse((art / "AUDIT_M0_REPORT.md").exists())
+        self.assertFalse((art / "m0_summary.md").exists())
+        self.assertTrue((art / "archive" / "M0" / "AUDIT_M0_REPORT.md").exists())
+        self.assertTrue((art / "archive" / "M0" / "m0_summary.md").exists())
+        self.assertTrue((art / "M01_report.md").exists())
+        self.assertTrue((art / "M10_report.md").exists())
+        for core_name in (
+            "REQUEST.md",
+            "DECISIONS.md",
+            "CONTRACTS.md",
+            "PLAN.md",
+            "PROGRESS.md",
+            "schedule.json",
+            "M0_extra.lock",
+        ):
+            self.assertTrue((art / core_name).exists(), f"Core file {core_name} was moved")
+
+        # Verify snapshots archived for M0 and M0-final only
+        self.assertFalse((art / "snapshots" / "M0").exists())
+        self.assertFalse((art / "snapshots" / "M0-final").exists())
+        self.assertTrue((art / "archive" / "M0" / "snapshots" / "M0" / "s.txt").exists())
+        self.assertTrue((art / "archive" / "M0" / "snapshots" / "M0-final" / "s.txt").exists())
+        self.assertTrue((art / "snapshots" / "M01" / "s.txt").exists())
+        self.assertTrue((art / "snapshots" / "M1" / "s.txt").exists())
+
+        # Verify --seq updated state + burnup
+        state = self.load_state()
+        self.assertEqual(state["last_milestone_seq"], 42)
+        self.assertEqual(state["burnup_history"][-1]["seq"], 42)
+
+        # Clean up linked worktree and re-check --repo-dir reports clean
+        if has_git:
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(linked_wt)],
+                check=True,
+                capture_output=True,
+            )
+            c_clean, out_clean, _ = self.run_cli(
+                "gc", "--artifact-dir", str(art), "--dry-run", "--repo-dir", str(repo_dir)
+            )
+            self.assertEqual(c_clean, 0)
+            clean_data = json.loads(out_clean)
+            self.assertEqual(clean_data["linked_worktrees"], [])
+            self.assertEqual(clean_data["warnings"], [])
+
+    def test_close_milestone_seq_and_staleness_warning(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "One", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Two", "--active")
+
+        # Reject negative --seq
+        c_neg, _, err_neg = self.run_cli("close-milestone", "--id", "M1", "--seq", "-1")
+        self.assertNotEqual(c_neg, 0)
+        self.assertIn("non-negative", err_neg)
+
+        # Closing without --seq while last_milestone_seq == 0 emits non-blocking warning
+        c1, _, err1 = self.run_cli("close-milestone", "--id", "M1")
+        self.assertEqual(c1, 0)
+        self.assertIn("last_milestone_seq", err1)
+        self.assertEqual(self.load_state()["last_milestone_seq"], 0)
+
+        # Closing with --seq updates last_milestone_seq and burnup_history without warning
+        c2, _, err2 = self.run_cli("close-milestone", "--id", "M2", "--seq", "55")
+        self.assertEqual(c2, 0)
+        self.assertEqual(err2, "")
+        state = self.load_state()
+        self.assertEqual(state["last_milestone_seq"], 55)
+        self.assertEqual(state["burnup_history"][-1]["seq"], 55)
+
+    def test_render_plain_mermaid_without_css_or_html(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Core <b>Engine</b>",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/a.py",
+            "--optimistic",
+            "2",
+            "--likely",
+            "4",
+            "--pessimistic",
+            "6",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Side Docs",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "docs/b.md",
+            "--optimistic",
+            "1",
+            "--likely",
+            "1",
+            "--pessimistic",
+            "1",
+        )
+        self.complete_task("T-01")
+        rc, _, err = self.run_cli("render", "--out", str(self.progress_file))
+        self.assertEqual(rc, 0, err)
+        md = self.progress_file.read_text(encoding="utf-8")
+
+        mermaid_blocks = re.findall(r"```mermaid\n(.*?)```", md, flags=re.DOTALL)
+        self.assertEqual(len(mermaid_blocks), 2)
+        flow_block = mermaid_blocks[0]
+        self.assertIn('T_01["T-01: Core Engine [CRIT] (100%, E=4.0)"]', flow_block)
+        self.assertIn('T_02["T-02: Side Docs (0%, E=1.0)"]', flow_block)
+        for block in mermaid_blocks:
+            self.assertNotIn("classDef", block)
+            self.assertNotIn("style ", block)
+            self.assertNotRegex(block, r"#[0-9a-fA-F]{3,6}")
+            self.assertNotRegex(block, r"<[^>]+>")
+
+    def test_subprocess_cli_from_different_working_directory(self) -> None:
+        other_cwd = self.root / "elsewhere"
+        other_cwd.mkdir()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT_DIR / "pm_track.py"),
+                "-f",
+                str(self.state_file),
+                "init",
+                "--project",
+                "CwdTest",
+                "--profile",
+                "Focused",
+                "--depth",
+                "1",
+            ],
+            cwd=str(other_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.state_file.exists())
 
 
 if __name__ == "__main__":

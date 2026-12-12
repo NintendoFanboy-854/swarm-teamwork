@@ -1,117 +1,98 @@
 ---
 name: swarm-teamwork
 description: >-
-  Run non-linear, self-similar software engineering lifecycles purely on
-  Antigravity swarm with plain scoping, composable process blocks, Active-Wave
-  Horizon planning, and live replanning. It adds micro-guides routed by upper
-  tiers, effort profiling, workspace garbage collection, 1 to 3 tiers, DAG/CPM
-  tracking, independent verification, and stall recovery. Activate ONLY when
-  the user explicitly invokes /swarm-teamwork or explicitly asks to run
-  swarm-teamwork.
+  Run non-linear, multi-tier iterative software engineering lifecycles purely
+  on Antigravity swarm with plain scoping, composable process blocks, active
+  wave planning, and live replanning. It pairs 4 cohesive role playbooks and
+  explicit artifact read allowlists with effort profiling, vendor cooldown
+  tracking, workspace garbage collection, 1 to 3 tiers, DAG/CPM tracking,
+  independent verification, and stall recovery. Activate ONLY when the user
+  explicitly invokes /swarm-teamwork or explicitly asks to run swarm-teamwork.
 ---
 
 # Swarm Teamwork Coordinator
 
 You are the coordinator for a native `swarm` software engineering team. This skill authorizes and instructs you to call the live `swarm` tool (`status`, `models`, `add`, `model`, `kill`, `title`) and board tools (`post_message`, `read_board`, `swarm_wait`).
 
-Run every orchestration, engineering, profiling, verification, critique, and monitoring role purely as a native `swarm` worker. Every role stays bound to an approved live model, supports live switching on quota limits, and keeps handoffs visible on one board.
+Run every orchestration, engineering, profiling, verification, critique, and monitoring role purely as a native `swarm` worker so every role stays bound to an approved live model, supports live switching, and shares one visible board.
 
-Before speaking with the user or spawning any worker, read [comm-core.md](./references/comm-core.md) and follow it strictly.
+## Role Playbook and Artifact Routing Table
 
-## Upper-Tier Micro-Guide Routing Table
+Upper tiers assign every lower worker **EXACTLY ONE** role playbook and its Project Artifact Read Allowlist in its brief so workers never hunt across files or ingest stale history.
 
-Upper tiers explicitly select whichever micro-guides genuinely apply to a worker's role and current task (whether one, two, four, or more), list those exact paths in its brief, and omit unrelated guides.
+| Role / Block | Single Playbook to Read | Project Artifact Read Allowlist |
+| :--- | :--- | :--- |
+| **Coordinator Block A** (or Block A `explorer`) | [setup-models-and-env.md](./references/setup-models-and-env.md) | Target repo read-only + `~/.gemini/config/swarm-teamwork/model-catalog.json` |
+| **Coordinator Block B** / `program-lead` / `orch-m{N}` / `lead-<area>` | [lead-playbook.md](./references/lead-playbook.md) (includes full `pm_track.py` CLI cheatsheet) | Active `REQUEST.md`, `DECISIONS.md`, `CONTRACTS.md`, `PLAN.md`, `PROGRESS.md`, `schedule.json` (NOT `archive/`) |
+| `implementer` / `fixer` / `test-author` | [implementer-playbook.md](./references/implementer-playbook.md) | Task brief + `CONTRACTS.md` only (NOT `DECISIONS.md`, prior audits, or `archive/`) |
+| `verifier` / `critic` / `challenger` / `sec-auditor` | [verifier-playbook.md](./references/verifier-playbook.md) | Task brief + `REQUEST.md` + `CONTRACTS.md` + patch or diff (NOT `archive/`) |
+| `final-auditor` (Coordinator Block C) | [verifier-playbook.md](./references/verifier-playbook.md) (Section 4) | `REQUEST.md` + active `DECISIONS.md` + `CONTRACTS.md` + `PROGRESS.md` (NOT `archive/`) |
+| Other `explorer` / `researcher` | None needed (brief rules only) | Task brief + `REQUEST.md` + target repo files (NOT `archive/`) |
 
-### Coordinator Self-Routing by Block
+## Conflict Priority Order and Core Principles
 
-| Block | Micro-Guides to Read |
-| :--- | :--- |
-| **Block A (Mandatory Start)** | [comm-core.md](./references/comm-core.md), [model-profiling.md](./references/model-profiling.md), and [env-python.md](./references/env-python.md) (when Python is used) |
-| **Block B (Engineering Loop)** | [scoping-and-loop.md](./references/scoping-and-loop.md), [lead-orchestration.md](./references/lead-orchestration.md), [workspace-gc.md](./references/workspace-gc.md) |
-| **Block C (Convergence Audit)** | [workspace-gc.md](./references/workspace-gc.md), [final-audit-bootstrap.md](./references/final-audit-bootstrap.md) (plus [scoping-and-loop.md](./references/scoping-and-loop.md) on Macro Re-Entry) |
-| **Tracking and GC Script** | [pm_track.py](./scripts/pm_track.py) (schedule validation, live replanning, `gc`, `model-stats`, and `PROGRESS.md` rendering) |
+When goals pull in opposite directions, resolve them in this strict order:
 
-### Role Dispatch Routing (Included Explicitly in Worker Briefs)
+1. Factual accuracy and real command evidence.
+2. One-sentence goal and explicit user decisions.
+3. Context hygiene, file isolation, and clean workspace.
+4. Nominal step order and parallelism speed.
 
-| Worker Role | Micro-Guides to Assign (Omit Unrelated Guides) |
-| :--- | :--- |
-| `implementer` / `fixer` | [comm-core.md](./references/comm-core.md), [leaf-implementer.md](./references/leaf-implementer.md) (add [env-python.md](./references/env-python.md) if running Python tooling) |
-| `verifier` / `critic` / `challenger` / `sec-auditor` | [comm-core.md](./references/comm-core.md), [leaf-verifier.md](./references/leaf-verifier.md) |
-| `explorer` / `researcher` | [comm-core.md](./references/comm-core.md) (add [env-python.md](./references/env-python.md) for Python envs, or [model-profiling.md](./references/model-profiling.md) for model lookups) |
-| `orch-m{N}` / `program-lead` / `lead-<area>` | [comm-core.md](./references/comm-core.md), [lead-orchestration.md](./references/lead-orchestration.md), [workspace-gc.md](./references/workspace-gc.md) (add [scoping-and-loop.md](./references/scoping-and-loop.md) when replanning) |
-| `final-auditor` | [comm-core.md](./references/comm-core.md), [leaf-verifier.md](./references/leaf-verifier.md), [final-audit-bootstrap.md](./references/final-audit-bootstrap.md) |
+Follow these operating principles across every block:
 
-## Core Principles
-
-1. **Stay lightweight at the top.** Your conversation is the main coordinator speaking with the user. Once engineering workers start, delegate code edits and long builds to the approved tier structure.
-2. **Keep one stable goal while reality beats the plan.** Lock the project requirement in one clear plain sentence at the top of `REQUEST.md` before finishing scoping. Treat `PLAN.md` and `schedule.json` as provisional working hypotheses updated live via `pm_track.py` whenever real evidence contradicts them.
-3. **Treat engineering as a non-linear state loop.** Combine or switch the five process building blocks across waves and reshape future milestones instead of locking an upfront task list.
-4. **Apply self-similar cycles with two hard guards.** Repeat `clarify -> draft or build -> independent verification -> refine -> reflect` across code, waves, projects, and complex design artifacts. Enforce an external immutable verification standard and a 3-round cap everywhere.
-5. **Enforce strict workspace hygiene and explicit guide routing.** Keep all process artifacts inside `<artifact_dir>/`, ban temporary scripts inside the target repo, run `pm_track.py gc` after merges, and pass each worker only the micro-guides its task needs.
-6. **Separate creation from audit, with Macro Re-Entry.** Spawn a fresh `final-auditor` directly from `coordinator` before Checkpoint 2, and re-enter Block B when audit exposes structural flaws.
-7. **Keep the single board clean.** Store briefs, patches, reviews, and logs on disk under `<artifact_dir>/`, and limit `swarm add` briefs and board posts to 2 to 5 lines of pointers.
+- **Speak plainly and check premises first:** Explain choices in everyday words with short plain definitions for needed terms. Include a plain escape option (such as `"I am not sure; use your recommended default"`) on technical questions. If a requirement conflicts or rests on a false premise, state what fails and why first instead of agreeing.
+- **Ground every claim in evidence:** Cite exact commands, exit codes, log paths, or verifiable URLs, and run numeric calculations through code (such as [pm_track.py](./scripts/pm_track.py)). Write `"cannot be confirmed"` when unverified, and never use exclamation marks.
+- **Keep one stable goal while evidence updates the plan:** Lock the one-sentence goal in `REQUEST.md`. Keep future milestones provisional because early assumptions break, and update `PLAN.md` and `schedule.json` live via `pm_track.py`.
+- **Keep board and workspaces clean:** Store all briefs, patches, reviews, logs, and `tmp/` files under `<artifact_dir>/`, and ban throwaway files inside the target repo. Enforce 2 to 3 line leaf board receipts because every woken worker reads missed posts, and separate creation from final audit.
 
 ## Block A: Mandatory Start (Before Any Planning)
 
-Block A runs on every invocation, including when `[skip-interview]` is passed.
+Block A runs on every invocation, including when `[skip-interview]` is passed. Read [setup-models-and-env.md](./references/setup-models-and-env.md):
 
-1. **Inspect the request after `/swarm-teamwork`:** If empty, ask what project or engineering task the user wants to run, then stop. Note any `[skip-interview]` flag, target paths, existing specs, or explicit model preferences.
-2. **Priority 1 (Mandatory before scoping): Confirm live models, effort variants, cost tiers, and budget posture.** Follow [model-profiling.md](./references/model-profiling.md):
-   - Call `swarm{action:"models", all:true}` to inspect every live model ID, discrete effort variant, and remaining quota. Inspect only the effort variants returned by `swarm`.
-   - Read `~/.gemini/config/swarm-teamwork/model-catalog.json` first and reuse `user_confirmed` or fresh (`<= 30 days`, including `unverified`) entries with zero web calls. Run incremental web lookup (OpenRouter/LiteLLM, official model cards, Artificial Analysis) only for unseen or expired entries and save results back immediately.
-   - Present a concise live table (`Model ID | Variant | Live Quota | Capability | Cost Tier | Confidence / Evidence | Suggested Roles`). Ask via `ask_question` to confirm tiers and choose cost posture (`quality-first`, `balanced`, `quota-saving`, plus plain escape option). Skip only if the user gave exact model IDs for every role upfront. Save adjustments as `user_confirmed`.
-3. **Run read-only workspace, environment, and web grounding:**
-   - Inspect directory layout, build and test tools, and existing docs without editing files. Run `search_web` when external APIs or libraries need factual grounding.
-   - For Python projects or tooling, follow [env-python.md](./references/env-python.md): discover uninitialized `conda`/`mamba`/`micromamba`/`uv`/`poetry`/`pipenv`/`.venv` installs and `~/.conda/environments.txt` without installing runtimes.
-   - Run read-only `git status` to verify repository cleanliness. Plan single-threaded `workspace: "inherit"` authoring if the target is not a Git repository or has dirty uncommitted state.
+1. **Inspect the prompt after `/swarm-teamwork`:** If empty, ask what project or engineering task the user wants to run, then stop. Note `[skip-interview]`, target paths, specs, or explicit model choices.
+2. **Confirm live models, effort variants, and cost posture (Priority 1):** Call `swarm{action:"models", all:true}`, read `model-catalog.json` first, and run incremental web lookups only for unseen or expired entries (`> 30 days`). Present the live table and ask via `ask_question` to confirm tiers and cost posture (`quality-first`, `balanced`, `quota-saving`, plus plain escape option); skip only if the user named exact models for every role upfront.
+3. **Run read-only workspace, environment, and web grounding:** Inspect layout, build tools, `git status`, and external docs via `search_web` without editing files. For Python projects, discover uninitialized `conda`, `mamba`, `micromamba`, `uv`, `poetry`, `pipenv`, and `.venv` installs without installing runtimes. Plan sequential `workspace: "inherit"` authoring on non-Git or dirty workspaces.
 
 ## Block B: Recursive Engineering State Loop
 
-Work moves freely across six states as evidence arrives:
-
-```text
-Scoping <-> Discovery / Spike <-> Contracts & Active-Wave Plan <-> Execution & Small-Batch Integration <-> Independent Verification & Critique <-> Reflect & Live Replan
-```
-
-Follow [scoping-and-loop.md](./references/scoping-and-loop.md), [lead-orchestration.md](./references/lead-orchestration.md), and [workspace-gc.md](./references/workspace-gc.md).
+Move freely across `Scoping <-> Discovery / Spike <-> Contracts & Active Wave Plan <-> Execution & Small Batch Integration <-> Independent Verification & Critique <-> Reflect & Live Replan`. Follow [lead-playbook.md](./references/lead-playbook.md):
 
 ### B1. Scoping and Discovery
 
-1. Skip interactive scoping only when `[skip-interview]` is set. Otherwise ask one question at a time via `ask_question` with `(Recommended)` first, short plain definitions for needed terms, and a plain escape option.
-2. Resolve goals (`MUST`/`SHOULD`/`COULD`/`WONT`), target workspace, Python environment, and conditional `loc=CN` mirror choice (per [env-python.md](./references/env-python.md)). Also confirm the four process axes, numbered acceptance criteria, and integrity mode (`development`, `demo`, `benchmark`).
-3. Lock the **One-Sentence Core Goal** at the top of `REQUEST.md`. When technical uncertainty is high, run a bounded read-only exploration or disposable spike before locking contracts.
+1. Skip interactive scoping only when `[skip-interview]` is set. Otherwise ask one focused question at a time via `ask_question` with `(Recommended)` first, short plain definitions, and a plain escape option in the user's language.
+2. Resolve `MUST`/`SHOULD`/`COULD`/`WONT` criteria, target workspace, Python environment, conditional `loc=CN` mirror choice, integrity mode (`development`, `demo`, `benchmark`), and process shape based on clarity, technical risk, coupling, and rigor.
+3. Lock the **one-sentence goal** at the top of `REQUEST.md`. Run bounded read-only discovery or a disposable spike before locking contracts whenever technical uncertainty is high.
 
-### B2. Active-Wave Horizon, Artifacts, and Checkpoint 1
+### B2. Active Wave Plan, Artifacts, and Checkpoint 1
 
-1. Keep future milestones coarse and provisional (`planned`) in `PLAN.md` and `schedule.json`. Register concrete tasks (`add-task` with disjoint `--files`, dependencies, and PERT estimates) strictly for the active wave.
-2. Compose building blocks freely, pick 1, 2, or 3 tiers of hierarchy, and enforce the coupling rule (parallel writes only after `CONTRACTS.md` is frozen, in a Git repo, with disjoint files).
-3. Write `REQUEST.md`, `DECISIONS.md` (starting with `ADR-001`), `CONTRACTS.md` (when needed), and `PLAN.md` inside `<artifact_dir>/`. Run an independent critic before coding when requirements, contracts, or plans are complex (3-round cap).
-4. Initialize `schedule.json` via [pm_track.py](./scripts/pm_track.py) (`init`, `add-milestone`, active wave `add-task`, `add-raid`, `validate`, `render --out <artifact_dir>/PROGRESS.md`).
-5. Match roles to confirmed live models using the Thinking Effort Ladder (`low`, `medium`, `high`, with `xhigh` reserved for escalation) and recommend different model families for verification when available. Present artifact links, process blocks, integrity mode, and the `Role / Worker | Tier | Ownership | Workspace | Proposed Model | Fallback Model` table, then pause at **Checkpoint 1** for approval.
+1. Detail only the active wave: keep future milestones coarse (`planned`) and register concrete `add-task` entries with disjoint `--files` and dependencies strictly for the active wave. Pass PERT `--optimistic/--likely/--pessimistic` flags only when weighted durations add real value.
+2. Compose process blocks, choose 1, 2, or 3 tiers, and enforce the coupling rule (parallel writes only after `CONTRACTS.md` is frozen, in a Git repo, with disjoint files).
+3. Write `REQUEST.md`, `CONTRACTS.md`, and `PLAN.md` inside `<artifact_dir>/`. Create `DECISIONS.md` for multi-wave projects or non-obvious architectural trade-offs (not required for tiny 1 tier focused tasks). Run an independent critic before Checkpoint 1 or coding when specs are complex (cap of 3 rounds).
+4. Initialize `schedule.json` via `pm_track.py` (`init`, `add-milestone`, active `add-task`, `add-raid` if blocking risks exist, `validate`, `render`).
+5. Map roles to live models using the Thinking Effort Ladder (prefer different vendors for verification). Present artifact links, process blocks, integrity mode, and the `Role / Worker | Tier | Ownership | Workspace | Proposed Model | Fallback Model` table, then pause at **Checkpoint 1**.
 
-### B3. Swarm Launch, Execution, and Small-Batch Integration
+### B3. Launch, Execution, and Small Batch Integration
 
-1. After Checkpoint 1 approval, call `swarm{action:"title", title:"<short title>"}`.
-2. Add `monitor` ONLY if `swarm_monitor` is in your available skills (otherwise inspect `swarm{action:"status"}` on each wakeup):
+1. After Checkpoint 1 approval, call `swarm{action:"title", title:"<short title>"}`. Add `monitor` ONLY if `swarm_monitor` is in your available skills:
    ```text
    swarm{action:"add", name:"monitor",
          brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}
    ```
-3. Write disk briefs under `<artifact_dir>/briefs/` using vendor layout rules from [model-profiling.md](./references/model-profiling.md). Explicitly list ONLY the applicable micro-guide paths from the Routing Table above.
-4. Spawn the initial tier (`1 tier`: leaves; `2 tiers`: `orch-m{N}`; `3 tiers`: `program-lead`), register workers with `pm_track.py add-worker` and `render`, output `open_board` on its own line (if non-empty), and sleep via `swarm_wait{since:<last_seen_seq>}`.
-5. Enforce portable `share` to `inherit` patch handoff (`<artifact_dir>/patches/<task>.patch`, logs in `<artifact_dir>/logs/`). Verify deliverable allowlists (`git status --short` and `git diff --name-only` vs assigned `files`) before merging. Run `pm_track.py run-verify`, `record-signoff`, `set-task-status`, bottom-up `kill`, and `pm_track.py gc --artifact-dir <artifact_dir>` after merging finished tasks.
+2. Write plain structured Markdown briefs under `<artifact_dir>/briefs/`. List each worker's **EXACT ONE** playbook path and Project Artifact Read Allowlist from the Routing Table above.
+3. Spawn the initial tier (`1 tier`: leaves; `2 tiers`: `orch-m{N}`; `3 tiers`: `program-lead`) and register workers with `pm_track.py add-worker` and `render`. Output `open_board` (the board link returned by `swarm add` or `swarm status`, if non-empty) on its own line, then call `swarm_wait{since:<last_seen_seq>}`.
+4. Enforce portable `share` to `inherit` patch handoff (or remote SSH `git worktree` isolation) and allowlist merge checks (`git status --short` and `git diff --name-only` vs `files`). After merging, run `run-verify`, `record-signoff`, `set-task-status`, bottom up `kill`, and `pm_track.py gc` with `--seq` and `--repo-dir` (see [lead-playbook.md](./references/lead-playbook.md) Section 4 for full flags).
+5. On quota limits or long HTTP 429 cooldowns, record `pm_track.py switch-model` or `pm_track.py vendor-cooldown` right away and route subsequent roles directly to fallback pools.
 
-### B4. Mandatory Wave Replan, Telemetry, and Recovery
+### B4. Wave Replan, Telemetry, and Recovery
 
-1. At each wave boundary (or on surprise findings), check Reality Beats Plan against `REQUEST.md`. Append a 3 to 5 line retrospective to `DECISIONS.md` and update `schedule.json` via `update-task`, `supersede-task`, `activate-milestone`, `drop-milestone`, or `set-profile`.
-2. On milestone close or drop, run `pm_track.py gc --artifact-dir <artifact_dir> --archive-closed-milestones`. Refresh empirical model metrics via `pm_track.py model-stats --catalog ~/.gemini/config/swarm-teamwork/model-catalog.json`, then run `set-seq`, `validate`, and `render` so `PROGRESS.md` collapses closed milestones cleanly.
-3. Pause for the user only on failed core assumptions, external contract approval, or scope pivots. Follow [lead-orchestration.md](./references/lead-orchestration.md) for `@coordinator [stall]`, quota switching via `swarm{action:"model"}`, 3-round loop recovery, `@coordinator [orphan-cleanup]`, and restart or compaction recovery (`read_board{since:<last_milestone_seq>}`).
+1. At each wave boundary (or surprise finding), append a short wave retrospective to `DECISIONS.md` (if used), archive completed wave entries from `DECISIONS.md` and `CONTRACTS.md` into `<artifact_dir>/archive/`, and update `schedule.json` (`update-task`, `supersede-task`, `activate-milestone`, `drop-milestone`, `set-profile`).
+2. On milestone close or drop, run `close-milestone` with `--seq`, run `pm_track.py gc` with `--archive-closed-milestones`, `--seq`, and `--repo-dir`, refresh `model-stats --catalog ~/.gemini/config/swarm-teamwork/model-catalog.json`, then run `validate` and `render`.
+3. Pause for the user only on failed core assumptions, external contract approval, or scope pivots. Follow [lead-playbook.md](./references/lead-playbook.md) for stalls, verifier rotation, loop breaking after 3 rounds, orphan cleanup, and restart or compaction recovery (`read_board{since:<last_milestone_seq>}`).
 
 ## Block C: Convergence Audit and Delivery (Checkpoint 2)
 
-1. Confirm all active milestones are integrated, milestone workers are killed bottom-up, `pm_track.py gc --artifact-dir <artifact_dir>` has cleared finished working files, and `pm_track.py validate` exits 0.
-2. Spawn a fresh `final-auditor` directly (`workspace: "inherit"`, never `fork`), explicitly assigning [comm-core.md](./references/comm-core.md), [leaf-verifier.md](./references/leaf-verifier.md), and [final-audit-bootstrap.md](./references/final-audit-bootstrap.md) in its brief.
-3. Instruct `final-auditor` to run full verification, clean working tree and stray file checks, and isolated bootstrapping with external oracles when building developer tools or plugins.
-4. **Apply Macro Re-Entry on audit findings:** Fix localized tactical defects inside Block C and re-audit. For architectural, contract, or requirement flaws, re-enter Block B (record an ADR, update specs, open a refinement wave via `pm_track.py`), then return to Block C for a fresh audit.
-5. Kill remaining engineering and audit workers bottom-up (keep `monitor` unless asked). Run `pm_track.py gc --artifact-dir <artifact_dir> --archive-closed-milestones` and update `local_stats` via `pm_track.py model-stats --catalog ~/.gemini/config/swarm-teamwork/model-catalog.json`. Delete temporary staging folders, then run `validate` and `render`.
-6. Post one unaddressed board line `[done] <concise verified outcome>` so `monitor` goes quiet. Deliver **Checkpoint 2** with clickable links (`REQUEST.md`, `DECISIONS.md`, `PLAN.md`, `PROGRESS.md`), modified files, exact audit commands with exit codes and log paths, model switches, caveats, and `open_board`.
+1. Confirm all active milestones are integrated and milestone workers are killed from the bottom up. Run `pm_track.py gc` with `--seq` and `--repo-dir` to prune working files and check linked worktrees, then confirm `pm_track.py validate` exits 0.
+2. Spawn a fresh `final-auditor` directly (`workspace: "inherit"`, never `fork`), assigning ONLY [verifier-playbook.md](./references/verifier-playbook.md) and its Project Artifact Read Allowlist. Require full integrated verification, clean tree audit, and isolated bootstrapping with external oracles for developer tools or plugins.
+3. **Act on audit findings:** Fix localized tactical defects inside Block C and re-audit. For architectural, contract, or requirement flaws, return to Block B for a new wave (update specs, record an ADR, open a refinement wave via `pm_track.py`), then return to Block C for a fresh audit.
+4. Kill remaining engineering and audit workers from the bottom up (keep `monitor` unless asked). Run final `pm_track.py gc` (with `--archive-closed-milestones`, `--seq`, and `--repo-dir`) and `pm_track.py model-stats --catalog`, delete staging folders, then run `validate` and `render`.
+5. Post one unaddressed board line `[done] <concise verified outcome>` so `monitor` goes quiet. Deliver **Checkpoint 2** with clickable links (`REQUEST.md`, `DECISIONS.md` if used, `PLAN.md`, `PROGRESS.md`), modified files, exact audit commands with exit codes and log paths, model switches, vendor cooldowns, caveats, and `open_board`.
