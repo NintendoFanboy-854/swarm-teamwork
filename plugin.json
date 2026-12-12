@@ -1,10 +1,10 @@
 {
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/NintendoFanboy-854/swarm-teamwork",
-  "description": "Run non-linear, self-similar software engineering lifecycles purely on Antigravity swarm with composable process blocks, live replanning during execution, 1 to 3 tiers of hierarchy, local model cache profiling, DAG/CPM tracking, independent verification, and stall monitoring.",
+  "description": "Run non-linear, self-similar software engineering lifecycles purely on Antigravity swarm with composable process blocks, live replanning, and 1 to 3 hierarchy tiers. It adds micro-guides routed by upper tiers, effort variant profiling, workspace garbage collection, DAG/CPM tracking, independent verification, and stall monitoring.",
   "suggestedPrompts": [
     "/swarm-teamwork Build a multi-module feature with process selection, custom live models, DAG scheduling, and independent verification",
     "/swarm-teamwork Migrate a legacy module using characterization tests, small-batch integration, and cross-model blind audit",

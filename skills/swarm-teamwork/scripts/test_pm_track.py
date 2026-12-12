@@ -2044,6 +2044,722 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertIn("retired", err_revive.lower())
         self.assertEqual(self.run_cli("validate")[0], 0)
 
+    def test_gc_safety_guards(self) -> None:
+        self.init_default(depth=1)
+
+        # Non-existent directory must fail
+        missing_dir = self.root / "does_not_exist"
+        c_miss, _, err_miss = self.run_cli("gc", "--artifact-dir", str(missing_dir))
+        self.assertNotEqual(c_miss, 0)
+        self.assertIn("does not exist", err_miss.lower())
+
+        # File path instead of directory must fail
+        not_a_dir = self.root / "plain.txt"
+        not_a_dir.write_text("hi", encoding="utf-8")
+        c_file, _, err_file = self.run_cli("gc", "--artifact-dir", str(not_a_dir))
+        self.assertNotEqual(c_file, 0)
+        self.assertIn("not a directory", err_file.lower())
+
+        # Filesystem or drive root must be refused
+        drive_root = Path(self.root.resolve().anchor)
+        c_root, _, err_root = self.run_cli("gc", "--artifact-dir", str(drive_root))
+        self.assertNotEqual(c_root, 0)
+        self.assertIn("root", err_root.lower())
+
+    def test_gc_dry_run_real_deletion_and_archive_closed_milestones(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Phase 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Dropped Phase")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "Phase 3", "--active")
+
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-done",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M1",
+        )
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-live",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M3",
+        )
+
+        # M1 tasks: T-01 done, T-02 cancelled
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Done task",
+            "--owner-worker",
+            "impl-done",
+            "--files",
+            "src/t1.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Cancelled M1 task",
+            "--owner-worker",
+            "impl-done",
+            "--files",
+            "src/t2.py",
+        )
+        self.complete_task("T-01")
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-02",
+                "--status",
+                "cancelled",
+                "--reason",
+                "Obsolete",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-done")[0], 0)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1")[0], 0)
+
+        # M2 task: T-03 cancelled when M2 is dropped
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M2",
+            "--title",
+            "Dropped task",
+            "--owner-worker",
+            "impl-live",
+            "--files",
+            "src/t3.py",
+        )
+        self.assertEqual(
+            self.run_cli("drop-milestone", "--id", "M2", "--reason", "Cut scope")[0], 0
+        )
+
+        # M3 tasks: T-04 active in_progress, T-05 superseded
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-04",
+            "--milestone",
+            "M3",
+            "--title",
+            "Active task",
+            "--owner-worker",
+            "impl-live",
+            "--files",
+            "src/t4.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-05",
+            "--milestone",
+            "M3",
+            "--title",
+            "Superseded task",
+            "--owner-worker",
+            "impl-live",
+            "--files",
+            "src/t5.py",
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-04", "--status", "in_progress")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-05",
+                "--status",
+                "superseded",
+                "--replaced-by",
+                "T-04",
+                "--reason",
+                "Merged into T-04",
+            )[0],
+            0,
+        )
+
+        # Populate artifact directory
+        art = self.root / "artifacts"
+        for sub in ("patches", "briefs", "reviews", "logs", "tmp/impl-done/nested", "tmp/impl-live", "custom"):
+            (art / sub).mkdir(parents=True, exist_ok=True)
+
+        for tid in ("T-01", "T-02", "T-03", "T-04", "T-05"):
+            (art / "patches" / f"{tid}.patch").write_text("diff", encoding="utf-8")
+            (art / "briefs" / f"{tid}.md").write_text("brief", encoding="utf-8")
+            (art / "logs" / f"{tid}-unit.log").write_text(f"log-{tid}", encoding="utf-8")
+
+        (art / "reviews" / "T-01-r1.md").write_text("r1", encoding="utf-8")
+        (art / "reviews" / "T-01-r2.md").write_text("r2", encoding="utf-8")
+        (art / "reviews" / "T-02-r1.md").write_text("r1", encoding="utf-8")
+        (art / "reviews" / "T-04-r1.md").write_text("r1-active", encoding="utf-8")
+        (art / "reviews" / "T-05-r1.md").write_text("r1-sup", encoding="utf-8")
+        (art / "tmp" / "impl-done" / "nested" / "scratch.txt").write_text("tmp", encoding="utf-8")
+        (art / "tmp" / "impl-live" / "keep.txt").write_text("live", encoding="utf-8")
+        (art / "custom" / "keep.txt").write_text("untouched", encoding="utf-8")
+        (art / "README.txt").write_text("root-keep", encoding="utf-8")
+
+        replan_before = len(self.load_state()["replan_log"])
+
+        # Dry run must report all targets without mutating disk or schedule.json
+        c_dry, out_dry, err_dry = self.run_cli(
+            "gc",
+            "--artifact-dir",
+            str(art),
+            "--dry-run",
+            "--archive-closed-milestones",
+        )
+        self.assertEqual(c_dry, 0, err_dry)
+        dry_payload = json.loads(out_dry)
+        self.assertTrue(dry_payload["dry_run"])
+
+        # Check removable entries reported
+        removed_joined = "\n".join(dry_payload["removed"])
+        for expected in (
+            "patches/T-01.patch",
+            "briefs/T-01.md",
+            "reviews/T-01-r1.md",
+            "reviews/T-01-r2.md",
+            "patches/T-02.patch",
+            "briefs/T-02.md",
+            "reviews/T-02-r1.md",
+            "patches/T-03.patch",
+            "briefs/T-03.md",
+            "patches/T-05.patch",
+            "briefs/T-05.md",
+            "reviews/T-05-r1.md",
+            "tmp/impl-done",
+        ):
+            self.assertIn(expected, removed_joined)
+        self.assertNotIn("T-04", removed_joined)
+        self.assertNotIn("impl-live", removed_joined)
+        self.assertNotIn("custom", removed_joined)
+
+        # Check archived entries reported (M1 closed + M2 dropped, NOT M3 active)
+        archived_joined = "\n".join(dry_payload["archived"])
+        self.assertIn("archive/M1/logs/T-01-unit.log", archived_joined)
+        self.assertIn("archive/M1/logs/T-02-unit.log", archived_joined)
+        self.assertIn("archive/M2/logs/T-03-unit.log", archived_joined)
+        self.assertNotIn("T-04-unit.log", archived_joined)
+        self.assertNotIn("T-05-unit.log", archived_joined)
+
+        # Verify dry-run changed nothing on disk or in schedule.json
+        self.assertTrue((art / "patches" / "T-01.patch").exists())
+        self.assertTrue((art / "tmp" / "impl-done" / "nested" / "scratch.txt").exists())
+        self.assertTrue((art / "logs" / "T-01-unit.log").exists())
+        self.assertFalse((art / "archive").exists())
+        self.assertEqual(len(self.load_state()["replan_log"]), replan_before)
+
+        # Real run without --archive-closed-milestones deletes artifacts but leaves logs in place
+        c_no_arch, out_no_arch, err_no_arch = self.run_cli(
+            "gc", "--artifact-dir", str(art), file_after=True
+        )
+        self.assertEqual(c_no_arch, 0, err_no_arch)
+        no_arch_payload = json.loads(out_no_arch)
+        self.assertFalse(no_arch_payload["dry_run"])
+        self.assertEqual(no_arch_payload["archived"], [])
+        self.assertFalse((art / "patches" / "T-01.patch").exists())
+        self.assertFalse((art / "briefs" / "T-02.md").exists())
+        self.assertFalse((art / "reviews" / "T-01-r1.md").exists())
+        self.assertFalse((art / "reviews" / "T-01-r2.md").exists())
+        self.assertFalse((art / "reviews" / "T-05-r1.md").exists())
+        self.assertFalse((art / "tmp" / "impl-done").exists())
+        # Logs still in logs/ because --archive-closed-milestones was omitted
+        self.assertTrue((art / "logs" / "T-01-unit.log").exists())
+
+        # Now run with --archive-closed-milestones to move closed/dropped milestone logs
+        c_arch, out_arch, err_arch = self.run_cli(
+            "gc", "--artifact-dir", str(art), "--archive-closed-milestones"
+        )
+        self.assertEqual(c_arch, 0, err_arch)
+        arch_payload = json.loads(out_arch)
+        self.assertFalse(arch_payload["dry_run"])
+        self.assertEqual(len(arch_payload["archived"]), 3)
+        self.assertFalse((art / "logs" / "T-01-unit.log").exists())
+        self.assertFalse((art / "logs" / "T-02-unit.log").exists())
+        self.assertFalse((art / "logs" / "T-03-unit.log").exists())
+        self.assertEqual(
+            (art / "archive" / "M1" / "logs" / "T-01-unit.log").read_text(encoding="utf-8"),
+            "log-T-01",
+        )
+        self.assertEqual(
+            (art / "archive" / "M1" / "logs" / "T-02-unit.log").read_text(encoding="utf-8"),
+            "log-T-02",
+        )
+        self.assertEqual(
+            (art / "archive" / "M2" / "logs" / "T-03-unit.log").read_text(encoding="utf-8"),
+            "log-T-03",
+        )
+
+        # Active task files, open milestone logs, live worker tmp, and unrelated files are preserved
+        self.assertTrue((art / "patches" / "T-04.patch").exists())
+        self.assertTrue((art / "briefs" / "T-04.md").exists())
+        self.assertTrue((art / "reviews" / "T-04-r1.md").exists())
+        self.assertTrue((art / "logs" / "T-04-unit.log").exists())
+        self.assertTrue((art / "logs" / "T-05-unit.log").exists())
+        self.assertTrue((art / "tmp" / "impl-live" / "keep.txt").exists())
+        self.assertTrue((art / "custom" / "keep.txt").exists())
+        self.assertTrue((art / "README.txt").exists())
+
+        # Replan log recorded gc entries and schedule remains valid
+        state = self.load_state()
+        self.assertEqual(state["replan_log"][-1]["action"], "gc")
+        self.assertIn("archived 3 log(s)", state["replan_log"][-1]["detail"])
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_render_compact_closed_and_dropped_milestones(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Foundation", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Optional Scope")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "Delivery", "--active")
+
+        # M1: T-01 done, T-02 cancelled -> close M1
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Historical Core",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/m1_a.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Historical Extra",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/m1_b.py",
+        )
+        self.complete_task("T-01")
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-02",
+                "--status",
+                "cancelled",
+                "--reason",
+                "Not needed",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1")[0], 0)
+
+        # M2: T-03 -> drop M2
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M2",
+            "--title",
+            "Dropped Feature",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "src/m2.py",
+        )
+        self.assertEqual(
+            self.run_cli("drop-milestone", "--id", "M2", "--reason", "Cut")[0], 0
+        )
+
+        # M3 (active): T-04 with verification log, T-05 todo
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-04",
+            "--milestone",
+            "M3",
+            "--title",
+            "Active API",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "src/m3_api.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-05",
+            "--milestone",
+            "M3",
+            "--title",
+            "Active CLI",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "src/m3_cli.py",
+            "--deps",
+            "T-04",
+        )
+        pass_cmd = f'"{sys.executable}" -c "print(\'m3-ok\')"'
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-04",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "smoke",
+            )[0],
+            0,
+        )
+
+        r_code, _, r_err = self.run_cli("render", "--out", str(self.progress_file))
+        self.assertEqual(r_code, 0, r_err)
+        md = self.progress_file.read_text(encoding="utf-8")
+
+        # All 8 existing section headings remain intact
+        for heading in (
+            "## 1. Project Overview",
+            "## 2. Task Dependency Graph (Active Milestone CPM)",
+            "## 3. Active-Wave Schedule (PERT and CPM)",
+            "## 4. Scope vs Completion Burnup",
+            "## 5. Worker Hierarchy",
+            "## 6. RAID Register",
+            "## 7. Verification Evidence Ledger",
+            "## 8. Plan Evolution Log",
+        ):
+            self.assertIn(heading, md)
+
+        # Section 3 shows M3 active rows and compact Closed / Dropped Milestones Summary
+        sec3 = md[
+            md.index("## 3. Active-Wave Schedule") : md.index("## 4. Scope vs Completion Burnup")
+        ]
+        self.assertIn("`T-04`", sec3)
+        self.assertIn("`T-05`", sec3)
+        self.assertNotIn("`T-01`", sec3)
+        self.assertNotIn("`T-02`", sec3)
+        self.assertNotIn("`T-03`", sec3)
+        self.assertIn("### Closed / Dropped Milestones Summary", sec3)
+        self.assertIn("| Milestone ID | Title | Status | Done Tasks | Retired Tasks |", sec3)
+        self.assertIn("| `M1` | Foundation | `closed` | 1 | 1 |", sec3)
+        self.assertIn("| `M2` | Optional Scope | `dropped` | 0 | 1 |", sec3)
+
+        # Section 7 shows only open-milestone tasks (T-04, T-05), not closed/dropped M1/M2 tasks
+        sec7 = md[
+            md.index("## 7. Verification Evidence Ledger") : md.index("## 8. Plan Evolution Log")
+        ]
+        self.assertIn("`T-04`", sec7)
+        self.assertIn("`T-05`", sec7)
+        self.assertNotIn("`T-01`", sec7)
+        self.assertNotIn("`T-02`", sec7)
+        self.assertNotIn("`T-03`", sec7)
+
+        # Forbidden prose/syntax checks
+        self.assertNotIn("gantt", md.lower())
+        self.assertNotIn("\x21", md)
+        self.assertNotIn("\u2014", md)
+
+    def test_model_stats_json_markdown_and_catalog_merge(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+
+        workers_spec = [
+            ("impl-a1", "implementer", "model-alpha"),
+            ("impl-a2", "implementer", "model-alpha"),
+            ("impl-b1", "implementer", "model-beta"),
+            ("impl-u1", "implementer", "model-unlisted"),
+            ("crit-1", "verifier", "model-verifier"),
+        ]
+        for wname, role, model in workers_spec:
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker",
+                    "--name",
+                    wname,
+                    "--parent",
+                    "coordinator",
+                    "--tier",
+                    "1",
+                    "--role",
+                    role,
+                    "--model",
+                    model,
+                    "--workspace",
+                    "share",
+                )[0],
+                0,
+            )
+
+        for tid, owner, fname in (
+            ("T-01", "impl-a1", "src/f1.py"),
+            ("T-02", "impl-a2", "src/f2.py"),
+            ("T-03", "impl-a1", "src/f3.py"),
+            ("T-04", "impl-b1", "src/f4.py"),
+            ("T-05", "impl-u1", "src/f5.py"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-task",
+                    "--id",
+                    tid,
+                    "--milestone",
+                    "M1",
+                    "--title",
+                    f"Task {tid}",
+                    "--owner-worker",
+                    owner,
+                    "--files",
+                    fname,
+                )[0],
+                0,
+            )
+
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+
+        # T-01 (model-alpha): first-pass done (1 pass verify, 0 fail signoffs)
+        self.complete_task("T-01", verifier="crit-1")
+
+        # T-02 (model-alpha): 1 fail verify + 1 pass verify, 1 fail signoff + 1 pass signoff -> done (not first-pass)
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-02",
+                "--cmd",
+                fail_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "v1",
+            )[0],
+            1,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-02",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "fail",
+                "--round",
+                "1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-02",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "v2",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-02",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "pass",
+                "--round",
+                "2",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-02", "--status", "done")[0], 0
+        )
+
+        # T-03 (model-alpha): in_progress with 1 failed verification
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-03",
+                "--cmd",
+                fail_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "v1",
+            )[0],
+            1,
+        )
+
+        # T-04 (model-beta): 2 consecutive rejection rounds, not done
+        for r in (1, 2):
+            self.assertEqual(
+                self.run_cli(
+                    "record-signoff",
+                    "--task",
+                    "T-04",
+                    "--verifier",
+                    "crit-1",
+                    "--verdict",
+                    "fail",
+                    "--round",
+                    str(r),
+                )[0],
+                0,
+            )
+
+        # T-05 (model-unlisted): first-pass done
+        self.complete_task("T-05", verifier="crit-1")
+
+        # 1. JSON output without catalog
+        c_json, out_json, err_json = self.run_cli("model-stats")
+        self.assertEqual(c_json, 0, err_json)
+        data = json.loads(out_json)
+        models = data["models"]
+        self.assertEqual(
+            models["model-alpha"],
+            {
+                "tasks_total": 3,
+                "tasks_done": 2,
+                "first_pass_done": 1,
+                "total_rejection_rounds": 1,
+                "verify_runs": 4,
+                "verify_failures": 2,
+            },
+        )
+        self.assertEqual(
+            models["model-beta"],
+            {
+                "tasks_total": 1,
+                "tasks_done": 0,
+                "first_pass_done": 0,
+                "total_rejection_rounds": 2,
+                "verify_runs": 0,
+                "verify_failures": 0,
+            },
+        )
+        self.assertEqual(
+            models["model-unlisted"],
+            {
+                "tasks_total": 1,
+                "tasks_done": 1,
+                "first_pass_done": 1,
+                "total_rejection_rounds": 0,
+                "verify_runs": 1,
+                "verify_failures": 0,
+            },
+        )
+        self.assertNotIn("model-verifier", models)
+
+        # 2. Markdown output
+        c_md, out_md, err_md = self.run_cli("model-stats", "--format", "markdown")
+        self.assertEqual(c_md, 0, err_md)
+        self.assertIn("| Model | Tasks Total | Tasks Done | First-Pass Done |", out_md)
+        self.assertIn("| `model-alpha` | 3 | 2 | 1 | 1 | 4 | 2 |", out_md)
+        self.assertIn("| `model-beta` | 1 | 0 | 0 | 2 | 0 | 0 |", out_md)
+        self.assertNotIn("\x21", out_md)
+        self.assertNotIn("\u2014", out_md)
+
+        # 3. Safe catalog merge without clobbering existing fields or inventing fake entries
+        catalog_path = self.root / "model-catalog.json"
+        initial_catalog = {
+            "schema_version": 1,
+            "models": {
+                "model-alpha": {
+                    "display_name": "Alpha Coding",
+                    "vendor": "other",
+                    "strengths": ["Fast refactors"],
+                },
+                "model-beta": {
+                    "display_name": "Beta Reasoning",
+                    "vendor": "other",
+                },
+                "model-untouched": {
+                    "display_name": "Unused Model",
+                    "vendor": "other",
+                },
+            },
+        }
+        catalog_path.write_text(json.dumps(initial_catalog, indent=2), encoding="utf-8")
+
+        c_cat, out_cat, err_cat = self.run_cli(
+            "model-stats", "--catalog", str(catalog_path), file_after=True
+        )
+        self.assertEqual(c_cat, 0, err_cat)
+        cat_payload = json.loads(out_cat)
+        self.assertEqual(cat_payload["catalog_updated"], ["model-alpha", "model-beta"])
+        self.assertEqual(cat_payload["unmatched_models"], ["model-unlisted"])
+
+        merged = json.loads(catalog_path.read_text(encoding="utf-8"))
+        # Existing fields preserved
+        self.assertEqual(merged["models"]["model-alpha"]["display_name"], "Alpha Coding")
+        self.assertEqual(merged["models"]["model-alpha"]["strengths"], ["Fast refactors"])
+        # local_stats attached accurately
+        alpha_local = merged["models"]["model-alpha"]["local_stats"]
+        self.assertEqual(alpha_local["tasks_total"], 3)
+        self.assertEqual(alpha_local["tasks_done"], 2)
+        self.assertEqual(alpha_local["first_pass_done"], 1)
+        self.assertEqual(alpha_local["total_rejection_rounds"], 1)
+        self.assertEqual(alpha_local["verify_runs"], 4)
+        self.assertEqual(alpha_local["verify_failures"], 2)
+        self.assertTrue(alpha_local["updated_at"])
+        self.assertEqual(merged["models"]["model-beta"]["local_stats"]["total_rejection_rounds"], 2)
+        # Unused catalog entry untouched and unlisted model not invented
+        self.assertNotIn("local_stats", merged["models"]["model-untouched"])
+        self.assertNotIn("model-unlisted", merged["models"])
+
+        # Non-existent catalog path succeeds cleanly without creating a fake file
+        missing_cat = self.root / "missing-catalog.json"
+        c_no_cat, _, err_no_cat = self.run_cli("model-stats", "--catalog", str(missing_cat))
+        self.assertEqual(c_no_cat, 0, err_no_cat)
+        self.assertFalse(missing_cat.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

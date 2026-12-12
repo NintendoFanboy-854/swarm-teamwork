@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 import posixpath
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -616,9 +617,13 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     burnup_history: list[dict[str, Any]] = data.get("burnup_history", [])
     replan_log: list[dict[str, Any]] = data.get("replan_log", [])
 
+    closed_milestones = {
+        mid for mid, m in milestones.items() if is_milestone_closed(m)
+    }
     dropped_milestones = {
         mid for mid, m in milestones.items() if is_milestone_dropped(m)
     }
+    inactive_milestones = closed_milestones | dropped_milestones
     active_tasks = {
         tid: t for tid, t in tasks.items() if not is_task_retired(t)
     }
@@ -657,9 +662,13 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         scope_ids = sorted(
             tid
             for tid, t in active_tasks.items()
-            if t.get("milestone") not in dropped_milestones
+            if t.get("milestone") not in inactive_milestones
         )
-        scope_label = "All milestones (none marked active)"
+        scope_label = (
+            "Open milestones (none marked active)"
+            if inactive_milestones
+            else "All milestones (none marked active)"
+        )
 
     cpm_metrics, project_duration, critical_ids = compute_cpm(tasks, scope_ids)
     cp_sigma = math.sqrt(
@@ -772,6 +781,31 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
                 f"| {m['slack']:.2f} "
                 f"| {crit_flag} |"
             )
+    if inactive_milestones:
+        lines.append("")
+        lines.append("### Closed / Dropped Milestones Summary")
+        lines.append("")
+        lines.append("| Milestone ID | Title | Status | Done Tasks | Retired Tasks |")
+        lines.append("| :--- | :--- | :--- | :---: | :---: |")
+        for mid in sorted(inactive_milestones):
+            ms = milestones[mid]
+            ms_done = sum(
+                1
+                for t in tasks.values()
+                if t.get("milestone") == mid and t.get("status") == "done"
+            )
+            ms_retired = sum(
+                1
+                for t in tasks.values()
+                if t.get("milestone") == mid and is_task_retired(t)
+            )
+            lines.append(
+                f"| `{escape_md_cell(mid)}` "
+                f"| {escape_md_cell(str(ms.get('title', '')))} "
+                f"| `{escape_md_cell(str(ms.get('status', 'closed')))}` "
+                f"| {ms_done} "
+                f"| {ms_retired} |"
+            )
     lines.append("")
 
     # 4. Mermaid xychart-beta burnup chart
@@ -858,8 +892,17 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     # 7. Verification evidence ledger
     lines.append("## 7. Verification Evidence Ledger")
     lines.append("")
+    ledger_task_ids = (
+        sorted(
+            tid
+            for tid, t in tasks.items()
+            if t.get("milestone") not in inactive_milestones
+        )
+        if inactive_milestones
+        else sorted(tasks)
+    )
     ledger_rows: list[str] = []
-    for tid in sorted(tasks):
+    for tid in ledger_task_ids:
         t = tasks[tid]
         verifications = t.get("verifications", [])
         signoffs = t.get("signoffs", [])
@@ -894,11 +937,21 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
                 )
 
     if not ledger_rows:
-        lines.append("No tasks recorded.")
+        if inactive_milestones:
+            lines.append(
+                "No open milestone tasks recorded. Closed or dropped milestones are summarized in Section 3."
+            )
+        else:
+            lines.append("No tasks recorded.")
     else:
         lines.append("| Task | Command | Exit Code | Log Path | Log SHA-256 Prefix | Verifier Sign-Off |")
         lines.append("| :--- | :--- | :---: | :--- | :--- | :--- |")
         lines.extend(ledger_rows)
+        if inactive_milestones:
+            lines.append("")
+            lines.append(
+                "Historical tasks from closed or dropped milestones are omitted; see Closed / Dropped Milestones Summary in Section 3."
+            )
     lines.append("")
 
     # 8. Plan evolution log
@@ -1954,6 +2007,282 @@ def cmd_render(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
+def is_unsafe_root_dir(path: Path) -> bool:
+    """Return True if path resolves to filesystem root or a drive root."""
+    resolved = path.resolve()
+    return resolved == resolved.parent or len(resolved.parts) <= 1
+
+
+def is_strictly_within(candidate: Path, parent_dir: Path) -> bool:
+    """Return True if candidate resolves strictly inside parent_dir."""
+    try:
+        resolved_parent = parent_dir.resolve()
+        resolved_candidate = candidate.resolve()
+    except OSError:
+        return False
+    return (
+        resolved_candidate != resolved_parent
+        and resolved_candidate.is_relative_to(resolved_parent)
+    )
+
+
+def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
+    raw_dir = str(args.artifact_dir).strip()
+    if not raw_dir:
+        print("Error: --artifact-dir must be non-empty.", file=sys.stderr)
+        return 1
+
+    artifact_dir = Path(raw_dir)
+    if not artifact_dir.exists() or not artifact_dir.is_dir():
+        print(
+            f"Error: Artifact directory does not exist or is not a directory: {artifact_dir}",
+            file=sys.stderr,
+        )
+        return 1
+    if is_unsafe_root_dir(artifact_dir):
+        print(
+            f"Error: Refusing to run gc on filesystem or drive root: {artifact_dir.resolve()}",
+            file=sys.stderr,
+        )
+        return 1
+
+    data = load_schedule(state_path)
+    milestones: dict[str, Any] = data.get("milestones", {})
+    tasks: dict[str, Any] = data.get("tasks", {})
+    workers: dict[str, Any] = data.get("workers", {})
+
+    patches_dir = artifact_dir / "patches"
+    briefs_dir = artifact_dir / "briefs"
+    reviews_dir = artifact_dir / "reviews"
+    logs_dir = artifact_dir / "logs"
+    tmp_dir = artifact_dir / "tmp"
+    archive_dir = artifact_dir / "archive"
+
+    gc_task_statuses = {"done"} | RETIRED_TASK_STATUSES
+    removed_files: list[Path] = []
+    removed_dirs: list[Path] = []
+    seen_removed: set[str] = set()
+
+    def queue_file(path: Path, expected_parent: Path) -> None:
+        if path.exists() and (path.is_file() or path.is_symlink()):
+            if not is_strictly_within(path, expected_parent):
+                return
+            key = path.resolve().as_posix()
+            if key not in seen_removed:
+                seen_removed.add(key)
+                removed_files.append(path)
+
+    for tid in sorted(tasks):
+        task = tasks[tid]
+        if task.get("status") not in gc_task_statuses:
+            continue
+        safe_tid = sanitize_filename_part(tid)
+        if patches_dir.is_dir():
+            queue_file(patches_dir / f"{safe_tid}.patch", patches_dir)
+        if briefs_dir.is_dir():
+            queue_file(briefs_dir / f"{safe_tid}.md", briefs_dir)
+        if reviews_dir.is_dir():
+            for rev_file in sorted(reviews_dir.glob(f"{safe_tid}-r*.md")):
+                queue_file(rev_file, reviews_dir)
+
+    for wname in sorted(workers):
+        worker = workers[wname]
+        if worker.get("status") != "killed":
+            continue
+        safe_worker = sanitize_filename_part(wname)
+        if tmp_dir.is_dir():
+            worker_tmp = tmp_dir / safe_worker
+            if (
+                worker_tmp.exists()
+                and worker_tmp.is_dir()
+                and not worker_tmp.is_symlink()
+                and is_strictly_within(worker_tmp, tmp_dir)
+            ):
+                key = worker_tmp.resolve().as_posix()
+                if key not in seen_removed:
+                    seen_removed.add(key)
+                    removed_dirs.append(worker_tmp)
+
+    archive_moves: list[tuple[Path, Path]] = []
+    seen_archived_src: set[str] = set()
+    if args.archive_closed_milestones and logs_dir.is_dir():
+        inactive_ms = {
+            mid
+            for mid, m in milestones.items()
+            if is_milestone_closed(m) or is_milestone_dropped(m)
+        }
+        for tid in sorted(tasks):
+            task = tasks[tid]
+            ms_id = str(task.get("milestone", ""))
+            if ms_id not in inactive_ms:
+                continue
+            safe_tid = sanitize_filename_part(tid)
+            safe_ms = sanitize_filename_part(ms_id)
+            dest_dir = archive_dir / safe_ms / "logs"
+            for log_file in sorted(logs_dir.glob(f"{safe_tid}-*.log")):
+                if not (log_file.is_file() and not log_file.is_symlink()):
+                    continue
+                if not is_strictly_within(log_file, logs_dir):
+                    continue
+                dest_file = dest_dir / log_file.name
+                if not is_strictly_within(dest_file, archive_dir):
+                    continue
+                src_key = log_file.resolve().as_posix()
+                if src_key not in seen_archived_src:
+                    seen_archived_src.add(src_key)
+                    archive_moves.append((log_file, dest_file))
+
+    removed_out = [p.as_posix() for p in removed_files] + [p.as_posix() for p in removed_dirs]
+    archived_out = [dst.as_posix() for _, dst in archive_moves]
+
+    if not args.dry_run:
+        for fpath in removed_files:
+            fpath.unlink()
+        for dpath in removed_dirs:
+            shutil.rmtree(dpath)
+        for src, dst in archive_moves:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+        append_replan_log(
+            data,
+            action="gc",
+            target=artifact_dir.as_posix(),
+            detail=f"removed {len(removed_out)} item(s), archived {len(archived_out)} log(s)",
+            reason="artifact garbage collection",
+        )
+        save_schedule(state_path, data)
+
+    payload = {
+        "dry_run": bool(args.dry_run),
+        "removed": removed_out,
+        "archived": archived_out,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def compute_model_stats(data: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """Join tasks with workers to compute per-model empirical statistics."""
+    tasks: dict[str, Any] = data.get("tasks", {})
+    workers: dict[str, Any] = data.get("workers", {})
+    stats: dict[str, dict[str, int]] = {}
+
+    for tid in sorted(tasks):
+        task = tasks[tid]
+        owner = str(task.get("owner_worker", "")).strip()
+        worker = workers.get(owner) if owner else None
+        raw_model = worker.get("model") if isinstance(worker, dict) else None
+        model_id = str(raw_model).strip() if raw_model else "unknown"
+
+        entry = stats.setdefault(
+            model_id,
+            {
+                "tasks_total": 0,
+                "tasks_done": 0,
+                "first_pass_done": 0,
+                "total_rejection_rounds": 0,
+                "verify_runs": 0,
+                "verify_failures": 0,
+            },
+        )
+        entry["tasks_total"] += 1
+
+        fail_signoffs = sum(
+            1
+            for s in task.get("signoffs", [])
+            if isinstance(s, dict) and s.get("verdict") == "fail"
+        )
+        recorded_rej = int(task.get("rejection_rounds", 0))
+        task_rejections = max(fail_signoffs, recorded_rej)
+        entry["total_rejection_rounds"] += task_rejections
+
+        if task.get("status") == "done":
+            entry["tasks_done"] += 1
+            if task_rejections == 0:
+                entry["first_pass_done"] += 1
+
+        for v in task.get("verifications", []):
+            if not isinstance(v, dict):
+                continue
+            entry["verify_runs"] += 1
+            if v.get("exit_code") != 0:
+                entry["verify_failures"] += 1
+
+    return {k: stats[k] for k in sorted(stats)}
+
+
+def cmd_model_stats(args: argparse.Namespace, state_path: Path) -> int:
+    data = load_schedule(state_path)
+    stats = compute_model_stats(data)
+    catalog_updated: list[str] = []
+    unmatched_models: list[str] = []
+
+    if args.catalog:
+        catalog_path = Path(args.catalog)
+        if catalog_path.exists():
+            try:
+                with catalog_path.open("r", encoding="utf-8") as handle:
+                    catalog = json.load(handle)
+            except json.JSONDecodeError as exc:
+                print(f"Error: Invalid JSON in catalog {catalog_path}: {exc}", file=sys.stderr)
+                return 1
+            if not isinstance(catalog, dict) or not isinstance(catalog.get("models"), dict):
+                print(
+                    f"Error: Catalog {catalog_path} must be a JSON object with a 'models' object.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            now = utc_now()
+            catalog_models = catalog["models"]
+            for model_id, summary in stats.items():
+                if model_id in catalog_models and isinstance(catalog_models[model_id], dict):
+                    catalog_models[model_id]["local_stats"] = {
+                        **summary,
+                        "updated_at": now,
+                    }
+                    catalog_updated.append(model_id)
+                else:
+                    unmatched_models.append(model_id)
+
+            text = json.dumps(catalog, indent=2, sort_keys=False) + "\n"
+            with catalog_path.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+
+    if args.format == "markdown":
+        lines: list[str] = ["## Model Empirical Statistics", ""]
+        if not stats:
+            lines.append("No model statistics recorded.")
+        else:
+            lines.append(
+                "| Model | Tasks Total | Tasks Done | First-Pass Done | Rejection Rounds | Verify Runs | Verify Failures |"
+            )
+            lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+            for model_id, s in stats.items():
+                lines.append(
+                    f"| `{escape_md_cell(model_id)}` "
+                    f"| {s['tasks_total']} "
+                    f"| {s['tasks_done']} "
+                    f"| {s['first_pass_done']} "
+                    f"| {s['total_rejection_rounds']} "
+                    f"| {s['verify_runs']} "
+                    f"| {s['verify_failures']} |"
+                )
+        if unmatched_models:
+            lines.append("")
+            joined = ", ".join(f"`{escape_md_cell(m)}`" for m in unmatched_models)
+            lines.append(f"Unmatched catalog models (skipped): {joined}.")
+        print("\n".join(lines))
+    else:
+        payload = {
+            "models": stats,
+            "catalog_updated": catalog_updated,
+            "unmatched_models": unmatched_models,
+        }
+        print(json.dumps(payload, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     file_parent = argparse.ArgumentParser(add_help=False)
     file_parent.add_argument(
@@ -2148,6 +2477,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren = sub.add_parser("render", parents=[file_parent], help="Render PROGRESS.md from schedule.json.")
     p_ren.add_argument("--out", default="PROGRESS.md", help="Output Markdown path (default: PROGRESS.md).")
     p_ren.set_defaults(handler=cmd_render)
+
+    p_gc = sub.add_parser("gc", parents=[file_parent], help="Garbage-collect obsolete task and worker artifacts.")
+    p_gc.add_argument("--artifact-dir", required=True, help="Artifact root directory containing patches/briefs/reviews/logs/tmp/archive.")
+    p_gc.add_argument("--dry-run", action="store_true", help="Report removable and archivable paths without modifying files or schedule.json.")
+    p_gc.add_argument(
+        "--archive-closed-milestones",
+        action="store_true",
+        help="Move logs for tasks in closed, completed, or dropped milestones into archive/<milestone>/logs/.",
+    )
+    p_gc.set_defaults(handler=cmd_gc)
+
+    p_ms_stats = sub.add_parser(
+        "model-stats",
+        parents=[file_parent],
+        help="Compute empirical per-model statistics and optionally merge into model-catalog.json.",
+    )
+    p_ms_stats.add_argument("--catalog", default=None, help="Optional path to model-catalog.json to update local_stats.")
+    p_ms_stats.add_argument(
+        "--format",
+        choices=("json", "markdown"),
+        default="json",
+        help="Output format (default: json).",
+    )
+    p_ms_stats.set_defaults(handler=cmd_model_stats)
 
     return parser
 
