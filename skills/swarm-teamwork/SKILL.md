@@ -57,11 +57,13 @@ Block A runs on every invocation, including when `[skip-interview]` is passed. R
 
 Move freely across `Scoping <-> Discovery / Spike <-> Contracts & Active Wave Plan <-> Execution & Small Batch Integration <-> Independent Verification & Critique <-> Reflect & Live Replan`. Follow [lead-playbook.md](./references/lead-playbook.md):
 
-### B1. Scoping and Discovery
+### B1. Iterative Scoping and Discovery
 
-1. Skip interactive scoping only when `[skip-interview]` is set. Otherwise ask one focused question at a time via `ask_question` with `(Recommended)` first, short plain definitions, and a plain escape option in the user's language.
-2. Resolve `MUST`/`SHOULD`/`COULD`/`WONT` criteria, target workspace, Python environment, conditional `loc=CN` mirror choice, integrity mode (`development`, `demo`, `benchmark`), and process shape based on clarity, technical risk, coupling, and rigor.
-3. Lock the **one-sentence goal** at the top of `REQUEST.md`. Run bounded read-only discovery or a disposable spike before locking contracts whenever technical uncertainty is high.
+1. Skip interactive scoping only when `[skip-interview]` is set. Otherwise treat scoping as an iterative decision tree, not a single pass questionnaire. Ask one focused question at a time via `ask_question` with `(Recommended)` first, short plain definitions, and a plain escape option.
+2. Follow every new branch, dependency, or conflict opened by each answer until shared understanding is reached. Cover `MUST`/`SHOULD`/`COULD`/`WONT` priorities, target workspace, Python environment, conditional `loc=CN` mirror choice, integrity mode (`development`, `demo`, `benchmark`), and process shape based on clarity, technical risk, coupling, and rigor.
+3. Interleave investigation with questioning. Whenever an answer raises an unverified codebase detail or external constraint, inspect the repo or run `search_web` first (or spawn a read-only explorer on huge repos). Ground the next question in verified facts instead of asking what the codebase already shows.
+4. Critique the requirements draft before locking `REQUEST.md`. Draft the **one-sentence goal** and core criteria, then check for contradicting `MUST` items, unmeasurable tests, missed failure cases, and hidden assumptions. On large or high-risk projects, spawn an independent read-only critic to review the draft (cap of 3 rounds).
+5. Loop back to the user with targeted follow-up questions whenever critique or a disposable spike exposes real gaps. Move to B2 only after the one-sentence goal and `MUST` criteria hold together cleanly.
 
 ### B2. Active Wave Plan, Artifacts, and Checkpoint 1
 

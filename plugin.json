@@ -1,7 +1,7 @@
 {
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/NintendoFanboy-854/swarm-teamwork",
   "description": "Run non-linear, multi-tier iterative software engineering lifecycles purely on Antigravity swarm with composable process blocks, live replanning, and 1 to 3 hierarchy tiers. It adds 4 cohesive role playbooks, artifact read allowlists, vendor cooldown tracking, effort profiling, workspace garbage collection, DAG/CPM tracking, independent verification, and stall monitoring.",
