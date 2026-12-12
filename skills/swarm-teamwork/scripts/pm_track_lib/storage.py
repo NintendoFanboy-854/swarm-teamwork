@@ -23,6 +23,7 @@ else:
 
 SCHEMA_VERSION = 1
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 RESERVED_WORKER_NAMES = {"all", "coordinator"}
 VALID_TASK_STATUSES = (
     "todo",
@@ -80,6 +81,57 @@ def normalize_path(raw_path: str) -> str:
     if normalized == ".":
         return ""
     return normalized
+
+
+def is_safe_repo_relpath(path_str: str) -> bool:
+    """Return True if path_str normalizes to a safe relative path inside the repository."""
+    norm = normalize_path(path_str)
+    if not norm:
+        return False
+    if norm.startswith("/") or _WINDOWS_DRIVE_RE.match(norm):
+        return False
+    if norm == ".." or norm.startswith("../"):
+        return False
+    return True
+
+
+def resolve_worker_model(
+    worker: dict[str, Any] | None, timestamp: str | None = None
+) -> str | None:
+    """Resolve historical worker model at a given timestamp using model_history."""
+    if not isinstance(worker, dict):
+        return None
+    ts = str(timestamp).strip() if timestamp is not None else ""
+    raw_history = worker.get("model_history")
+    if ts and isinstance(raw_history, list):
+        valid_history = sorted(
+            (
+                entry
+                for entry in raw_history
+                if isinstance(entry, dict) and str(entry.get("timestamp", "")).strip()
+            ),
+            key=lambda e: str(e.get("timestamp", "")).strip(),
+        )
+        if valid_history:
+            first_ts = str(valid_history[0].get("timestamp", "")).strip()
+            if ts < first_ts:
+                from_model = str(valid_history[0].get("from_model", "")).strip()
+                if from_model:
+                    return from_model
+            else:
+                chosen_model = ""
+                for entry in valid_history:
+                    entry_ts = str(entry.get("timestamp", "")).strip()
+                    if entry_ts <= ts:
+                        chosen_model = str(entry.get("to_model", "")).strip()
+                    else:
+                        break
+                if chosen_model:
+                    return chosen_model
+    raw_model = worker.get("model")
+    if raw_model is None:
+        return None
+    return str(raw_model).strip() or None
 
 
 def parse_csv_list(raw: str | None, normalize_paths: bool = False) -> list[str]:
@@ -180,7 +232,17 @@ def atomic_write_text(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        if sys.platform == "win32":
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02)
+        else:
+            os.replace(tmp_path, path)
     except BaseException:
         if tmp_path is not None:
             try:
@@ -209,10 +271,13 @@ def file_lock(target_path: Path, timeout: float = 5.0) -> Iterator[None]:
                 acquired = True
                 break
             except OSError as exc:
-                retryable = (
-                    sys.platform == "win32"
-                    or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
-                )
+                if sys.platform == "win32":
+                    retryable = (
+                        exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+                        or getattr(exc, "winerror", None) in (32, 33, 36, 167)
+                    )
+                else:
+                    retryable = exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
                 if not retryable:
                     raise
                 remaining = deadline - time.monotonic()

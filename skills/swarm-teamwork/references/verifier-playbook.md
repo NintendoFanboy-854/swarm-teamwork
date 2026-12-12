@@ -13,7 +13,7 @@ Read this single playbook when assigned a `verifier`, `critic`, `challenger`, `s
 
 Do not rely on an author's summary because summaries hide subtle regressions. Inspect `<artifact_dir>/patches/<task-id>.patch` (or the live diff in `inherit` mode) directly against `REQUEST.md` and `CONTRACTS.md`:
 
-1. Test the patch in a temporary check worktree or review branch without altering author files, saving raw output and exit codes to `<artifact_dir>/logs/<task-id>-verify.log`.
+1. Create any temporary check worktree in detached mode inside your scratch directory: `git worktree add --detach <artifact_dir>/tmp/<your-worker-name>/check <base-ref>`. Detached mode keeps stray local branches out of the target repository. Apply and test the patch there without altering author files, saving raw output and exit codes to `<artifact_dir>/logs/<task-id>-verify.log`. Run `git worktree remove --force <artifact_dir>/tmp/<your-worker-name>/check` before posting your board receipt.
 2. Confirm every modified path stays inside the task's assigned `files` allowlist and leaves zero stray files.
 3. For `test-author` tasks, confirm new or repaired tests validate real behavior without weakening assertions or masking defects.
 4. For complex design artifacts (`REQUEST.md`, `CONTRACTS.md`, `PLAN.md`), check completeness, contradictions, missing failure modes, and concrete testability against repo facts.

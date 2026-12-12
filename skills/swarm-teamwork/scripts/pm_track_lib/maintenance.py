@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ import subprocess
 import sys
 from typing import Any
 
-from .render import escape_md_cell
+from .render import format_md_code
 from .storage import (
     GC_CORE_FILES,
     MODEL_STAT_KEYS,
@@ -23,9 +24,12 @@ from .storage import (
     is_milestone_closed,
     is_milestone_dropped,
     is_strictly_within,
+    is_task_retired,
     is_unsafe_root_dir,
     load_schedule,
+    normalize_path,
     record_seq_snapshot,
+    resolve_worker_model,
     sanitize_filename_part,
     save_schedule,
     utc_now,
@@ -136,6 +140,7 @@ def list_linked_worktrees(repo_dir: Path) -> list[str]:
         return []
     proc = subprocess.run(
         ["git", "-C", str(repo_dir), "worktree", "list", "--porcelain"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
@@ -155,7 +160,7 @@ def _plan_and_apply_gc(
     artifact_dir: Path,
     state_path: Path,
     args: argparse.Namespace,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str]]:
     """Collect removable/archivable paths and optionally apply changes."""
     milestones: dict[str, Any] = data.get("milestones", {})
     tasks: dict[str, Any] = data.get("tasks", {})
@@ -168,6 +173,75 @@ def _plan_and_apply_gc(
     tmp_dir = artifact_dir / "tmp"
     snapshots_dir = artifact_dir / "snapshots"
     archive_dir = artifact_dir / "archive"
+
+    inactive_ms = {
+        mid
+        for mid, m in milestones.items()
+        if is_milestone_closed(m) or is_milestone_dropped(m)
+    }
+    open_ms = {
+        mid
+        for mid, m in milestones.items()
+        if not is_milestone_closed(m) and not is_milestone_dropped(m)
+    }
+
+    protected_abs: set[str] = set()
+    protected_rel: set[str] = set()
+
+    def _register_protected(raw_ref: Any) -> None:
+        if not isinstance(raw_ref, str) or not raw_ref.strip():
+            return
+        ref_str = raw_ref.strip()
+        norm_ref = normalize_path(ref_str)
+        if norm_ref:
+            protected_rel.add(norm_ref)
+        try:
+            protected_abs.add(Path(ref_str).resolve().as_posix())
+        except OSError:
+            pass
+        try:
+            protected_abs.add((artifact_dir / ref_str).resolve().as_posix())
+        except OSError:
+            pass
+
+    for task in tasks.values():
+        if (
+            task.get("status") != "done"
+            and not is_task_retired(task)
+            and task.get("milestone") not in inactive_ms
+        ):
+            for s in task.get("signoffs", []):
+                if isinstance(s, dict):
+                    _register_protected(s.get("review_file"))
+            for v in task.get("verifications", []):
+                if isinstance(v, dict):
+                    _register_protected(v.get("log_path"))
+
+    def is_actively_referenced(path: Path) -> bool:
+        try:
+            resolved = path.resolve().as_posix()
+        except OSError:
+            resolved = ""
+        if resolved and resolved in protected_abs:
+            return True
+        try:
+            rel = normalize_path(path.resolve().relative_to(artifact_dir.resolve()).as_posix())
+            if rel and rel in protected_rel:
+                return True
+        except (ValueError, OSError):
+            pass
+        return False
+
+    all_safe_tids = sorted(
+        ((sanitize_filename_part(tid), tid) for tid in tasks),
+        key=lambda p: (-len(p[0]), p[0], p[1]),
+    )
+
+    def match_owner_tid(fname: str) -> str | None:
+        for safe_tid, tid in all_safe_tids:
+            if fname.startswith(f"{safe_tid}-"):
+                return tid
+        return None
 
     gc_task_statuses = {"done"} | RETIRED_TASK_STATUSES
     removed_files: list[Path] = []
@@ -192,9 +266,17 @@ def _plan_and_apply_gc(
             queue_file(patches_dir / f"{safe_tid}.patch", patches_dir)
         if briefs_dir.is_dir():
             queue_file(briefs_dir / f"{safe_tid}.md", briefs_dir)
-        if reviews_dir.is_dir():
-            for rev_file in sorted(reviews_dir.glob(f"{safe_tid}-*.md")):
-                queue_file(rev_file, reviews_dir)
+
+    if reviews_dir.is_dir():
+        for rev_file in sorted(reviews_dir.glob("*.md"), key=lambda p: p.name):
+            owner_tid = match_owner_tid(rev_file.name)
+            if owner_tid is None:
+                continue
+            if tasks[owner_tid].get("status") not in gc_task_statuses:
+                continue
+            if is_actively_referenced(rev_file):
+                continue
+            queue_file(rev_file, reviews_dir)
 
     for wname in sorted(workers):
         worker = workers[wname]
@@ -216,41 +298,32 @@ def _plan_and_apply_gc(
                     seen_removed.add(key)
                     removed_dirs.append(worker_tmp)
 
-    archive_moves: list[tuple[Path, Path]] = []
+    archive_moves: list[tuple[Path, Path, str]] = []
     seen_archived_src: set[str] = set()
-    archived_log_count = 0
-    archived_report_count = 0
-    archived_snapshot_count = 0
 
     if args.archive_closed_milestones:
-        inactive_ms = {
-            mid
-            for mid, m in milestones.items()
-            if is_milestone_closed(m) or is_milestone_dropped(m)
-        }
-
         if logs_dir.is_dir():
-            for tid in sorted(tasks):
-                task = tasks[tid]
-                ms_id = str(task.get("milestone", ""))
+            for log_file in sorted(logs_dir.glob("*.log"), key=lambda p: p.name):
+                if not (log_file.is_file() and not log_file.is_symlink()):
+                    continue
+                if not is_strictly_within(log_file, logs_dir):
+                    continue
+                if is_actively_referenced(log_file):
+                    continue
+                owner_tid = match_owner_tid(log_file.name)
+                if owner_tid is None:
+                    continue
+                ms_id = str(tasks[owner_tid].get("milestone", ""))
                 if ms_id not in inactive_ms:
                     continue
-                safe_tid = sanitize_filename_part(tid)
                 safe_ms = sanitize_filename_part(ms_id)
-                dest_dir = archive_dir / safe_ms / "logs"
-                for log_file in sorted(logs_dir.glob(f"{safe_tid}-*.log")):
-                    if not (log_file.is_file() and not log_file.is_symlink()):
-                        continue
-                    if not is_strictly_within(log_file, logs_dir):
-                        continue
-                    dest_file = dest_dir / log_file.name
-                    if not is_strictly_within(dest_file, archive_dir):
-                        continue
-                    src_key = log_file.resolve().as_posix()
-                    if src_key not in seen_archived_src:
-                        seen_archived_src.add(src_key)
-                        archive_moves.append((log_file, dest_file))
-                        archived_log_count += 1
+                dest_file = archive_dir / safe_ms / "logs" / log_file.name
+                if not is_strictly_within(dest_file, archive_dir):
+                    continue
+                src_key = log_file.resolve().as_posix()
+                if src_key not in seen_archived_src:
+                    seen_archived_src.add(src_key)
+                    archive_moves.append((log_file, dest_file, "log"))
 
         if inactive_ms:
             ordered_ms = sorted(inactive_ms, key=lambda m: (-len(m), m))
@@ -265,6 +338,13 @@ def _plan_and_apply_gc(
                 )
                 for mid in ordered_ms
             ]
+            open_ms_patterns = [
+                re.compile(
+                    rf"(?:^|[^A-Za-z0-9]){re.escape(mid)}(?:[^A-Za-z0-9]|$)",
+                    re.IGNORECASE,
+                )
+                for mid in sorted(open_ms, key=lambda m: (-len(m), m))
+            ]
             resolved_state = state_path.resolve() if state_path.exists() else None
             for entry in sorted(artifact_dir.iterdir(), key=lambda p: p.name):
                 if not (entry.is_file() and not entry.is_symlink()):
@@ -276,6 +356,8 @@ def _plan_and_apply_gc(
                     continue
                 if not is_strictly_within(entry, artifact_dir):
                     continue
+                if any(open_pat.search(entry.name) for open_pat in open_ms_patterns):
+                    continue
                 for _, safe_ms, pattern in ms_patterns:
                     if pattern.search(entry.name):
                         dest_file = archive_dir / safe_ms / entry.name
@@ -284,32 +366,39 @@ def _plan_and_apply_gc(
                         src_key = entry.resolve().as_posix()
                         if src_key not in seen_archived_src:
                             seen_archived_src.add(src_key)
-                            archive_moves.append((entry, dest_file))
-                            archived_report_count += 1
+                            archive_moves.append((entry, dest_file, "report"))
                         break
 
         if snapshots_dir.is_dir() and inactive_ms:
-            for mid in sorted(inactive_ms):
-                safe_ms = sanitize_filename_part(mid)
-                for child in sorted(snapshots_dir.iterdir(), key=lambda p: p.name):
-                    if not (child.is_dir() and not child.is_symlink()):
-                        continue
-                    if not (child.name == safe_ms or child.name.startswith(f"{safe_ms}-")):
-                        continue
-                    if not is_strictly_within(child, snapshots_dir):
-                        continue
-                    dest_snap = archive_dir / safe_ms / "snapshots" / child.name
-                    if not is_strictly_within(dest_snap, archive_dir):
-                        continue
-                    src_key = child.resolve().as_posix()
-                    if src_key not in seen_archived_src:
-                        seen_archived_src.add(src_key)
-                        archive_moves.append((child, dest_snap))
-                        archived_snapshot_count += 1
+            all_safe_milestones = sorted(
+                ((sanitize_filename_part(mid), mid) for mid in milestones),
+                key=lambda p: (-len(p[0]), p[0], p[1]),
+            )
+            for child in sorted(snapshots_dir.iterdir(), key=lambda p: p.name):
+                if not (child.is_dir() and not child.is_symlink()):
+                    continue
+                if not is_strictly_within(child, snapshots_dir):
+                    continue
+                matched_pair: tuple[str, str] | None = None
+                for safe_ms, mid in all_safe_milestones:
+                    if child.name == safe_ms or child.name.startswith(f"{safe_ms}-"):
+                        matched_pair = (safe_ms, mid)
+                        break
+                if matched_pair is None:
+                    continue
+                safe_ms, mid = matched_pair
+                if mid not in inactive_ms:
+                    continue
+                dest_snap = archive_dir / safe_ms / "snapshots" / child.name
+                if not is_strictly_within(dest_snap, archive_dir):
+                    continue
+                src_key = child.resolve().as_posix()
+                if src_key not in seen_archived_src:
+                    seen_archived_src.add(src_key)
+                    archive_moves.append((child, dest_snap, "snapshot"))
 
-    removed_out = [p.as_posix() for p in removed_files] + [p.as_posix() for p in removed_dirs]
-    archived_out = [dst.as_posix() for _, dst in archive_moves]
     warnings: list[str] = []
+    failures: list[str] = []
 
     if args.seq is None:
         has_progress = any(
@@ -324,16 +413,44 @@ def _plan_and_apply_gc(
                 "pass --seq <N> or run 'set-seq --seq <N>' to keep PROGRESS.md burnup current."
             )
 
-    if not args.dry_run:
+    if args.dry_run:
+        removed_out = [p.as_posix() for p in removed_files] + [p.as_posix() for p in removed_dirs]
+        archived_out = [dst.as_posix() for _, dst, _ in archive_moves]
+    else:
+        removed_out = []
+        archived_out = []
+        archived_log_count = 0
+        archived_report_count = 0
+        archived_snapshot_count = 0
         for fpath in removed_files:
-            fpath.unlink()
+            try:
+                fpath.unlink()
+                removed_out.append(fpath.as_posix())
+            except OSError as exc:
+                failures.append(f"Failed to remove file '{fpath.as_posix()}': {exc}")
         for dpath in removed_dirs:
-            shutil.rmtree(dpath)
-        for src, dst in archive_moves:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.exists() and dst.is_dir():
-                shutil.rmtree(dst)
-            shutil.move(str(src), str(dst))
+            try:
+                shutil.rmtree(dpath)
+                removed_out.append(dpath.as_posix())
+            except OSError as exc:
+                failures.append(f"Failed to remove directory '{dpath.as_posix()}': {exc}")
+        for src, dst, kind in archive_moves:
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists() and dst.is_dir():
+                    shutil.rmtree(dst)
+                shutil.move(str(src), str(dst))
+                archived_out.append(dst.as_posix())
+                if kind == "log":
+                    archived_log_count += 1
+                elif kind == "report":
+                    archived_report_count += 1
+                elif kind == "snapshot":
+                    archived_snapshot_count += 1
+            except OSError as exc:
+                failures.append(
+                    f"Failed to archive '{src.as_posix()}' to '{dst.as_posix()}': {exc}"
+                )
         if args.seq is not None:
             record_seq_snapshot(data, args.seq)
         arch_parts = [f"{archived_log_count} log(s)"]
@@ -350,7 +467,7 @@ def _plan_and_apply_gc(
         )
         save_schedule(state_path, data)
 
-    return removed_out, archived_out, warnings
+    return removed_out, archived_out, warnings, failures
 
 
 def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
@@ -376,21 +493,28 @@ def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
         )
         return 1
 
-    if args.dry_run:
+    with file_lock(state_path):
         data = load_schedule(state_path)
-        removed_out, archived_out, warnings = _plan_and_apply_gc(
+        removed_out, archived_out, warnings, failures = _plan_and_apply_gc(
             data, artifact_dir, state_path, args
         )
-    else:
-        with file_lock(state_path):
-            data = load_schedule(state_path)
-            removed_out, archived_out, warnings = _plan_and_apply_gc(
-                data, artifact_dir, state_path, args
-            )
 
     linked_worktrees: list[str] = []
     if args.repo_dir:
         repo_path = Path(str(args.repo_dir).strip())
+        if (
+            not args.dry_run
+            and repo_path.exists()
+            and repo_path.is_dir()
+            and shutil.which("git") is not None
+        ):
+            subprocess.run(
+                ["git", "-C", str(repo_path), "worktree", "prune"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
         linked_worktrees = list_linked_worktrees(repo_path)
         if linked_worktrees:
             warnings.append(
@@ -400,6 +524,8 @@ def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
 
     for warning in warnings:
         print(f"WARNING: {warning}", file=sys.stderr)
+    for failure in failures:
+        print(f"Error: {failure}", file=sys.stderr)
 
     payload = {
         "dry_run": bool(args.dry_run),
@@ -407,14 +533,37 @@ def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
         "archived": archived_out,
         "warnings": warnings,
         "linked_worktrees": linked_worktrees,
+        "errors": failures,
     }
     print(json.dumps(payload, indent=2))
-    return 0
+    return 1 if failures else 0
 
 
 def empty_model_stat_entry() -> dict[str, int]:
     """Return a zero-initialized per-model statistics dictionary."""
     return {key: 0 for key in MODEL_STAT_KEYS}
+
+
+def _latest_task_author_snapshot(task: dict[str, Any]) -> str | None:
+    """Return the latest non-empty author_model or owner_model snapshot on a task."""
+    candidates: list[tuple[str, int, str]] = []
+    order = 0
+    for v in task.get("verifications", []):
+        if isinstance(v, dict):
+            raw = str(v.get("owner_model") or "").strip()
+            if raw:
+                candidates.append((str(v.get("timestamp") or "").strip(), order, raw))
+                order += 1
+    for s in task.get("signoffs", []):
+        if isinstance(s, dict):
+            raw = str(s.get("author_model") or "").strip()
+            if raw:
+                candidates.append((str(s.get("timestamp") or "").strip(), order, raw))
+                order += 1
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[-1][2]
 
 
 def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, int]], int]:
@@ -429,27 +578,38 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, int]]
 
     for tid in sorted(tasks):
         task = tasks[tid]
+        verifications = task.get("verifications", [])
+        signoffs = task.get("signoffs", [])
+        recorded_rej = int(task.get("rejection_rounds", 0))
+
+        if is_task_retired(task) and not verifications and not signoffs and recorded_rej == 0:
+            continue
+
         owner = str(task.get("owner_worker", "")).strip()
         worker = workers.get(owner) if owner else None
+        worker_dict = worker if isinstance(worker, dict) else None
         status = task.get("status", "todo")
 
-        if status == "todo" and (not owner or not isinstance(worker, dict)):
+        if status == "todo" and (not owner or worker_dict is None):
             unassigned_todo_tasks += 1
             continue
 
-        raw_model = worker.get("model") if isinstance(worker, dict) else None
-        model_id = str(raw_model).strip() if raw_model else "unknown"
+        task_ts = task.get("updated_at") or task.get("created_at")
+        model_id = (
+            str(task.get("completed_model") or "").strip()
+            or _latest_task_author_snapshot(task)
+            or resolve_worker_model(worker_dict, str(task_ts) if task_ts else None)
+            or "unknown"
+        )
 
         entry = stats.setdefault(model_id, empty_model_stat_entry())
         entry["tasks_total"] += 1
 
-        signoffs = task.get("signoffs", [])
         fail_signoffs = sum(
             1
             for s in signoffs
             if isinstance(s, dict) and s.get("verdict") == "fail"
         )
-        recorded_rej = int(task.get("rejection_rounds", 0))
         task_rejections = max(fail_signoffs, recorded_rej)
         entry["total_rejection_rounds"] += task_rejections
 
@@ -458,26 +618,32 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, int]]
             if task_rejections == 0:
                 entry["first_pass_done"] += 1
 
-        for v in task.get("verifications", []):
+        for v in verifications:
             if not isinstance(v, dict):
                 continue
-            entry["verify_runs"] += 1
+            v_ts = v.get("timestamp")
+            v_owner_model = (
+                str(v.get("owner_model") or "").strip()
+                or resolve_worker_model(worker_dict, str(v_ts) if v_ts else None)
+                or model_id
+            )
+            v_owner_entry = stats.setdefault(v_owner_model, empty_model_stat_entry())
+            v_owner_entry["verify_runs"] += 1
             if v.get("exit_code") != 0:
-                entry["verify_failures"] += 1
+                v_owner_entry["verify_failures"] += 1
 
         for s in signoffs:
             if not isinstance(s, dict):
                 continue
             verifier_name = str(s.get("verifier", "")).strip()
-            if not verifier_name:
+            verifier_worker = workers.get(verifier_name) if verifier_name else None
+            verifier_dict = verifier_worker if isinstance(verifier_worker, dict) else None
+            s_ts = s.get("timestamp")
+            v_model_id = str(s.get("verifier_model") or "").strip() or resolve_worker_model(
+                verifier_dict, str(s_ts) if s_ts else None
+            )
+            if not v_model_id:
                 continue
-            verifier_worker = workers.get(verifier_name)
-            if not isinstance(verifier_worker, dict):
-                continue
-            raw_v_model = verifier_worker.get("model")
-            if not raw_v_model or not str(raw_v_model).strip():
-                continue
-            v_model_id = str(raw_v_model).strip()
             v_entry = stats.setdefault(v_model_id, empty_model_stat_entry())
             v_entry["reviews_total"] += 1
             if s.get("verdict") == "fail":
@@ -491,6 +657,7 @@ def _merge_catalog_model_stats(
     project_key: str,
     summary: dict[str, int],
     now: str,
+    schedule_path: str | None = None,
 ) -> None:
     """Merge project stats idempotently into catalog model_entry['local_stats']."""
     existing_local = model_entry.get("local_stats")
@@ -510,10 +677,21 @@ def _merge_catalog_model_stats(
                 legacy_entry["updated_at"] = existing_local["updated_at"]
             by_project["_legacy"] = legacy_entry
 
-    by_project[project_key] = {
+    target_key = project_key
+    if schedule_path is not None and project_key in by_project:
+        existing_entry = by_project[project_key]
+        existing_path = existing_entry.get("schedule_path")
+        if existing_path and str(existing_path) != schedule_path:
+            digest = hashlib.sha256(schedule_path.encode("utf-8")).hexdigest()[:8]
+            target_key = f"{project_key}#{digest}"
+
+    project_record: dict[str, Any] = {
         **{k: int(summary.get(k, 0)) for k in MODEL_STAT_KEYS},
         "updated_at": now,
     }
+    if schedule_path is not None:
+        project_record["schedule_path"] = schedule_path
+    by_project[target_key] = project_record
 
     totals = empty_model_stat_entry()
     for pstats in by_project.values():
@@ -540,7 +718,8 @@ def _merge_catalog_model_stats(
 
 
 def cmd_model_stats(args: argparse.Namespace, state_path: Path) -> int:
-    data = load_schedule(state_path)
+    with file_lock(state_path):
+        data = load_schedule(state_path)
     stats, unassigned_todo_tasks = compute_model_stats(data)
     catalog_updated: list[str] = []
     unmatched_models: list[str] = []
@@ -549,6 +728,7 @@ def cmd_model_stats(args: argparse.Namespace, state_path: Path) -> int:
         catalog_path = Path(args.catalog)
         if catalog_path.exists():
             project_key = str(data.get("project") or state_path.stem).strip() or "default"
+            schedule_path = state_path.resolve().as_posix()
             with file_lock(catalog_path):
                 try:
                     with catalog_path.open("r", encoding="utf-8") as handle:
@@ -571,7 +751,11 @@ def cmd_model_stats(args: argparse.Namespace, state_path: Path) -> int:
                 for model_id, summary in stats.items():
                     if model_id in catalog_models and isinstance(catalog_models[model_id], dict):
                         _merge_catalog_model_stats(
-                            catalog_models[model_id], project_key, summary, now
+                            catalog_models[model_id],
+                            project_key,
+                            summary,
+                            now,
+                            schedule_path=schedule_path,
                         )
                         catalog_updated.append(model_id)
                     else:
@@ -591,7 +775,7 @@ def cmd_model_stats(args: argparse.Namespace, state_path: Path) -> int:
             lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
             for model_id, s in stats.items():
                 lines.append(
-                    f"| `{escape_md_cell(model_id)}` "
+                    f"| {format_md_code(model_id)} "
                     f"| {s['tasks_total']} "
                     f"| {s['tasks_done']} "
                     f"| {s['first_pass_done']} "
@@ -606,7 +790,7 @@ def cmd_model_stats(args: argparse.Namespace, state_path: Path) -> int:
             lines.append(f"Unassigned todo tasks (skipped): {unassigned_todo_tasks}.")
         if unmatched_models:
             lines.append("")
-            joined = ", ".join(f"`{escape_md_cell(m)}`" for m in unmatched_models)
+            joined = ", ".join(format_md_code(m) for m in unmatched_models)
             lines.append(f"Unmatched catalog models (skipped): {joined}.")
         print("\n".join(lines))
     else:

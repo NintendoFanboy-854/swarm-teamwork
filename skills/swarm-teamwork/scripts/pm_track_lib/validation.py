@@ -9,6 +9,7 @@ from .storage import (
     EPSILON,
     is_milestone_closed,
     is_milestone_dropped,
+    is_safe_repo_relpath,
     is_task_retired,
     is_valid_worker_name,
     normalize_path,
@@ -84,6 +85,16 @@ def detect_cycles_kahn(
     return topo_order, cycle_nodes, blocked_nodes
 
 
+def _is_passing_verification(v: Any) -> bool:
+    """Return True if a verification record passed with a non-empty SHA-256 digest."""
+    return (
+        isinstance(v, dict)
+        and v.get("exit_code") == 0
+        and isinstance(v.get("log_sha256"), str)
+        and len(v["log_sha256"].strip()) > 0
+    )
+
+
 def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> list[str]:
     """Verify binary 0/100 completion requirements for a task."""
     errors: list[str] = []
@@ -91,19 +102,44 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
     owner = task.get("owner_worker", "")
 
     verifications = task.get("verifications", [])
-    has_passing_verification = any(
-        isinstance(v, dict)
-        and v.get("exit_code") == 0
-        and isinstance(v.get("log_sha256"), str)
-        and len(v["log_sha256"].strip()) > 0
-        for v in verifications
-    )
-    if not has_passing_verification:
+    if not any(_is_passing_verification(v) for v in verifications):
         errors.append(
             f"Task '{tid}' lacks a passing verification run (exit_code == 0 with non-empty log_sha256)."
         )
+    elif not _is_passing_verification(verifications[-1]):
+        errors.append(
+            f"Task '{tid}' latest verification run did not pass "
+            "(exit_code == 0 with non-empty log_sha256 required on latest verification)."
+        )
 
     signoffs = task.get("signoffs", [])
+    last_fail_idx: int | None = None
+    for idx, s in enumerate(signoffs):
+        if isinstance(s, dict) and s.get("verdict") == "fail":
+            last_fail_idx = idx
+    if last_fail_idx is not None:
+        last_fail = signoffs[last_fail_idx]
+        required_count = last_fail_idx + 1
+        last_fail_ts = str(last_fail.get("timestamp", ""))
+        has_post_fail_pass = False
+        for v in verifications:
+            if not _is_passing_verification(v):
+                continue
+            after_cnt = v.get("after_signoff_count")
+            if isinstance(after_cnt, int) and not isinstance(after_cnt, bool):
+                if after_cnt >= required_count:
+                    has_post_fail_pass = True
+                    break
+            else:
+                if str(v.get("timestamp", "")) >= last_fail_ts:
+                    has_post_fail_pass = True
+                    break
+        if not has_post_fail_pass:
+            fail_round = last_fail.get("round", required_count)
+            errors.append(
+                f"Task '{tid}' lacks a passing verification run recorded after failed sign-off round {fail_round}."
+            )
+
     valid_pass_signoffs = [
         s
         for s in signoffs
@@ -183,6 +219,17 @@ def validate_schedule(data: dict[str, Any]) -> list[str]:
         if blocked_nodes:
             msg += f" Downstream blocked tasks: {', '.join(blocked_nodes)}."
         errors.append(msg)
+
+    for tid in sorted(tasks):
+        task = tasks[tid]
+        if is_task_retired(task):
+            continue
+        for raw_file in task.get("files", []):
+            if not is_safe_repo_relpath(str(raw_file)):
+                errors.append(
+                    f"[ownership] Task '{tid}' has unsafe file path '{raw_file}': "
+                    "must be a relative path inside the repository without '..' or drive prefixes."
+                )
 
     file_owners: dict[str, list[str]] = {}
     for tid in sorted(tasks):

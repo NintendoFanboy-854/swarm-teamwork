@@ -24,7 +24,7 @@ Put all temporary scripts, debug probes, screenshots, and disposable spike code 
 
 Before committing or handing off, verify the target repository working copy:
 
-1. Run `git status --short` and `git diff --name-only <base-ref>`.
+1. Run `git status --short` and `git diff --name-only <base-ref>`, using the exact `<base-ref>` commit SHA stated in your task brief.
 2. Confirm every modified or untracked path belongs strictly to your assigned `files` allowlist.
 3. Delete any unintended or temporary file before staging your commit.
 
@@ -33,7 +33,7 @@ Before committing or handing off, verify the target repository working copy:
 Export portable handoff artifacts on disk because direct reads inside another worker's `share` or `branch` workspace are not portable, and `kill` deletes those workspaces permanently:
 
 1. Run your unit checks and save raw output plus exit code to `<artifact_dir>/logs/<task-id>-unit.log`.
-2. In `workspace: "share"` or `"branch"`, commit verified edits locally and export `<artifact_dir>/patches/<task-id>.patch` via `git diff <base>..HEAD` or `git format-patch`.
+2. In `workspace: "share"` or `"branch"`, commit verified edits locally and export `<artifact_dir>/patches/<task-id>.patch` using the exact `<base-ref>` commit SHA stated in your task brief. Run `git diff --binary <base-ref>..HEAD` or `git format-patch --binary` so binary file edits are preserved.
 3. In sequential `workspace: "inherit"` mode, confirm only allowlisted edits exist and save `<artifact_dir>/logs/<task-id>-unit.log`.
 4. **Remote SSH host mode:** When the target repo resides on a remote SSH host where local `workspace: "share"` cannot isolate remote edits, isolate parallel tasks using remote `git worktree add <worktree-path> -b <branch>`. Sync exported patches and raw logs back to local `<artifact_dir>/patches/` and `<artifact_dir>/logs/`, and remove the remote worktree on merge.
 

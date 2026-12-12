@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .storage import (
+    EPSILON,
     is_milestone_closed,
     is_milestone_dropped,
     is_task_retired,
@@ -32,6 +33,87 @@ def escape_mermaid_label(text: str) -> str:
 def escape_md_cell(text: str) -> str:
     """Escape pipes and newlines inside a Markdown table cell."""
     return text.replace("|", "\\|").replace("\n", " ").replace("\r", " ").strip()
+
+
+def format_md_code(text: str) -> str:
+    """Format text as a Markdown inline code span safe inside table cells."""
+    escaped = escape_md_cell(text)
+    if "`" not in escaped:
+        return f"`{escaped}`"
+    max_run = max(len(m.group(0)) for m in re.finditer(r"`+", escaped))
+    fence = "`" * (max_run + 1)
+    pad = " " if (escaped.startswith("`") or escaped.endswith("`")) else ""
+    return f"{fence}{pad}{escaped}{pad}{fence}"
+
+
+def _compute_critical_path_stats(
+    tasks: dict[str, Any],
+    cpm_metrics: dict[str, dict[str, Any]],
+    critical_ids: list[str],
+    project_duration: float,
+) -> tuple[float, list[list[str]], bool]:
+    """Compute critical-path sigma along tight edges and enumerate critical chains."""
+    if not critical_ids:
+        return 0.0, [], False
+
+    crit_set = set(critical_ids)
+    crit_preds: dict[str, list[str]] = {}
+    crit_succs: dict[str, list[str]] = {tid: [] for tid in critical_ids}
+
+    for tid in critical_ids:
+        es_tid = cpm_metrics[tid]["es"]
+        preds = sorted(
+            {
+                d
+                for d in tasks[tid].get("deps", [])
+                if d in crit_set and abs(cpm_metrics[d]["ef"] - es_tid) <= EPSILON
+            }
+        )
+        crit_preds[tid] = preds
+        for pred in preds:
+            crit_succs[pred].append(tid)
+
+    for tid in critical_ids:
+        crit_succs[tid].sort()
+
+    max_var_to: dict[str, float] = {}
+    for tid in critical_ids:
+        prev_var = max((max_var_to[d] for d in crit_preds[tid]), default=0.0)
+        max_var_to[tid] = prev_var + cpm_metrics[tid]["sigma"] ** 2
+
+    terminal_crit = [
+        tid
+        for tid in critical_ids
+        if abs(cpm_metrics[tid]["ef"] - project_duration) <= EPSILON
+    ]
+    cp_sigma = math.sqrt(max((max_var_to[tid] for tid in terminal_crit), default=0.0))
+
+    start_nodes = [tid for tid in critical_ids if not crit_preds[tid]]
+    paths: list[list[str]] = []
+    max_paths = 32
+    truncated = False
+
+    def dfs(node: str, current: list[str]) -> None:
+        nonlocal truncated
+        if len(paths) >= max_paths:
+            truncated = True
+            return
+        succs = crit_succs[node]
+        if not succs:
+            paths.append(list(current))
+            return
+        for nxt in succs:
+            if len(paths) >= max_paths:
+                truncated = True
+                return
+            current.append(nxt)
+            dfs(nxt, current)
+            current.pop()
+
+    for start in start_nodes:
+        dfs(start, [start])
+
+    return cp_sigma, paths, truncated
 
 
 def build_worker_tree_lines(workers: dict[str, Any]) -> list[str]:
@@ -146,10 +228,8 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         )
 
     cpm_metrics, project_duration, critical_ids = compute_cpm(tasks, scope_ids)
-    cp_sigma = (
-        math.sqrt(sum(cpm_metrics[tid]["sigma"] ** 2 for tid in critical_ids))
-        if critical_ids
-        else 0.0
+    cp_sigma, critical_chains, chains_truncated = _compute_critical_path_stats(
+        tasks, cpm_metrics, critical_ids, project_duration
     )
 
     lines: list[str] = []
@@ -188,10 +268,10 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
             if not isinstance(cd, dict):
                 continue
             lines.append(
-                f"| `{escape_md_cell(str(vendor_name))}` "
-                f"| `{escape_md_cell(str(cd.get('until', '-')))}` "
+                f"| {format_md_code(str(vendor_name))} "
+                f"| {format_md_code(str(cd.get('until', '-')))} "
                 f"| {escape_md_cell(str(cd.get('reason', '-')))} "
-                f"| `{escape_md_cell(str(cd.get('updated_at', '-')))}` |"
+                f"| {format_md_code(str(cd.get('updated_at', '-')))} |"
             )
     lines.append("")
 
@@ -223,7 +303,13 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     lines.append("```")
     lines.append("")
     if critical_ids:
-        lines.append(f"Critical path tasks: `{' -> '.join(critical_ids)}`.")
+        if len(critical_chains) == 1 and critical_chains[0] == critical_ids:
+            cp_display = " -> ".join(critical_ids)
+        else:
+            cp_display = "; ".join(" -> ".join(chain) for chain in critical_chains)
+            if chains_truncated:
+                cp_display += "; ..."
+        lines.append(f"Critical path tasks: {format_md_code(cp_display)}.")
     else:
         lines.append("Critical path tasks: none.")
     lines.append("")
@@ -250,11 +336,11 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
             pct = "100%" if t.get("status") == "done" else "0%"
             crit_flag = "YES" if m["critical"] else "no"
             lines.append(
-                f"| `{escape_md_cell(tid)}` "
-                f"| `{escape_md_cell(str(t.get('milestone', '')))}` "
-                f"| `{escape_md_cell(str(t.get('wave', 'active')))}` "
-                f"| `{escape_md_cell(str(t.get('owner_worker', '')))}` "
-                f"| `{escape_md_cell(str(t.get('status', 'todo')))}` "
+                f"| {format_md_code(tid)} "
+                f"| {format_md_code(str(t.get('milestone', '')))} "
+                f"| {format_md_code(str(t.get('wave', 'active')))} "
+                f"| {format_md_code(str(t.get('owner_worker', '')))} "
+                f"| {format_md_code(str(t.get('status', 'todo')))} "
                 f"| {pct} "
                 f"| {m['expected']:.2f} +/- {m['sigma']:.2f} "
                 f"| {m['es']:.2f} "
@@ -283,9 +369,9 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
                 if t.get("milestone") == mid and is_task_retired(t)
             )
             lines.append(
-                f"| `{escape_md_cell(mid)}` "
+                f"| {format_md_code(mid)} "
                 f"| {escape_md_cell(str(ms.get('title', '')))} "
-                f"| `{escape_md_cell(str(ms.get('status', 'closed')))}` "
+                f"| {format_md_code(str(ms.get('status', 'closed')))} "
                 f"| {ms_done} "
                 f"| {ms_retired} |"
             )
@@ -336,13 +422,13 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         for wname in sorted(workers, key=lambda n: (int(workers[n].get("tier", 9)), n)):
             w = workers[wname]
             lines.append(
-                f"| `{escape_md_cell(wname)}` "
+                f"| {format_md_code(wname)} "
                 f"| {w.get('tier')} "
-                f"| `{escape_md_cell(str(w.get('parent', '')))}` "
+                f"| {format_md_code(str(w.get('parent', '')))} "
                 f"| {escape_md_cell(str(w.get('role', '')))} "
-                f"| `{escape_md_cell(str(w.get('model', '')))}` "
-                f"| `{escape_md_cell(str(w.get('workspace', '')))}` "
-                f"| `{escape_md_cell(str(w.get('status', 'active')))}` |"
+                f"| {format_md_code(str(w.get('model', '')))} "
+                f"| {format_md_code(str(w.get('workspace', '')))} "
+                f"| {format_md_code(str(w.get('status', 'active')))} |"
             )
     lines.append("")
 
@@ -359,12 +445,12 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
             ms_display = r.get("milestone") or "-"
             res_display = r.get("resolution") or "-"
             lines.append(
-                f"| `{escape_md_cell(rid)}` "
-                f"| `{escape_md_cell(str(r.get('kind', '')))}` "
-                f"| `{escape_md_cell(str(r.get('severity', '')))}` "
-                f"| `{escape_md_cell(str(ms_display))}` "
-                f"| `{escape_md_cell(str(r.get('owner', '')))}` "
-                f"| `{escape_md_cell(str(r.get('status', 'open')))}` "
+                f"| {format_md_code(rid)} "
+                f"| {format_md_code(str(r.get('kind', '')))} "
+                f"| {format_md_code(str(r.get('severity', '')))} "
+                f"| {format_md_code(str(ms_display))} "
+                f"| {format_md_code(str(r.get('owner', '')))} "
+                f"| {format_md_code(str(r.get('status', 'open')))} "
                 f"| {escape_md_cell(str(r.get('title', '')))} "
                 f"| {escape_md_cell(str(res_display))} |"
             )
@@ -402,18 +488,18 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
 
         if not verifications:
             ledger_rows.append(
-                f"| `{escape_md_cell(tid)}` | - | - | - | - | {escape_md_cell(signoff_text)} |"
+                f"| {format_md_code(tid)} | - | - | - | - | {escape_md_cell(signoff_text)} |"
             )
         else:
             for v in verifications:
                 sha_full = str(v.get("log_sha256", ""))
                 sha_prefix = sha_full[:12] if sha_full else "-"
                 ledger_rows.append(
-                    f"| `{escape_md_cell(tid)}` "
-                    f"| `{escape_md_cell(str(v.get('cmd', '')))}` "
+                    f"| {format_md_code(tid)} "
+                    f"| {format_md_code(str(v.get('cmd', '')))} "
                     f"| `{v.get('exit_code')}` "
-                    f"| `{escape_md_cell(str(v.get('log_path', '-')))}` "
-                    f"| `{escape_md_cell(sha_prefix)}` "
+                    f"| {format_md_code(str(v.get('log_path', '-')))} "
+                    f"| {format_md_code(sha_prefix)} "
                     f"| {escape_md_cell(signoff_text)} |"
                 )
 
@@ -445,9 +531,9 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         lines.append("| :--- | :--- | :--- | :--- | :--- |")
         for entry in replan_log:
             lines.append(
-                f"| `{escape_md_cell(str(entry.get('timestamp', '-')))}` "
-                f"| `{escape_md_cell(str(entry.get('action', '-')))}` "
-                f"| `{escape_md_cell(str(entry.get('target', '-')))}` "
+                f"| {format_md_code(str(entry.get('timestamp', '-')))} "
+                f"| {format_md_code(str(entry.get('action', '-')))} "
+                f"| {format_md_code(str(entry.get('target', '-')))} "
                 f"| {escape_md_cell(str(entry.get('detail', '-')))} "
                 f"| {escape_md_cell(str(entry.get('reason', '-')))} |"
             )

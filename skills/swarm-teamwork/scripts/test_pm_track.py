@@ -3636,6 +3636,1759 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.state_file.exists())
 
+    def test_verification_freshness_latest_fail_and_post_signoff_fail(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Freshness Check",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/a.py",
+        )
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(2)"'
+
+        # 1. Passing verification followed by failing verification -> done must fail
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "v",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                fail_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "v",
+            )[0],
+            2,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "pass",
+            )[0],
+            0,
+        )
+        c_stale_v, _, err_stale_v = self.run_cli(
+            "set-task-status", "--id", "T-01", "--status", "done"
+        )
+        self.assertNotEqual(c_stale_v, 0)
+        self.assertIn("latest verification run did not pass", err_stale_v)
+
+        # 2. Pass verify -> fail signoff -> pass signoff (same second!) -> done must fail
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "v",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "fail",
+                "--round",
+                "2",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "pass",
+                "--round",
+                "3",
+            )[0],
+            0,
+        )
+        c_stale_s, _, err_stale_s = self.run_cli(
+            "set-task-status", "--id", "T-01", "--status", "done"
+        )
+        self.assertNotEqual(c_stale_s, 0)
+        self.assertIn("after failed sign-off round 2", err_stale_s)
+
+        # 3. Re-verify pass after fail signoff -> done succeeds
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "v",
+            )[0],
+            0,
+        )
+        c_ok, _, err_ok = self.run_cli(
+            "set-task-status", "--id", "T-01", "--status", "done"
+        )
+        self.assertEqual(c_ok, 0, err_ok)
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # 4. Legacy JSON without after_signoff_count falls back to timestamp comparison
+        data = self.load_state()
+        data["tasks"]["T-01"]["verifications"] = [
+            {
+                "label": "legacy",
+                "cmd": "true",
+                "exit_code": 0,
+                "log_path": "logs/legacy.log",
+                "log_sha256": "abc123",
+                "timestamp": "2026-01-01T00:00:00Z",
+            }
+        ]
+        data["tasks"]["T-01"]["signoffs"] = [
+            {
+                "verifier": "crit-1",
+                "verdict": "fail",
+                "round": 1,
+                "timestamp": "2026-01-01T00:01:00Z",
+            },
+            {
+                "verifier": "crit-1",
+                "verdict": "pass",
+                "round": 2,
+                "timestamp": "2026-01-01T00:02:00Z",
+            },
+        ]
+        self.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        c_leg_fail, _, err_leg_fail = self.run_cli("validate")
+        self.assertNotEqual(c_leg_fail, 0)
+        self.assertIn("after failed sign-off round 1", err_leg_fail)
+
+    def test_run_verify_log_rotation_devnull_timeout_and_check_files(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Verify Features",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/café notes.py",
+        )
+
+        # Negative timeout rejected
+        c_neg, _, err_neg = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            f'"{sys.executable}" -c "print(1)"',
+            "--timeout",
+            "-1",
+        )
+        self.assertNotEqual(c_neg, 0)
+        self.assertIn("non-negative", err_neg)
+
+        # Non-overwriting -2.log / -3.log + stdin=DEVNULL non-hanging read
+        stdin_cmd = f'"{sys.executable}" -c "import sys; print(repr(sys.stdin.read()))"'
+        log_paths: list[str] = []
+        for _ in range(3):
+            c, out, err = self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                stdin_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "dup",
+            )
+            self.assertEqual(c, 0, err)
+            rec = json.loads(out)
+            log_paths.append(rec["log_path"])
+            self.assertIn(b"''", Path(rec["log_path"]).read_bytes())
+        self.assertEqual(Path(log_paths[0]).name, "T-01-dup.log")
+        self.assertEqual(Path(log_paths[1]).name, "T-01-dup-2.log")
+        self.assertEqual(Path(log_paths[2]).name, "T-01-dup-3.log")
+        self.assertEqual(len(set(log_paths)), 3)
+
+        # Timeout exit 124 (fast <1s)
+        sleep_cmd = f'"{sys.executable}" -c "import time; print(\'start\', flush=True); time.sleep(5)"'
+        t0 = time.monotonic()
+        c_to, out_to, _ = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            sleep_cmd,
+            "--log-dir",
+            str(self.log_dir),
+            "--label",
+            "slow",
+            "--timeout",
+            "0.25",
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(c_to, 124)
+        self.assertLess(elapsed, 4.0)
+        to_rec = json.loads(out_to)
+        self.assertTrue(to_rec.get("timed_out"))
+        self.assertEqual(to_rec["exit_code"], 124)
+        self.assertIn(b"Command timed out", Path(to_rec["log_path"]).read_bytes())
+
+        # --check-files working-tree mode + self-exclusion + --patch mode
+        if shutil.which("git") is None:
+            return
+        repo_dir = self.root / "verify_repo"
+        repo_dir.mkdir()
+        for git_cmd in (
+            ["git", "-C", str(repo_dir), "init"],
+            ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
+            ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+        ):
+            subprocess.run(git_cmd, check=True, capture_output=True)
+        (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "add", "README.md"], check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True
+        )
+
+        # Place schedule.json and logs INSIDE the git repo to test self-pollution exclusion
+        in_repo_state = repo_dir / "schedule.json"
+        in_repo_logs = repo_dir / "verify_logs"
+        self.state_file = in_repo_state
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Unicode file",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/café notes.py",
+        )
+
+        # Modify ONLY the owned file with non-ASCII + space name
+        (repo_dir / "src").mkdir()
+        (repo_dir / "src" / "café notes.py").write_text("x = 1\n", encoding="utf-8")
+        ok_cmd = f'"{sys.executable}" -c "print(\'verify-ok\')"'
+        c_ok, out_ok, err_ok = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(in_repo_logs),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--label",
+            "wt-ok",
+        )
+        self.assertEqual(c_ok, 0, err_ok)
+        ok_rec = json.loads(out_ok)
+        self.assertTrue(ok_rec["file_check_passed"])
+        ok_log_bytes = Path(ok_rec["log_path"]).read_bytes()
+        self.assertIn(b"[pm_track --check-files] PASSED", ok_log_bytes)
+        self.assertEqual(ok_rec["log_sha256"], hashlib.sha256(ok_log_bytes).hexdigest())
+
+        # Touch an unauthorized file -> forces exit 1 and file_check_passed=False
+        (repo_dir / "src" / "other.py").write_text("bad = 2\n", encoding="utf-8")
+        c_bad, out_bad, _ = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(in_repo_logs),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--label",
+            "wt-bad",
+        )
+        self.assertEqual(c_bad, 1)
+        bad_rec = json.loads(out_bad)
+        self.assertFalse(bad_rec["file_check_passed"])
+        self.assertIn(b"src/other.py", Path(bad_rec["log_path"]).read_bytes())
+
+        # --patch mode: generate patch touching only owned file, then patch touching unauthorized file
+        (repo_dir / "src" / "other.py").unlink()
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "add", "src/café notes.py"],
+            check=True,
+            capture_output=True,
+        )
+        good_patch = self.root / "good.patch"
+        diff_good = subprocess.run(
+            ["git", "-C", str(repo_dir), "diff", "--cached"],
+            check=True,
+            capture_output=True,
+        )
+        good_patch.write_bytes(diff_good.stdout)
+
+        c_pg, out_pg, err_pg = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(in_repo_logs),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--patch",
+            str(good_patch),
+            "--label",
+            "patch-ok",
+        )
+        self.assertEqual(c_pg, 0, err_pg)
+        self.assertTrue(json.loads(out_pg)["file_check_passed"])
+
+        (repo_dir / "src" / "extra.py").write_text("z = 3\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "add", "src/extra.py"],
+            check=True,
+            capture_output=True,
+        )
+        bad_patch = self.root / "bad.patch"
+        diff_bad = subprocess.run(
+            ["git", "-C", str(repo_dir), "diff", "--cached"],
+            check=True,
+            capture_output=True,
+        )
+        bad_patch.write_bytes(diff_bad.stdout)
+
+        c_pb, out_pb, _ = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(in_repo_logs),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--patch",
+            str(bad_patch),
+            "--label",
+            "patch-bad",
+        )
+        self.assertEqual(c_pb, 1)
+        self.assertFalse(json.loads(out_pb)["file_check_passed"])
+
+    def test_model_stats_switch_model_retired_filtering_and_project_disambiguation(self) -> None:
+        sched_a = self.root / "dir_a" / "schedule.json"
+        self.state_file = sched_a
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-1",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-v1",
+            "--workspace",
+            "share",
+        )
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "crit-1",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "verifier",
+            "--model",
+            "rev-v1",
+            "--workspace",
+            "inherit",
+        )
+        for tid, fpath in (
+            ("T-01", "src/a.py"),
+            ("T-02", "src/b.py"),
+            ("T-03", "src/c.py"),
+        ):
+            self.run_cli(
+                "add-task",
+                "--id",
+                tid,
+                "--milestone",
+                "M1",
+                "--title",
+                f"Task {tid}",
+                "--owner-worker",
+                "impl-1",
+                "--files",
+                fpath,
+            )
+
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+
+        # T-01: verify fails on model-v1, review fails on rev-v1 -> switch both -> pass verify on model-v2, pass review on rev-v2 -> done
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                fail_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "r1",
+            )[0],
+            1,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "fail",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "switch-model",
+                "--name",
+                "impl-1",
+                "--model",
+                "model-v2",
+                "--reason",
+                "quota",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "switch-model",
+                "--name",
+                "crit-1",
+                "--model",
+                "rev-v2",
+                "--reason",
+                "quota",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "r2",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "pass",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-01", "--status", "done")[0], 0
+        )
+
+        # T-02: unworked retired task -> must be skipped
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-02",
+                "--status",
+                "cancelled",
+                "--reason",
+                "unused",
+            )[0],
+            0,
+        )
+
+        # T-03: worked retired task (has 1 failed verify on model-v2) -> must still be counted
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-03",
+                "--cmd",
+                fail_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "r1",
+            )[0],
+            1,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "supersede-task",
+                "--id",
+                "T-03",
+                "--status",
+                "superseded",
+                "--replaced-by",
+                "T-01",
+                "--reason",
+                "merged",
+            )[0],
+            0,
+        )
+
+        c_ms, out_ms, err_ms = self.run_cli("model-stats")
+        self.assertEqual(c_ms, 0, err_ms)
+        models = json.loads(out_ms)["models"]
+        # model-v1 gets the failed verify run before switch; model-v2 gets T-01 + worked retired T-03
+        self.assertEqual(models["model-v1"]["verify_runs"], 1)
+        self.assertEqual(models["model-v1"]["verify_failures"], 1)
+        self.assertEqual(models["model-v1"]["tasks_total"], 0)
+        self.assertEqual(models["model-v2"]["tasks_total"], 2)
+        self.assertEqual(models["model-v2"]["tasks_done"], 1)
+        self.assertEqual(models["model-v2"]["verify_runs"], 2)
+        self.assertEqual(models["model-v2"]["verify_failures"], 1)
+        # rev-v1 got the fail review, rev-v2 got the pass review
+        self.assertEqual(models["rev-v1"]["reviews_total"], 1)
+        self.assertEqual(models["rev-v1"]["reviews_rejected"], 1)
+        self.assertEqual(models["rev-v2"]["reviews_total"], 1)
+        self.assertEqual(models["rev-v2"]["reviews_rejected"], 0)
+
+        # Legacy model_history fallback via resolve_worker_model
+        legacy_worker = {
+            "model": "m-new",
+            "model_history": [
+                {
+                    "from_model": "m-old",
+                    "to_model": "m-mid",
+                    "timestamp": "2026-01-02T00:00:00Z",
+                },
+                {
+                    "from_model": "m-mid",
+                    "to_model": "m-new",
+                    "timestamp": "2026-01-03T00:00:00Z",
+                },
+            ],
+        }
+        self.assertEqual(
+            pm_track.resolve_worker_model(legacy_worker, "2026-01-01T12:00:00Z"), "m-old"
+        )
+        self.assertEqual(
+            pm_track.resolve_worker_model(legacy_worker, "2026-01-02T12:00:00Z"), "m-mid"
+        )
+        self.assertEqual(
+            pm_track.resolve_worker_model(legacy_worker, "2026-01-04T00:00:00Z"), "m-new"
+        )
+
+        # Catalog disambiguation for two different schedule.json paths with the same --project "DemoApp"
+        catalog_path = self.root / "catalog.json"
+        catalog_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "models": {
+                        "model-v2": {"display_name": "V2", "variant_evidence": "unverified"},
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.run_cli("model-stats", "--catalog", str(catalog_path))[0], 0
+        )
+
+        # Second schedule in dir_b also named DemoApp
+        sched_b = self.root / "dir_b" / "schedule.json"
+        self.state_file = sched_b
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-b",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-v2",
+            "--workspace",
+            "share",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Second project task",
+            "--owner-worker",
+            "impl-b",
+            "--files",
+            "src/x.py",
+        )
+        self.complete_task("T-01")
+
+        self.assertEqual(
+            self.run_cli("model-stats", "--catalog", str(catalog_path))[0], 0
+        )
+        # Re-merge dir_b to verify idempotency
+        self.assertEqual(
+            self.run_cli("model-stats", "--catalog", str(catalog_path))[0], 0
+        )
+
+        cat_data = json.loads(catalog_path.read_text(encoding="utf-8"))
+        local = cat_data["models"]["model-v2"]["local_stats"]
+        by_proj = local["by_project"]
+        self.assertIn("DemoApp", by_proj)
+        expected_hash = hashlib.sha256(
+            sched_b.resolve().as_posix().encode("utf-8")
+        ).hexdigest()[:8]
+        disambig_key = f"DemoApp#{expected_hash}"
+        self.assertIn(disambig_key, by_proj)
+        self.assertEqual(len(by_proj), 2)
+        self.assertEqual(local["tasks_total"], 3)
+        self.assertEqual(local["tasks_done"], 2)
+
+    def test_close_milestone_allows_shared_worker_with_other_open_milestone_tasks(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Phase 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Phase 2", "--active")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-shared",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "M1 task",
+            "--owner-worker",
+            "impl-shared",
+            "--files",
+            "src/m1.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M2",
+            "--title",
+            "M2 task",
+            "--owner-worker",
+            "impl-shared",
+            "--files",
+            "src/m2.py",
+        )
+        self.complete_task("T-01")
+
+        # Closing M1 must succeed because impl-shared (milestone=None) owns active T-02 in open M2
+        c1, _, err1 = self.run_cli("close-milestone", "--id", "M1", "--seq", "10")
+        self.assertEqual(c1, 0, err1)
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # After T-02 finishes, impl-shared has no remaining active tasks in open milestones -> close M2 blocks
+        self.complete_task("T-02")
+        c2, _, err2 = self.run_cli("close-milestone", "--id", "M2", "--seq", "20")
+        self.assertNotEqual(c2, 0)
+        self.assertIn("impl-shared", err2)
+
+    def test_gc_longest_prefix_open_ms_protection_worktree_prune_and_partial_oserror(
+        self,
+    ) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Closed Ms", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Open Ms", "--active")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-done",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M1",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-1",
+            "--milestone",
+            "M1",
+            "--title",
+            "Base task",
+            "--owner-worker",
+            "impl-done",
+            "--files",
+            "src/t1.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-1-fix",
+            "--milestone",
+            "M2",
+            "--title",
+            "Follow-up fix",
+            "--owner-worker",
+            "impl-live",
+            "--files",
+            "src/t1_fix.py",
+        )
+        self.complete_task("T-1")
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-done")[0], 0)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "5")[0], 0)
+
+        art = self.root / "artifacts"
+        for sub in ("reviews", "logs", "tmp/impl-done"):
+            (art / sub).mkdir(parents=True, exist_ok=True)
+        (art / "reviews" / "T-1-r1.md").write_text("done-rev", encoding="utf-8")
+        (art / "reviews" / "T-1-fix-r1.md").write_text("active-rev", encoding="utf-8")
+        (art / "logs" / "T-1-unit.log").write_text("done-log", encoding="utf-8")
+        (art / "logs" / "T-1-fix-unit.log").write_text("active-log", encoding="utf-8")
+        (art / "M1_to_M2_notes.md").write_text("cross-ms", encoding="utf-8")
+        (art / "M1_report.md").write_text("m1-only", encoding="utf-8")
+
+        # Create a real git repo with a linked worktree inside tmp/impl-done/check
+        repo_dir = self.root / "gc_repo"
+        has_git = shutil.which("git") is not None
+        if has_git:
+            repo_dir.mkdir()
+            for git_cmd in (
+                ["git", "-C", str(repo_dir), "init"],
+                ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
+                ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+            ):
+                subprocess.run(git_cmd, check=True, capture_output=True)
+            (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "add", "README.md"], check=True, capture_output=True
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True
+            )
+            wt_path = art / "tmp" / "impl-done" / "check"
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "worktree", "add", "-b", "wt-check", str(wt_path)],
+                check=True,
+                capture_output=True,
+            )
+
+        gc_args = [
+            "gc",
+            "--artifact-dir",
+            str(art),
+            "--archive-closed-milestones",
+            "--seq",
+            "12",
+        ]
+        if has_git:
+            gc_args.extend(["--repo-dir", str(repo_dir)])
+        c_gc, out_gc, err_gc = self.run_cli(*gc_args)
+        self.assertEqual(c_gc, 0, err_gc)
+        gc_payload = json.loads(out_gc)
+
+        # Longest-prefix ownership preserved T-1-fix artifacts while cleaning T-1
+        self.assertFalse((art / "reviews" / "T-1-r1.md").exists())
+        self.assertTrue((art / "reviews" / "T-1-fix-r1.md").exists())
+        self.assertFalse((art / "logs" / "T-1-unit.log").exists())
+        self.assertTrue((art / "archive" / "M1" / "logs" / "T-1-unit.log").exists())
+        self.assertTrue((art / "logs" / "T-1-fix-unit.log").exists())
+
+        # Open milestone token M2 protected M1_to_M2_notes.md while M1_report.md archived
+        self.assertTrue((art / "M1_to_M2_notes.md").exists())
+        self.assertFalse((art / "M1_report.md").exists())
+        self.assertTrue((art / "archive" / "M1" / "M1_report.md").exists())
+
+        # Automatic git worktree prune cleared the deleted tmp/impl-done/check worktree
+        if has_git:
+            self.assertEqual(gc_payload["linked_worktrees"], [])
+            self.assertEqual(gc_payload["warnings"], [])
+
+        # Partial OSError handling: one unlink fails, another succeeds -> exit 1, succeeded recorded
+        (art / "reviews" / "T-1-a.md").write_text("a", encoding="utf-8")
+        (art / "reviews" / "T-1-b.md").write_text("b", encoding="utf-8")
+        orig_unlink = Path.unlink
+
+        def flaky_unlink(path_self: Path, *p_args: object, **p_kwargs: object) -> None:
+            if path_self.name == "T-1-a.md":
+                raise PermissionError("file locked")
+            orig_unlink(path_self, *p_args, **p_kwargs)
+
+        replan_before = len(self.load_state()["replan_log"])
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=flaky_unlink):
+            c_err, out_err, stderr_err = self.run_cli("gc", "--artifact-dir", str(art))
+        self.assertEqual(c_err, 1)
+        self.assertIn("T-1-a.md", stderr_err)
+        err_payload = json.loads(out_err)
+        self.assertEqual(len(err_payload["removed"]), 1)
+        self.assertIn("T-1-b.md", err_payload["removed"][0])
+        self.assertTrue((art / "reviews" / "T-1-a.md").exists())
+        self.assertFalse((art / "reviews" / "T-1-b.md").exists())
+        self.assertEqual(len(self.load_state()["replan_log"]), replan_before + 1)
+
+    def test_set_task_status_guards_reopen_inherit_warning_and_path_safety(self) -> None:
+        self.init_default(depth=1, wip_author=3, wip_review=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+
+        # Path safety rejections in add-task
+        for bad_path in ("../escape.py", "/etc/passwd", "C:\\Windows\\win.ini", "."):
+            c_bad, _, err_bad = self.run_cli(
+                "add-task",
+                "--id",
+                "T-BAD",
+                "--milestone",
+                "M1",
+                "--title",
+                "Bad",
+                "--owner-worker",
+                "impl-1",
+                "--files",
+                bad_path,
+            )
+            self.assertNotEqual(c_bad, 0, f"Expected rejection for {bad_path}")
+            self.assertIn("Unsafe file path", err_bad)
+
+        # Register two active inherit workers
+        for w in ("impl-1", "impl-2"):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker",
+                    "--name",
+                    w,
+                    "--parent",
+                    "coordinator",
+                    "--tier",
+                    "1",
+                    "--role",
+                    "implementer",
+                    "--model",
+                    "model-a",
+                    "--workspace",
+                    "inherit",
+                )[0],
+                0,
+            )
+
+        self.assertEqual(
+            self.run_cli(
+                "add-task",
+                "--id",
+                "T-01",
+                "--milestone",
+                "M1",
+                "--title",
+                "Base",
+                "--owner-worker",
+                "impl-1",
+                "--files",
+                r"src\sub\..\a.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task",
+                "--id",
+                "T-02",
+                "--milestone",
+                "M1",
+                "--title",
+                "Dependent",
+                "--owner-worker",
+                "impl-2",
+                "--files",
+                "src/b.py",
+                "--deps",
+                "T-01",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task",
+                "--id",
+                "T-03",
+                "--milestone",
+                "M1",
+                "--title",
+                "Overlap",
+                "--owner-worker",
+                "impl-2",
+                "--files",
+                "src/a.py",
+            )[0],
+            0,
+        )
+
+        # Path safety rejection in update-task
+        c_ubad, _, err_ubad = self.run_cli(
+            "update-task", "--id", "T-02", "--files", "../../evil.py"
+        )
+        self.assertNotEqual(c_ubad, 0)
+        self.assertIn("Unsafe file path", err_ubad)
+
+        # Unmet dep blocks in_progress
+        c_dep, _, err_dep = self.run_cli(
+            "set-task-status", "--id", "T-02", "--status", "in_progress"
+        )
+        self.assertNotEqual(c_dep, 0)
+        self.assertIn("T-01", err_dep)
+
+        # Active file overlap blocks in_progress
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")[0],
+            0,
+        )
+        c_ov, _, err_ov = self.run_cli(
+            "set-task-status", "--id", "T-03", "--status", "in_progress"
+        )
+        self.assertNotEqual(c_ov, 0)
+        self.assertIn("overlap", err_ov.lower())
+
+        # Remove overlap on T-03 so concurrent workspace: inherit WARNING triggers with exit 0
+        self.assertEqual(
+            self.run_cli("update-task", "--id", "T-03", "--files", "src/c.py")[0], 0
+        )
+        c_warn, _, err_warn = self.run_cli(
+            "set-task-status", "--id", "T-03", "--status", "in_progress"
+        )
+        self.assertEqual(c_warn, 0)
+        self.assertIn("WARNING:", err_warn)
+        self.assertIn("workspace: inherit", err_warn)
+        # Validate still passes (non-blocking warning only)
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # Complete T-01, test done regression guard and --reopen
+        self.complete_task("T-01")
+        self.assertEqual(self.load_state()["tasks"]["T-01"]["completed_model"], "model-a")
+
+        # Unmarked regression blocked
+        c_reg, _, err_reg = self.run_cli(
+            "set-task-status", "--id", "T-01", "--status", "in_progress"
+        )
+        self.assertNotEqual(c_reg, 0)
+        self.assertIn("--reopen", err_reg)
+
+        # Start downstream T-02 -> reopen of T-01 must now be blocked
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-02", "--status", "in_progress")[0],
+            0,
+        )
+        c_reopen_blk, _, err_reopen_blk = self.run_cli(
+            "set-task-status",
+            "--id",
+            "T-01",
+            "--status",
+            "todo",
+            "--reopen",
+            "--reason",
+            "needs fix",
+        )
+        self.assertNotEqual(c_reopen_blk, 0)
+        self.assertIn("T-02", err_reopen_blk)
+
+        # Move T-02 back to todo -> reopen of T-01 succeeds
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-02", "--status", "todo")[0], 0
+        )
+        c_reopen_ok, _, err_reopen_ok = self.run_cli(
+            "set-task-status",
+            "--id",
+            "T-01",
+            "--status",
+            "todo",
+            "--reopen",
+            "--reason",
+            "found regression",
+        )
+        self.assertEqual(c_reopen_ok, 0, err_reopen_ok)
+        state = self.load_state()
+        self.assertEqual(state["tasks"]["T-01"]["status"], "todo")
+        self.assertNotIn("completed_model", state["tasks"]["T-01"])
+        self.assertEqual(state["replan_log"][-1]["action"], "reopen-task")
+        self.assertEqual(state["replan_log"][-1]["detail"], "done -> todo")
+
+        # Tampered unsafe path caught by validate
+        state["tasks"]["T-02"]["files"] = ["../outside.py"]
+        self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        c_val, _, err_val = self.run_cli("validate")
+        self.assertNotEqual(c_val, 0)
+        self.assertIn("unsafe file path", err_val)
+
+    def test_windows_file_lock_non_lock_oserror_and_atomic_write_retry(self) -> None:
+        target = self.root / "win_test.json"
+
+        # 1. atomic_write_text retries transient PermissionError on win32 and succeeds on attempt 3
+        real_replace = pm_track.storage.os.replace if hasattr(pm_track, "storage") else None
+        from pm_track_lib import storage as storage_mod
+
+        real_replace = storage_mod.os.replace
+        calls = {"count": 0}
+
+        def flaky_replace(src: Path, dst: Path) -> None:
+            calls["count"] += 1
+            if calls["count"] < 3:
+                raise PermissionError("antivirus lock")
+            real_replace(src, dst)
+
+        with (
+            mock.patch.object(storage_mod.sys, "platform", "win32"),
+            mock.patch.object(storage_mod.os, "replace", side_effect=flaky_replace),
+            mock.patch.object(storage_mod.time, "sleep") as sleep_mock,
+        ):
+            storage_mod.atomic_write_text(target, "hello\n")
+        self.assertEqual(calls["count"], 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+        self.assertEqual(target.read_text(encoding="utf-8"), "hello\n")
+
+        # 2. file_lock on win32 immediately re-raises non-lock OSError without sleeping
+        fake_msvcrt = mock.Mock(
+            LK_NBLCK=2,
+            LK_UNLCK=0,
+            locking=mock.Mock(side_effect=OSError(9, "bad file descriptor")),
+        )
+        with (
+            mock.patch.object(storage_mod.sys, "platform", "win32"),
+            mock.patch.object(storage_mod, "msvcrt", fake_msvcrt, create=True),
+            mock.patch.object(storage_mod.time, "sleep") as lock_sleep,
+        ):
+            with self.assertRaises(OSError):
+                with storage_mod.file_lock(target, timeout=2.0):
+                    pass
+        self.assertEqual(fake_msvcrt.locking.call_count, 1)
+        self.assertEqual(lock_sleep.call_count, 0)
+
+    def test_format_md_code_and_parallel_critical_path_sigma_and_display(self) -> None:
+        # format_md_code backtick escaping
+        self.assertEqual(pm_track.format_md_code("plain"), "`plain`")
+        self.assertEqual(pm_track.format_md_code("a`b"), "``a`b``")
+        self.assertEqual(pm_track.format_md_code("`lead`"), "`` `lead` ``")
+        self.assertEqual(pm_track.format_md_code("x``y"), "```x``y```")
+
+        # Diamond DAG with two parallel critical branches of different sigma:
+        # T-01: O=2, M=2, P=2 (E=2, sigma=0)
+        # T-02: O=1, M=4, P=7 (E=4, sigma=1)
+        # T-03: O=0, M=3, P=12 -> E=(0+12+12)/6=4, sigma=2
+        # T-04: O=2, M=2, P=2 (E=2, sigma=0)
+        # Total duration = 8.00; max branch sigma = 2.00 (NOT sqrt(1^2 + 2^2) = 2.24)
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Parallel", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Start",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "a.py",
+            "--optimistic",
+            "2",
+            "--likely",
+            "2",
+            "--pessimistic",
+            "2",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Branch A",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "b.py",
+            "--deps",
+            "T-01",
+            "--optimistic",
+            "1",
+            "--likely",
+            "4",
+            "--pessimistic",
+            "7",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "Branch B",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "c.py",
+            "--deps",
+            "T-01",
+            "--optimistic",
+            "0",
+            "--likely",
+            "3",
+            "--pessimistic",
+            "12",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-04",
+            "--milestone",
+            "M1",
+            "--title",
+            "Join",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "d.py",
+            "--deps",
+            "T-02,T-03",
+            "--optimistic",
+            "2",
+            "--likely",
+            "2",
+            "--pessimistic",
+            "2",
+        )
+
+        # Record a verification command containing backticks to test Section 7 formatting
+        data = self.load_state()
+        data["tasks"]["T-01"]["verifications"] = [
+            {
+                "label": "bt",
+                "cmd": "echo `date`",
+                "exit_code": 0,
+                "log_path": "logs/T-01-bt.log",
+                "log_sha256": "0123456789abcdef",
+                "timestamp": "2026-01-01T00:00:00Z",
+            }
+        ]
+        self.state_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+        rc, _, err = self.run_cli("render", "--out", str(self.progress_file))
+        self.assertEqual(rc, 0, err)
+        md = self.progress_file.read_text(encoding="utf-8")
+        self.assertIn("| Critical Path Duration (PERT) | `8.00 +/- 2.00` |", md)
+        self.assertIn(
+            "Critical path tasks: `T-01 -> T-02 -> T-04; T-01 -> T-03 -> T-04`.", md
+        )
+        self.assertIn("`` echo `date` ``", md)
+        self.assertNotIn("\x21", md)
+        self.assertNotIn("\u2014", md)
+
+    def test_complete_task_atomic_happy_path_skip_reason_and_rollback(self) -> None:
+        self.init_default(depth=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        for wname, role, model in (
+            ("impl-solo", "implementer", "model-code"),
+            ("impl-busy", "implementer", "model-code"),
+            ("crit-1", "verifier", "model-review"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker",
+                    "--name",
+                    wname,
+                    "--parent",
+                    "coordinator",
+                    "--tier",
+                    "1",
+                    "--role",
+                    role,
+                    "--model",
+                    model,
+                    "--workspace",
+                    "share",
+                )[0],
+                0,
+            )
+
+        for tid, owner, fpath in (
+            ("T-01", "impl-solo", "src/solo.py"),
+            ("T-02", "impl-busy", "src/busy1.py"),
+            ("T-03", "impl-busy", "src/busy2.py"),
+        ):
+            self.run_cli(
+                "add-task",
+                "--id",
+                tid,
+                "--milestone",
+                "M1",
+                "--title",
+                f"Task {tid}",
+                "--owner-worker",
+                owner,
+                "--files",
+                fpath,
+            )
+
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+
+        # 1. Rollback on verification freshness failure (no passing verify yet)
+        before_raw = self.state_file.read_text(encoding="utf-8")
+        c_fail_v, _, err_fail_v = self.run_cli(
+            "complete-task",
+            "--id",
+            "T-01",
+            "--verifier",
+            "crit-1",
+            "--kill-worker",
+            "--seq",
+            "10",
+            "--render-out",
+            str(self.progress_file),
+        )
+        self.assertNotEqual(c_fail_v, 0)
+        self.assertIn("verification", err_fail_v.lower())
+        self.assertEqual(self.state_file.read_text(encoding="utf-8"), before_raw)
+        self.assertFalse(self.progress_file.exists())
+
+        # Run passing verify on T-01, then test rollback on self-signoff
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "unit",
+            )[0],
+            0,
+        )
+        before_self = self.state_file.read_text(encoding="utf-8")
+        c_self, _, err_self = self.run_cli(
+            "complete-task",
+            "--id",
+            "T-01",
+            "--verifier",
+            "impl-solo",
+            "--kill-worker",
+        )
+        self.assertNotEqual(c_self, 0)
+        self.assertIn("Self-signoff rejected", err_self)
+        self.assertEqual(self.state_file.read_text(encoding="utf-8"), before_self)
+
+        # 2. Happy path: --commit, --kill-worker, --seq, --render-out
+        c_ok, out_ok, err_ok = self.run_cli(
+            "complete-task",
+            "--id",
+            "T-01",
+            "--verifier",
+            "crit-1",
+            "--review-file",
+            "reviews/T-01-r1.md",
+            "--commit",
+            "deadbeef",
+            "--kill-worker",
+            "--seq",
+            "15",
+            "--render-out",
+            str(self.progress_file),
+        )
+        self.assertEqual(c_ok, 0, err_ok)
+        res_ok = json.loads(out_ok)
+        self.assertEqual(res_ok["status"], "done")
+        self.assertEqual(res_ok["commit"], "deadbeef")
+        self.assertTrue(res_ok["worker_killed"])
+        self.assertIsNone(res_ok["worker_kill_skipped_reason"])
+        self.assertTrue(self.progress_file.exists())
+        state = self.load_state()
+        self.assertEqual(state["tasks"]["T-01"]["status"], "done")
+        self.assertEqual(state["tasks"]["T-01"]["completed_model"], "model-code")
+        self.assertEqual(state["tasks"]["T-01"]["signoffs"][-1]["verifier_model"], "model-review")
+        self.assertEqual(state["workers"]["impl-solo"]["status"], "killed")
+        self.assertEqual(state["last_milestone_seq"], 15)
+
+        # 3. Worker still owns another active task -> worker_killed=False with clear reason
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-02",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "unit",
+            )[0],
+            0,
+        )
+        c_busy, out_busy, err_busy = self.run_cli(
+            "complete-task",
+            "--id",
+            "T-02",
+            "--verifier",
+            "crit-1",
+            "--kill-worker",
+        )
+        self.assertEqual(c_busy, 0, err_busy)
+        res_busy = json.loads(out_busy)
+        self.assertFalse(res_busy["worker_killed"])
+        self.assertIn("T-03", res_busy["worker_kill_skipped_reason"])
+        self.assertEqual(self.load_state()["workers"]["impl-busy"]["status"], "active")
+
+        # 4. Rollback when latest verification failed
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-03",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "u1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-03",
+                "--cmd",
+                fail_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "u2",
+            )[0],
+            1,
+        )
+        before_fresh = self.state_file.read_text(encoding="utf-8")
+        c_fresh, _, err_fresh = self.run_cli(
+            "complete-task", "--id", "T-03", "--verifier", "crit-1"
+        )
+        self.assertNotEqual(c_fresh, 0)
+        self.assertIn("latest verification run did not pass", err_fresh)
+        self.assertEqual(self.state_file.read_text(encoding="utf-8"), before_fresh)
+
+    def test_gc_snapshot_longest_prefix_matching_and_repo_dir_help(self) -> None:
+        # Verify gc --repo-dir help accurately documents worktree pruning and checks
+        parser = pm_track.build_parser()
+        gc_help_buf = io.StringIO()
+        with contextlib.redirect_stdout(gc_help_buf):
+            with self.assertRaises(SystemExit) as cm:
+                parser.parse_args(["gc", "--help"])
+            self.assertEqual(cm.exception.code, 0)
+        gc_help = gc_help_buf.getvalue()
+        self.assertIn("--repo-dir", gc_help)
+        self.assertIn("prune", gc_help.lower())
+        self.assertIn("--dry-run", gc_help)
+        self.assertIn("leftover linked worktrees", gc_help)
+        self.assertNotIn("!", gc_help)
+        self.assertNotIn("\u2014", gc_help)
+
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Initial", "--active")
+        self.run_cli("add-milestone", "--id", "M1-fix", "--title", "Hotfix", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Core task",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/core.py",
+        )
+        self.complete_task("T-01")
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "5")[0], 0)
+
+        art = self.root / "snap_artifacts"
+        for sub in (
+            "snapshots/M1",
+            "snapshots/M1-pre",
+            "snapshots/M1-fix",
+            "snapshots/M1-fix-v2",
+        ):
+            d = art / sub
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "snap.txt").write_text(sub, encoding="utf-8")
+
+        # Closing M1 while M1-fix is open must preserve snapshots/M1-fix/ and snapshots/M1-fix-v2/
+        c1, _, err1 = self.run_cli(
+            "gc",
+            "--artifact-dir",
+            str(art),
+            "--archive-closed-milestones",
+            "--seq",
+            "6",
+        )
+        self.assertEqual(c1, 0, err1)
+        self.assertFalse((art / "snapshots" / "M1").exists())
+        self.assertFalse((art / "snapshots" / "M1-pre").exists())
+        self.assertTrue((art / "archive" / "M1" / "snapshots" / "M1" / "snap.txt").exists())
+        self.assertTrue((art / "archive" / "M1" / "snapshots" / "M1-pre" / "snap.txt").exists())
+        self.assertTrue((art / "snapshots" / "M1-fix" / "snap.txt").exists())
+        self.assertTrue((art / "snapshots" / "M1-fix-v2" / "snap.txt").exists())
+        self.assertFalse((art / "archive" / "M1" / "snapshots" / "M1-fix").exists())
+        self.assertFalse((art / "archive" / "M1" / "snapshots" / "M1-fix-v2").exists())
+
+        # Closing M1-fix archives snapshots/M1-fix* under archive/M1-fix/snapshots/ (not archive/M1/)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1-fix", "--seq", "10")[0], 0)
+        c2, _, err2 = self.run_cli(
+            "gc",
+            "--artifact-dir",
+            str(art),
+            "--archive-closed-milestones",
+            "--seq",
+            "11",
+        )
+        self.assertEqual(c2, 0, err2)
+        self.assertFalse((art / "snapshots" / "M1-fix").exists())
+        self.assertFalse((art / "snapshots" / "M1-fix-v2").exists())
+        self.assertTrue(
+            (art / "archive" / "M1-fix" / "snapshots" / "M1-fix" / "snap.txt").exists()
+        )
+        self.assertTrue(
+            (art / "archive" / "M1-fix" / "snapshots" / "M1-fix-v2" / "snap.txt").exists()
+        )
+        self.assertFalse((art / "archive" / "M1" / "snapshots" / "M1-fix").exists())
+        self.assertFalse((art / "archive" / "M1" / "snapshots" / "M1-fix-v2").exists())
+
+    def test_run_verify_check_files_rename_source_base_and_patch(self) -> None:
+        if shutil.which("git") is None:
+            return
+        repo_dir = self.root / "rename_repo"
+        repo_dir.mkdir()
+        for git_cmd in (
+            ["git", "-C", str(repo_dir), "init"],
+            ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
+            ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+        ):
+            subprocess.run(git_cmd, check=True, capture_output=True)
+
+        (repo_dir / "old.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_dir), "add", "old.txt"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "initial"], check=True, capture_output=True
+        )
+        base_sha = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "mv", "old.txt", "new.txt"], check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "rename old to new"],
+            check=True,
+            capture_output=True,
+        )
+
+        rename_patch = self.root / "rename.patch"
+        diff_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "diff", base_sha, "HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        rename_patch.write_bytes(diff_proc.stdout)
+
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Owns only new.txt",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "new.txt",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Owns both old and new",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "old.txt,new.txt",
+        )
+
+        ok_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+
+        # 1. --base mode catches unauthorized rename source old.txt
+        c_base, out_base, _ = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(self.log_dir),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--base",
+            base_sha,
+            "--label",
+            "base-rename",
+        )
+        self.assertEqual(c_base, 1)
+        base_rec = json.loads(out_base)
+        self.assertFalse(base_rec["file_check_passed"])
+        self.assertIn(b"old.txt", Path(base_rec["log_path"]).read_bytes())
+
+        # 2. --patch mode catches unauthorized rename source old.txt
+        c_patch, out_patch, _ = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(self.log_dir),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--patch",
+            str(rename_patch),
+            "--label",
+            "patch-rename",
+        )
+        self.assertEqual(c_patch, 1)
+        patch_rec = json.loads(out_patch)
+        self.assertFalse(patch_rec["file_check_passed"])
+        self.assertIn(b"old.txt", Path(patch_rec["log_path"]).read_bytes())
+
+        # 3. Task owning both old.txt and new.txt passes in both --base and --patch modes
+        c_base_ok, out_base_ok, err_base_ok = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-02",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(self.log_dir),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--base",
+            base_sha,
+            "--label",
+            "base-rename-ok",
+        )
+        self.assertEqual(c_base_ok, 0, err_base_ok)
+        self.assertTrue(json.loads(out_base_ok)["file_check_passed"])
+
+        c_patch_ok, out_patch_ok, err_patch_ok = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-02",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(self.log_dir),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--patch",
+            str(rename_patch),
+            "--label",
+            "patch-rename-ok",
+        )
+        self.assertEqual(c_patch_ok, 0, err_patch_ok)
+        self.assertTrue(json.loads(out_patch_ok)["file_check_passed"])
+
+        # 4. C-quoted non-ASCII + space rename patch also catches unauthorized source
+        (repo_dir / "old café.txt").write_text("unicode\ncontent\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "add", "old café.txt"], check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "add unicode file"],
+            check=True,
+            capture_output=True,
+        )
+        uni_base = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "mv", "old café.txt", "new café.txt"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "rename unicode file"],
+            check=True,
+            capture_output=True,
+        )
+        uni_patch = self.root / "unicode_rename.patch"
+        uni_diff = subprocess.run(
+            ["git", "-C", str(repo_dir), "diff", uni_base, "HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        uni_patch.write_bytes(uni_diff.stdout)
+
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "Owns only new unicode file",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "new café.txt",
+        )
+        c_uni, out_uni, _ = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-03",
+            "--cmd",
+            ok_cmd,
+            "--log-dir",
+            str(self.log_dir),
+            "--repo-dir",
+            str(repo_dir),
+            "--check-files",
+            "--patch",
+            str(uni_patch),
+            "--label",
+            "patch-unicode-rename",
+        )
+        self.assertEqual(c_uni, 1)
+        uni_rec = json.loads(out_uni)
+        self.assertFalse(uni_rec["file_check_passed"])
+        self.assertIn("old café.txt".encode("utf-8"), Path(uni_rec["log_path"]).read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

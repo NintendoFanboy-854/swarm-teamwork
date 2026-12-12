@@ -45,6 +45,7 @@ from pm_track_lib import (  # noqa: E402
     cmd_add_worker,
     cmd_close_milestone,
     cmd_close_raid,
+    cmd_complete_task,
     cmd_drop_milestone,
     cmd_gc,
     cmd_init,
@@ -69,8 +70,10 @@ from pm_track_lib import (  # noqa: E402
     escape_md_cell,
     escape_mermaid_label,
     file_lock,
+    format_md_code,
     is_milestone_closed,
     is_milestone_dropped,
+    is_safe_repo_relpath,
     is_strictly_within,
     is_task_retired,
     is_unsafe_root_dir,
@@ -82,6 +85,7 @@ from pm_track_lib import (  # noqa: E402
     parse_csv_list,
     record_seq_snapshot,
     render_progress_markdown,
+    resolve_worker_model,
     sanitize_filename_part,
     save_schedule,
     utc_now,
@@ -227,6 +231,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="New task status (use supersede-task for superseded or cancelled).",
     )
     p_status.add_argument("--commit", default=None, help="Optional git commit SHA.")
+    p_status.add_argument(
+        "--reopen",
+        action="store_true",
+        help="Allow moving a done task back to a non-done status (requires --reason).",
+    )
+    p_status.add_argument(
+        "--reason",
+        default=None,
+        help="Reason for reopening a done task (required with --reopen).",
+    )
     p_status.set_defaults(handler=cmd_set_task_status)
 
     p_verify = sub.add_parser("run-verify", parents=[file_parent], help="Run a verification command and capture SHA-256 log.")
@@ -235,6 +249,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--log-dir", default="logs", help="Directory to store verification logs (default: logs).")
     p_verify.add_argument("--cwd", default=None, help="Optional working directory for command execution.")
     p_verify.add_argument("--label", default="check", help="Check label used in log filename (default: check).")
+    p_verify.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Command timeout in seconds (default: 300.0; 0 disables timeout).",
+    )
+    p_verify.add_argument(
+        "--check-files",
+        action="store_true",
+        help="Verify modified files stay within task file ownership via git.",
+    )
+    p_verify.add_argument("--repo-dir", default=None, help="Optional git repository directory for --check-files.")
+    p_verify.add_argument("--base", default=None, help="Optional git base ref for --check-files diff.")
+    p_verify.add_argument("--patch", default=None, help="Optional patch file to inspect for --check-files.")
     p_verify.set_defaults(handler=cmd_run_verify)
 
     p_sign = sub.add_parser("record-signoff", parents=[file_parent], help="Record independent verifier sign-off.")
@@ -244,6 +272,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--review-file", default=None, help="Optional path to review report.")
     p_sign.add_argument("--round", type=int, default=None, help="Optional review round number.")
     p_sign.set_defaults(handler=cmd_record_signoff)
+
+    p_comp = sub.add_parser(
+        "complete-task",
+        parents=[file_parent],
+        help="Atomically record passing sign-off, mark task done, and optionally kill worker, set seq, and render.",
+    )
+    p_comp.add_argument("--id", required=True, help="Task ID.")
+    p_comp.add_argument("--verifier", required=True, help="Verifier worker name (must differ from owner_worker).")
+    p_comp.add_argument(
+        "--verdict",
+        choices=("pass", "fail"),
+        default="pass",
+        help="Review verdict (must be pass; default: pass).",
+    )
+    p_comp.add_argument("--review-file", default=None, help="Optional path to review report.")
+    p_comp.add_argument("--round", type=int, default=None, help="Optional review round number.")
+    p_comp.add_argument("--commit", default=None, help="Optional git commit SHA.")
+    p_comp.add_argument(
+        "--kill-worker",
+        action="store_true",
+        help="Mark the owning worker killed if safe and no other active tasks remain.",
+    )
+    p_comp.add_argument("--seq", type=int, default=None, help="Optional board sequence number to update burnup history.")
+    p_comp.add_argument("--render-out", default=None, help="Optional output path to render PROGRESS.md atomically.")
+    p_comp.set_defaults(handler=cmd_complete_task)
 
     p_worker = sub.add_parser("add-worker", parents=[file_parent], help="Register a swarm worker.")
     p_worker.add_argument("--name", required=True, help="Worker name (<=24 chars, lowercase).")
@@ -307,7 +360,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Archive logs, stage reports, and snapshots for closed, completed, or dropped milestones into archive/<milestone>/.",
     )
     p_gc.add_argument("--seq", type=int, default=None, help="Optional board sequence number to update burnup history.")
-    p_gc.add_argument("--repo-dir", default=None, help="Optional git repository path for read-only linked worktree check.")
+    p_gc.add_argument(
+        "--repo-dir",
+        default=None,
+        help="Optional git repository path to prune stale git worktrees (unless --dry-run is set) and check for leftover linked worktrees.",
+    )
     p_gc.set_defaults(handler=cmd_gc)
 
     p_ms_stats = sub.add_parser(
