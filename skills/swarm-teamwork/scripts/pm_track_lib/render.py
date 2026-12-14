@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from typing import Any
 
@@ -10,10 +9,11 @@ from .storage import (
     EPSILON,
     is_milestone_closed,
     is_milestone_dropped,
-    is_task_retired,
+    is_task_inactive,
+    load_local_catalog_models,
     utc_now,
 )
-from .validation import compute_cpm
+from .validation import compute_dag_blocking, compute_worker_staleness, detect_cycles_kahn
 
 
 def mermaid_node_id(task_id: str) -> str:
@@ -57,76 +57,6 @@ def format_md_code(text: str) -> str:
     return f"{fence}{pad}{escaped}{pad}{fence}"
 
 
-def _compute_critical_path_stats(
-    tasks: dict[str, Any],
-    cpm_metrics: dict[str, dict[str, Any]],
-    critical_ids: list[str],
-    project_duration: float,
-) -> tuple[float, list[list[str]], bool]:
-    """Compute critical-path sigma along tight edges and enumerate critical chains."""
-    if not critical_ids:
-        return 0.0, [], False
-
-    crit_set = set(critical_ids)
-    crit_preds: dict[str, list[str]] = {}
-    crit_succs: dict[str, list[str]] = {tid: [] for tid in critical_ids}
-
-    for tid in critical_ids:
-        es_tid = cpm_metrics[tid]["es"]
-        preds = sorted(
-            {
-                d
-                for d in tasks[tid].get("deps", [])
-                if d in crit_set and abs(cpm_metrics[d]["ef"] - es_tid) <= EPSILON
-            }
-        )
-        crit_preds[tid] = preds
-        for pred in preds:
-            crit_succs[pred].append(tid)
-
-    for tid in critical_ids:
-        crit_succs[tid].sort()
-
-    max_var_to: dict[str, float] = {}
-    for tid in critical_ids:
-        prev_var = max((max_var_to[d] for d in crit_preds[tid]), default=0.0)
-        max_var_to[tid] = prev_var + cpm_metrics[tid]["sigma"] ** 2
-
-    terminal_crit = [
-        tid
-        for tid in critical_ids
-        if abs(cpm_metrics[tid]["ef"] - project_duration) <= EPSILON
-    ]
-    cp_sigma = math.sqrt(max((max_var_to[tid] for tid in terminal_crit), default=0.0))
-
-    start_nodes = [tid for tid in critical_ids if not crit_preds[tid]]
-    paths: list[list[str]] = []
-    max_paths = 32
-    truncated = False
-
-    def dfs(node: str, current: list[str]) -> None:
-        nonlocal truncated
-        if len(paths) >= max_paths:
-            truncated = True
-            return
-        succs = crit_succs[node]
-        if not succs:
-            paths.append(list(current))
-            return
-        for nxt in succs:
-            if len(paths) >= max_paths:
-                truncated = True
-                return
-            current.append(nxt)
-            dfs(nxt, current)
-            current.pop()
-
-    for start in start_nodes:
-        dfs(start, [start])
-
-    return cp_sigma, paths, truncated
-
-
 def build_worker_tree_lines(workers: dict[str, Any]) -> list[str]:
     """Render an ASCII hierarchy tree rooted at coordinator."""
     children_map: dict[str, list[str]] = {}
@@ -167,23 +97,31 @@ def build_worker_tree_lines(workers: dict[str, Any]) -> list[str]:
     return lines
 
 
-def render_progress_markdown(data: dict[str, Any]) -> str:
+def render_progress_markdown(
+    data: dict[str, Any], catalog_models: dict[str, Any] | None = None
+) -> str:
     """Generate the full PROGRESS.md document from schedule data."""
+    eff_catalog = catalog_models if catalog_models is not None else load_local_catalog_models()
     project = data.get("project", "Unnamed Project")
     profile = data.get("profile", "unspecified")
     depth = data.get("depth", 1)
     integrity_mode = data.get("integrity_mode", "development")
     last_seq = data.get("last_milestone_seq", 0)
-    wip_author = int(data.get("wip_author", 3))
-    wip_review = int(data.get("wip_review", 2))
+    wip_limits = data.get("wip_limits") if isinstance(data.get("wip_limits"), dict) else {}
+    wip_author = int(wip_limits.get("author", 3))
+    wip_review = int(wip_limits.get("review", 2))
 
     milestones: dict[str, Any] = data.get("milestones", {})
     tasks: dict[str, Any] = data.get("tasks", {})
     workers: dict[str, Any] = data.get("workers", {})
-    raid_items: dict[str, Any] = data.get("raid", {})
-    burnup_history: list[dict[str, Any]] = data.get("burnup_history", [])
+    issues: dict[str, Any] = data.get("issues", {})
+    completion_history: list[dict[str, Any]] = data.get("completion_history", [])
     replan_log: list[dict[str, Any]] = data.get("replan_log", [])
     vendor_cooldowns = data.get("vendor_cooldowns", {})
+    metrics_baselines = data.get("metrics", {})
+    request_anchor = data.get("request_anchor") if isinstance(data.get("request_anchor"), dict) else {}
+    requirements = data.get("requirements") if isinstance(data.get("requirements"), dict) else {}
+    sources = data.get("sources") if isinstance(data.get("sources"), dict) else {}
 
     closed_milestones = {
         mid for mid, m in milestones.items() if is_milestone_closed(m)
@@ -193,9 +131,9 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     }
     inactive_milestones = closed_milestones | dropped_milestones
     active_tasks = {
-        tid: t for tid, t in tasks.items() if not is_task_retired(t)
+        tid: t for tid, t in tasks.items() if not is_task_inactive(t)
     }
-    retired_tasks_count = len(tasks) - len(active_tasks)
+    inactive_tasks_count = len(tasks) - len(active_tasks)
 
     in_progress_count = sum(
         1
@@ -238,9 +176,20 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
             else "All milestones (none marked active)"
         )
 
-    cpm_metrics, project_duration, critical_ids = compute_cpm(tasks, scope_ids)
-    cp_sigma, critical_chains, chains_truncated = _compute_critical_path_stats(
-        tasks, cpm_metrics, critical_ids, project_duration
+    scope_set = set(scope_ids)
+    scope_deps = {
+        tid: [d for d in tasks[tid].get("deps", []) if d in scope_set]
+        for tid in scope_ids
+    }
+    topo_order, cycle_nodes, _ = detect_cycles_kahn(scope_ids, scope_deps)
+    if cycle_nodes:
+        raise ValueError(
+            f"Cannot render progress graph because task graph contains a cycle: {', '.join(cycle_nodes)}."
+        )
+    blocking = compute_dag_blocking(scope_ids, scope_deps)
+    bottleneck_ids = sorted(
+        (tid for tid in scope_ids if blocking.get(tid, (0, 0))[0] > 0),
+        key=lambda x: (-blocking[x][0], -blocking[x][1], x),
     )
 
     lines: list[str] = []
@@ -255,6 +204,10 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     lines.append("| Field | Value |")
     lines.append("| :--- | :--- |")
     lines.append(f"| Project | {escape_md_cell(str(project))} |")
+    locked_goal = str(request_anchor.get("core_goal") or "").strip() if request_anchor.get("locked") else ""
+    lines.append(
+        f"| Locked Core Goal | {escape_md_cell(locked_goal) if locked_goal else 'unlocked'} |"
+    )
     lines.append(f"| Process Profile | {escape_md_cell(str(profile))} |")
     lines.append(f"| Hierarchy Depth | {depth} tier(s) |")
     lines.append(f"| Integrity Mode | `{integrity_mode}` |")
@@ -263,11 +216,79 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         f"| WIP Status | Authoring `{in_progress_count}/{wip_author}` \\| Review `{in_review_count}/{wip_review}` |"
     )
     lines.append(f"| Overall Completion | `{done_tasks}/{total_tasks}` tasks at 100% |")
-    lines.append(f"| Retired Tasks | `{retired_tasks_count}` (superseded or cancelled) |")
+    if requirements:
+        must_reqs = [
+            rid
+            for rid, rec in requirements.items()
+            if isinstance(rec, dict) and rec.get("status") == "active" and rec.get("kind") == "must"
+        ]
+        must_done = sum(
+            1
+            for rid in must_reqs
+            if any(
+                t.get("status") == "done" and isinstance(t.get("reqs"), list) and rid in t["reqs"]
+                for t in active_tasks.values()
+            )
+        )
+        lines.append(f"| MUST Requirements Verified | `{must_done}/{len(must_reqs)}` |")
+    lines.append(f"| Replaced or Cancelled Tasks | `{inactive_tasks_count}` |")
     lines.append(f"| Active Milestone Scope | {escape_md_cell(scope_label)} |")
-    lines.append(
-        f"| Critical Path Duration (PERT) | `{project_duration:.2f} +/- {cp_sigma:.2f}` |"
-    )
+    if bottleneck_ids:
+        top_bn = ", ".join(
+            f"{tid} (blocks {blocking[tid][0]}, depth {blocking[tid][1]})"
+            for tid in bottleneck_ids[:3]
+        )
+        lines.append(f"| Highest-Blocking Bottleneck | {escape_md_cell(top_bn)} |")
+    else:
+        lines.append("| Highest-Blocking Bottleneck | none |")
+    if requirements:
+        lines.append("")
+        lines.append("### Requirements Summary")
+        lines.append("")
+        lines.append("| ID | Kind | Status | Linked Tasks | Verified | Title |")
+        lines.append("| :--- | :--- | :--- | :--- | :---: | :--- |")
+        for rid in sorted(requirements):
+            rec = requirements[rid]
+            if not isinstance(rec, dict):
+                continue
+            linked = sorted(
+                tid
+                for tid, t in active_tasks.items()
+                if isinstance(t.get("reqs"), list) and rid in t["reqs"]
+            )
+            linked_str = ", ".join(linked) or "-"
+            if rec.get("kind") == "wont" or rec.get("status") == "dropped":
+                ver_str = "n/a"
+            elif any(active_tasks[tid].get("status") == "done" for tid in linked):
+                ver_str = "yes"
+            else:
+                ver_str = "no"
+            lines.append(
+                f"| {format_md_code(rid)} "
+                f"| {format_md_code(str(rec.get('kind', '')))} "
+                f"| {format_md_code(str(rec.get('status', 'active')))} "
+                f"| {format_md_code(linked_str)} "
+                f"| {ver_str} "
+                f"| {escape_md_cell(str(rec.get('title', '')))} |"
+            )
+    if sources:
+        lines.append("")
+        lines.append("### External Sources")
+        lines.append("")
+        lines.append("| ID | Tier | Verified | Title | Locator |")
+        lines.append("| :--- | :---: | :---: | :--- | :--- |")
+        for sid in sorted(sources):
+            src = sources[sid]
+            if not isinstance(src, dict):
+                continue
+            ver_label = "yes" if src.get("verified") else "no"
+            lines.append(
+                f"| {format_md_code(sid)} "
+                f"| {src.get('tier', '-')} "
+                f"| {ver_label} "
+                f"| {escape_md_cell(str(src.get('title', '')))} "
+                f"| {format_md_code(str(src.get('locator', '')))} |"
+            )
     if isinstance(vendor_cooldowns, dict) and vendor_cooldowns:
         lines.append("")
         lines.append("### Active Vendor Cooldowns")
@@ -287,7 +308,7 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     lines.append("")
 
     # 2. Plain Mermaid flowchart LR task DAG (no HTML tags, no custom CSS or hex colors)
-    lines.append("## 2. Task Dependency Graph (Active Milestone CPM)")
+    lines.append("## 2. Task Dependency Graph")
     lines.append("")
     lines.append("```mermaid")
     lines.append("flowchart LR")
@@ -295,15 +316,14 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     if not scope_ids:
         lines.append('  EMPTY["No tasks in active milestone scope"]')
     else:
-        scope_set = set(scope_ids)
-        for tid in sorted(scope_ids, key=lambda x: (cpm_metrics[x]["es"], x)):
+        for tid in topo_order:
             t = tasks[tid]
-            m = cpm_metrics[tid]
+            b_cnt, _ = blocking.get(tid, (0, 0))
             nid = mermaid_node_id(tid)
             pct = "100%" if t.get("status") == "done" else "0%"
             title_safe = escape_mermaid_label(str(t.get("title", "")))
-            crit_tag = " [CRIT]" if m["critical"] else ""
-            label = f"{tid}: {title_safe}{crit_tag} ({pct}, E={m['expected']:.1f})"
+            comp = str(t.get("complexity") or "coupled")
+            label = f"{tid}: {title_safe} ({pct}, {comp}, blocks {b_cnt})"
             lines.append(f'  {nid}["{label}"]')
         for tid in sorted(scope_ids):
             nid = mermaid_node_id(tid)
@@ -313,59 +333,69 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
 
     lines.append("```")
     lines.append("")
-    if critical_ids:
-        if len(critical_chains) == 1 and critical_chains[0] == critical_ids:
-            cp_display = " -> ".join(critical_ids)
-        else:
-            cp_display = "; ".join(" -> ".join(chain) for chain in critical_chains)
-            if chains_truncated:
-                cp_display += "; ..."
-        lines.append(f"Critical path tasks: {format_md_code(cp_display)}.")
+    if bottleneck_ids:
+        bn_display = "; ".join(
+            f"{tid} (blocks {blocking[tid][0]}, depth {blocking[tid][1]})"
+            for tid in bottleneck_ids[:5]
+        )
+        lines.append(f"Highest-blocking bottleneck tasks: {format_md_code(bn_display)}.")
     else:
-        lines.append("Critical path tasks: none.")
+        lines.append("Highest-blocking bottleneck tasks: none.")
     lines.append("")
 
-    # 3. Active-wave Markdown schedule table
-    lines.append("## 3. Active-Wave Schedule (PERT and CPM)")
+    # 3. Active wave task table
+    lines.append("## 3. Active Wave Tasks")
     lines.append("")
     if not scope_ids:
         lines.append("No tasks in active milestone scope.")
     else:
         lines.append(
-            "| Task | Milestone | Wave | Owner | Status | 0/100 | PERT (E +/- sigma) | ES | EF | LS | LF | Slack | Critical |"
+            "| Task | Milestone | Complexity | Kind | Status | Owner | Blocks | Depth | Last Verify (s) | Rejections | Dependencies |"
         )
         lines.append(
-            "| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |"
         )
         ordered_scope = sorted(
             scope_ids,
-            key=lambda x: (0 if tasks[x].get("wave") == "active" else 1, cpm_metrics[x]["es"], x),
+            key=lambda x: (
+                0 if tasks[x].get("wave") == "active" else 1,
+                -blocking.get(x, (0, 0))[0],
+                -blocking.get(x, (0, 0))[1],
+                x,
+            ),
         )
         for tid in ordered_scope:
             t = tasks[tid]
-            m = cpm_metrics[tid]
-            pct = "100%" if t.get("status") == "done" else "0%"
-            crit_flag = "YES" if m["critical"] else "no"
+            b_cnt, c_dep = blocking.get(tid, (0, 0))
+            verifs = t.get("verifications", [])
+            last_dur = "-"
+            if verifs and isinstance(verifs[-1], dict):
+                raw_dur = verifs[-1].get("duration_sec")
+                if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+                    last_dur = f"{float(raw_dur):.2f}"
+            fail_cnt = sum(
+                1 for r in t.get("reviews", []) if isinstance(r, dict) and r.get("result") == "fail"
+            )
+            rej_cnt = max(int(t.get("rejection_rounds", 0)), fail_cnt)
+            deps_str = ", ".join(t.get("deps", [])) or "-"
             lines.append(
                 f"| {format_md_code(tid)} "
                 f"| {format_md_code(str(t.get('milestone', '')))} "
-                f"| {format_md_code(str(t.get('wave', 'active')))} "
-                f"| {format_md_code(str(t.get('owner_worker', '')))} "
+                f"| {format_md_code(str(t.get('complexity', 'coupled')))} "
+                f"| {format_md_code(str(t.get('kind', 'feature')))} "
                 f"| {format_md_code(str(t.get('status', 'todo')))} "
-                f"| {pct} "
-                f"| {m['expected']:.2f} +/- {m['sigma']:.2f} "
-                f"| {m['es']:.2f} "
-                f"| {m['ef']:.2f} "
-                f"| {m['ls']:.2f} "
-                f"| {m['lf']:.2f} "
-                f"| {m['slack']:.2f} "
-                f"| {crit_flag} |"
+                f"| {format_md_code(str(t.get('owner_worker', '')))} "
+                f"| {b_cnt} "
+                f"| {c_dep} "
+                f"| {last_dur} "
+                f"| {rej_cnt} "
+                f"| {format_md_code(deps_str)} |"
             )
     if inactive_milestones:
         lines.append("")
         lines.append("### Closed / Dropped Milestones Summary")
         lines.append("")
-        lines.append("| Milestone ID | Title | Status | Done Tasks | Retired Tasks |")
+        lines.append("| Milestone ID | Title | Status | Done Tasks | Replaced or Cancelled Tasks |")
         lines.append("| :--- | :--- | :--- | :---: | :---: |")
         for mid in sorted(inactive_milestones):
             ms = milestones[mid]
@@ -374,24 +404,24 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
                 for t in tasks.values()
                 if t.get("milestone") == mid and t.get("status") == "done"
             )
-            ms_retired = sum(
+            ms_inactive = sum(
                 1
                 for t in tasks.values()
-                if t.get("milestone") == mid and is_task_retired(t)
+                if t.get("milestone") == mid and is_task_inactive(t)
             )
             lines.append(
                 f"| {format_md_code(mid)} "
                 f"| {escape_md_cell(str(ms.get('title', '')))} "
                 f"| {format_md_code(str(ms.get('status', 'closed')))} "
                 f"| {ms_done} "
-                f"| {ms_retired} |"
+                f"| {ms_inactive} |"
             )
     lines.append("")
 
-    # 4. Plain Mermaid xychart-beta burnup chart
-    lines.append("## 4. Scope vs Completion Burnup")
+    # 4. Plain Mermaid xychart-beta task completion chart
+    lines.append("## 4. Task Completion Over Time")
     lines.append("")
-    raw_points = list(burnup_history)
+    raw_points = list(completion_history)
     if not raw_points:
         raw_points = [
             {
@@ -449,14 +479,14 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
 
     lines.append("```mermaid")
     lines.append("xychart-beta")
-    lines.append('  title "Scope vs Done Tasks Burnup"')
+    lines.append('  title "Total vs Completed Tasks"')
     lines.append(f"  x-axis [{', '.join(x_labels)}]")
     lines.append(f'  y-axis "Tasks" 0 --> {y_max}')
     lines.append(f"  line [{', '.join(str(v) for v in scope_series)}]")
     lines.append(f"  line [{', '.join(str(v) for v in done_series)}]")
     lines.append("```")
     lines.append("")
-    lines.append("Series 1: Total scope tasks. Series 2: Completed (100%) tasks.")
+    lines.append("Series 1: Total active tasks. Series 2: Completed (100%) tasks.")
     lines.append("")
 
     # 5. Worker hierarchy tree
@@ -472,7 +502,7 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         open_ms_task_owners = {
             str(t.get("owner_worker", "")).strip()
             for t in tasks.values()
-            if not is_task_retired(t)
+            if not is_task_inactive(t)
             and t.get("milestone") not in inactive_milestones
             and str(t.get("owner_worker", "")).strip()
         }
@@ -524,12 +554,16 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     elif not visible_workers:
         lines.append("No active or open-milestone workers registered.")
     else:
-        lines.append("| Worker | Tier | Parent | Role | Model | Workspace | Status |")
-        lines.append("| :--- | :---: | :--- | :--- | :--- | :--- | :--- |")
+        lines.append("| Worker | Tier | Parent | Role | Model | Workspace | Status | Handled / Load | Seq Span | Rotation |")
+        lines.append("| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |")
         for wname in sorted(
             visible_workers, key=lambda n: (int(visible_workers[n].get("tier", 9)), n)
         ):
             w = visible_workers[wname]
+            st = compute_worker_staleness(data, wname, eff_catalog)
+            handled_load = f"{st['tasks_handled']} / {st['load']}/{st['load_limit']}"
+            seq_span = f"{st['seq_span']}/{st['seq_limit']}"
+            rot_flag = "`ROTATE`" if st["should_rotate"] else ("ok" if w.get("status") == "active" else "-")
             lines.append(
                 f"| {format_md_code(wname)} "
                 f"| {w.get('tier')} "
@@ -537,7 +571,10 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
                 f"| {escape_md_cell(str(w.get('role', '')))} "
                 f"| {format_md_code(str(w.get('model', '')))} "
                 f"| {format_md_code(str(w.get('workspace', '')))} "
-                f"| {format_md_code(str(w.get('status', 'active')))} |"
+                f"| {format_md_code(str(w.get('status', 'active')))} "
+                f"| {handled_load} "
+                f"| {seq_span} "
+                f"| {rot_flag} |"
             )
     if omitted_workers_count > 0:
         lines.append("")
@@ -546,34 +583,52 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         )
     lines.append("")
 
-    # 6. RAID register table
-    lines.append("## 6. RAID Register")
+    # 6. Risks, issues, and dead ends
+    lines.append("## 6. Risks, Issues, and Dead Ends")
     lines.append("")
-    if not raid_items:
-        lines.append("No RAID items recorded.")
+    if not issues:
+        lines.append("No issues recorded.")
     else:
-        lines.append("| ID | Kind | Severity | Milestone | Owner | Status | Title | Resolution |")
-        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
-        for rid in sorted(raid_items):
-            r = raid_items[rid]
-            ms_display = r.get("milestone") or "-"
-            res_display = r.get("resolution") or "-"
+        lines.append("| ID | Kind | Severity | Milestone | Scope | Owner | Status | Title | Resolution |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        dead_ends: list[tuple[str, dict[str, Any]]] = []
+        for iid in sorted(issues):
+            item = issues[iid]
+            if item.get("kind") == "dead_end":
+                dead_ends.append((iid, item))
+            ms_display = item.get("milestone") or "-"
+            scope_display = item.get("scope") or "-"
+            res_display = item.get("resolution") or "-"
             lines.append(
-                f"| {format_md_code(rid)} "
-                f"| {format_md_code(str(r.get('kind', '')))} "
-                f"| {format_md_code(str(r.get('severity', '')))} "
+                f"| {format_md_code(iid)} "
+                f"| {format_md_code(str(item.get('kind', '')))} "
+                f"| {format_md_code(str(item.get('severity', '')))} "
                 f"| {format_md_code(str(ms_display))} "
-                f"| {format_md_code(str(r.get('owner', '')))} "
-                f"| {format_md_code(str(r.get('status', 'open')))} "
-                f"| {escape_md_cell(str(r.get('title', '')))} "
+                f"| {format_md_code(str(scope_display))} "
+                f"| {format_md_code(str(item.get('owner', '')))} "
+                f"| {format_md_code(str(item.get('status', 'open')))} "
+                f"| {escape_md_cell(str(item.get('title', '')))} "
                 f"| {escape_md_cell(str(res_display))} |"
             )
+        if dead_ends:
+            lines.append("")
+            lines.append("### Disproved Dead Ends")
+            lines.append("")
+            lines.append("| ID | Scope | Owner | Title |")
+            lines.append("| :--- | :--- | :--- | :--- |")
+            for iid, item in dead_ends:
+                lines.append(
+                    f"| {format_md_code(iid)} "
+                    f"| {format_md_code(str(item.get('scope') or 'general'))} "
+                    f"| {format_md_code(str(item.get('owner', '')))} "
+                    f"| {escape_md_cell(str(item.get('title', '')))} |"
+                )
     lines.append("")
 
-    # 7. Verification evidence ledger
-    lines.append("## 7. Verification Evidence Ledger")
+    # 7. Verification and review log
+    lines.append("## 7. Verification and Review Log")
     lines.append("")
-    ledger_task_ids = (
+    log_task_ids = (
         sorted(
             tid
             for tid, t in tasks.items()
@@ -582,42 +637,42 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         if inactive_milestones
         else sorted(tasks)
     )
-    ledger_rows: list[str] = []
-    for tid in ledger_task_ids:
+    log_rows: list[str] = []
+    for tid in log_task_ids:
         t = tasks[tid]
         verifications = t.get("verifications", [])
-        signoffs = t.get("signoffs", [])
+        reviews = t.get("reviews", [])
         rej_rounds = int(t.get("rejection_rounds", 0))
 
-        if signoffs:
-            last_s = signoffs[-1]
-            signoff_text = (
-                f"{last_s.get('verdict')} by {last_s.get('verifier')} "
-                f"(round {last_s.get('round', len(signoffs))})"
+        if reviews:
+            last_r = reviews[-1]
+            review_text = (
+                f"{last_r.get('result')} by {last_r.get('reviewer')} "
+                f"(round {last_r.get('round', len(reviews))})"
             )
             if rej_rounds >= 3:
-                signoff_text += f" [loop limit: {rej_rounds} rejections]"
+                review_text += f" [loop limit: {rej_rounds} rejections]"
         else:
-            signoff_text = "none"
+            review_text = "none"
 
         if not verifications:
-            ledger_rows.append(
-                f"| {format_md_code(tid)} | - | - | - | - | {escape_md_cell(signoff_text)} |"
+            log_rows.append(
+                f"| {format_md_code(tid)} | - | - | - | - | {escape_md_cell(review_text)} |"
             )
         else:
             for v in verifications:
                 sha_full = str(v.get("log_sha256", ""))
                 sha_prefix = sha_full[:12] if sha_full else "-"
-                ledger_rows.append(
+                log_rows.append(
                     f"| {format_md_code(tid)} "
                     f"| {format_md_code(str(v.get('cmd', '')))} "
                     f"| `{v.get('exit_code')}` "
                     f"| {format_md_code(str(v.get('log_path', '-')))} "
                     f"| {format_md_code(sha_prefix)} "
-                    f"| {escape_md_cell(signoff_text)} |"
+                    f"| {escape_md_cell(review_text)} |"
                 )
 
-    if not ledger_rows:
+    if not log_rows:
         if inactive_milestones:
             lines.append(
                 "No open milestone tasks recorded. Closed or dropped milestones are summarized in Section 3."
@@ -625,18 +680,54 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         else:
             lines.append("No tasks recorded.")
     else:
-        lines.append("| Task | Command | Exit Code | Log Path | Log SHA-256 Prefix | Verifier Sign-Off |")
+        lines.append("| Task | Command | Exit Code | Log Path | Log SHA-256 Prefix | Review Result |")
         lines.append("| :--- | :--- | :---: | :--- | :--- | :--- |")
-        lines.extend(ledger_rows)
+        lines.extend(log_rows)
         if inactive_milestones:
             lines.append("")
             lines.append(
                 "Historical tasks from closed or dropped milestones are omitted; see Closed / Dropped Milestones Summary in Section 3."
             )
+    if isinstance(metrics_baselines, dict) and metrics_baselines:
+        latest_measured: dict[str, tuple[str, float]] = {}
+        for tid in sorted(tasks):
+            for v in tasks[tid].get("verifications", []):
+                if not isinstance(v, dict) or not isinstance(v.get("metrics"), dict):
+                    continue
+                v_ts = str(v.get("timestamp") or "")
+                for m_name, m_val in v["metrics"].items():
+                    if isinstance(m_val, (int, float)) and not isinstance(m_val, bool):
+                        prev = latest_measured.get(m_name)
+                        if prev is None or v_ts >= prev[0]:
+                            latest_measured[m_name] = (v_ts, float(m_val))
+        lines.append("")
+        lines.append("### Metric Baselines")
+        lines.append("")
+        lines.append("| Metric | Rule | Target | Unit | Latest Measured | Status |")
+        lines.append("| :--- | :---: | :---: | :--- | :---: | :---: |")
+        for m_name in sorted(metrics_baselines):
+            base = metrics_baselines[m_name]
+            if not isinstance(base, dict):
+                continue
+            op = str(base.get("op") or "min")
+            target = float(base.get("target", 0.0))
+            unit = str(base.get("unit") or "-")
+            sym = ">=" if op == "min" else "<="
+            meas = latest_measured.get(m_name)
+            if meas is None:
+                meas_str, st_str = "-", "unmeasured"
+            else:
+                val = meas[1]
+                passed = (val >= target - EPSILON) if op == "min" else (val <= target + EPSILON)
+                meas_str = f"{val:g}"
+                st_str = "`PASS`" if passed else "`FAIL`"
+            lines.append(
+                f"| {format_md_code(m_name)} | `{sym}` | `{target:g}` | {escape_md_cell(unit)} | {meas_str} | {st_str} |"
+            )
     lines.append("")
 
-    # 8. Plan evolution log
-    lines.append("## 8. Plan Evolution Log")
+    # 8. Plan change log
+    lines.append("## 8. Plan Change Log")
     lines.append("")
     if not replan_log:
         lines.append("No plan changes recorded.")
@@ -673,7 +764,7 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
         if omitted_older_count > 0:
             lines.append("")
             lines.append(
-                f"Omitted {omitted_older_count} older evolution entries recorded in schedule.json."
+                f"Omitted {omitted_older_count} older change entries recorded in schedule.json."
             )
     lines.append("")
 

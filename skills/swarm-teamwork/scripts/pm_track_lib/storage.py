@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from datetime import datetime, timedelta, timezone
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 if sys.platform == "win32":
     import msvcrt  # type: ignore[import-not-found]
@@ -23,7 +24,7 @@ else:
     import fcntl  # type: ignore[import-not-found]
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -37,15 +38,35 @@ VALID_TASK_STATUSES = (
     "in_review",
     "done",
     "blocked",
-    "superseded",
+    "replaced",
     "cancelled",
 )
-RETIRED_TASK_STATUSES = {"superseded", "cancelled"}
+INACTIVE_TASK_STATUSES = {"replaced", "cancelled"}
 VALID_WAVES = ("active", "future")
 VALID_WORKSPACES = ("inherit", "share", "branch")
 VALID_INTEGRITY_MODES = ("development", "demo", "benchmark")
-VALID_RAID_KINDS = ("risk", "assumption", "issue", "dependency")
-VALID_RAID_SEVERITIES = ("low", "medium", "high")
+VALID_ISSUE_KINDS = ("risk", "assumption", "issue", "dependency", "dead_end")
+VALID_ISSUE_SEVERITIES = ("low", "medium", "high")
+VALID_REQ_KINDS = ("must", "should", "could", "wont")
+VALID_REQ_STATUSES = ("active", "dropped")
+VALID_COST_TIERS = ("low", "medium", "high")
+VALID_SOURCE_TIERS = (1, 2, 3)
+VALID_COMPLEXITIES = ("routine", "coupled", "hard")
+VALID_TASK_KINDS = ("feature", "bugfix", "refactor", "spike", "test")
+VALID_METRIC_OPS = ("min", "max")
+VALID_RECALL_TIERS = ("deep", "standard", "shallow", "unknown")
+VALID_DIMENSION_TIERS = ("strong", "standard", "weak", "unknown")
+RECALL_ROTATION_BUDGETS: dict[str, dict[str, int]] = {
+    "shallow": {"load": 3, "seq": 35},
+    "standard": {"load": 8, "seq": 80},
+    "unknown": {"load": 8, "seq": 80},
+    "deep": {"load": 14, "seq": 140},
+}
+COMPLEXITY_LOAD_WEIGHTS: dict[str, int] = {
+    "routine": 1,
+    "coupled": 2,
+    "hard": 3,
+}
 VALID_MILESTONE_STATUSES = ("planned", "active", "closed", "completed", "dropped")
 CLOSED_MILESTONE_STATUSES = {"closed", "completed"}
 DROPPED_MILESTONE_STATUSES = {"dropped"}
@@ -64,6 +85,8 @@ GC_CORE_FILES = {
     "request.md",
     "decisions.md",
     "contracts.md",
+    "codebase_map.md",
+    "handoff.md",
     "plan.md",
     "progress.md",
     "schedule.json",
@@ -304,7 +327,51 @@ def infer_model_vendor(
         or m.startswith("codex")
     ):
         return "openai"
+    if m.startswith("qwen"):
+        return "qwen"
+    if m.startswith("deepseek"):
+        return "deepseek"
     return ""
+
+
+def resolve_model_dimensions(
+    model_id: str, catalog_models: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Read structured model capability dimensions and vision flag from v2 catalog metadata."""
+    result: dict[str, Any] = {
+        "planning_and_precision": "unknown",
+        "agentic_coding": "unknown",
+        "critique_discipline": "unknown",
+        "long_context_recall": "unknown",
+        "supports_vision": None,
+        "context_load_capacity": None,
+        "context_seq_capacity": None,
+    }
+    mid = str(model_id or "").strip()
+    if not mid or not isinstance(catalog_models, dict):
+        return result
+    entry = catalog_models.get(mid)
+    if not isinstance(entry, dict):
+        return result
+
+    vis = entry.get("supports_vision")
+    if isinstance(vis, bool):
+        result["supports_vision"] = vis
+    for cap_key in ("context_load_capacity", "context_seq_capacity"):
+        raw_cap = entry.get(cap_key)
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
+            result[cap_key] = raw_cap
+
+    dims = entry.get("dimensions")
+    if isinstance(dims, dict):
+        for key in ("planning_and_precision", "agentic_coding", "critique_discipline"):
+            val = str(dims.get(key) or "").strip().lower()
+            if val in VALID_DIMENSION_TIERS:
+                result[key] = val
+        recall = str(dims.get("long_context_recall") or "").strip().lower()
+        if recall in VALID_RECALL_TIERS:
+            result["long_context_recall"] = recall
+    return result
 
 
 def parse_cooldown_expiry(
@@ -365,45 +432,6 @@ def is_cooldown_active(
     return bool(until)
 
 
-def resolve_worker_model(
-    worker: dict[str, Any] | None, timestamp: str | None = None
-) -> str | None:
-    """Resolve historical worker model at a given timestamp using model_history."""
-    if not isinstance(worker, dict):
-        return None
-    ts = str(timestamp).strip() if timestamp is not None else ""
-    raw_history = worker.get("model_history")
-    if ts and isinstance(raw_history, list):
-        valid_history = sorted(
-            (
-                entry
-                for entry in raw_history
-                if isinstance(entry, dict) and str(entry.get("timestamp", "")).strip()
-            ),
-            key=lambda e: str(e.get("timestamp", "")).strip(),
-        )
-        if valid_history:
-            first_ts = str(valid_history[0].get("timestamp", "")).strip()
-            if ts < first_ts:
-                from_model = str(valid_history[0].get("from_model", "")).strip()
-                if from_model:
-                    return from_model
-            else:
-                chosen_model = ""
-                for entry in valid_history:
-                    entry_ts = str(entry.get("timestamp", "")).strip()
-                    if entry_ts <= ts:
-                        chosen_model = str(entry.get("to_model", "")).strip()
-                    else:
-                        break
-                if chosen_model:
-                    return chosen_model
-    raw_model = worker.get("model")
-    if raw_model is None:
-        return None
-    return str(raw_model).strip() or None
-
-
 def parse_csv_list(raw: str | None, normalize_paths: bool = False) -> list[str]:
     """Parse a comma-separated string into a deduplicated ordered list."""
     if not raw:
@@ -445,9 +473,9 @@ def is_milestone_dropped(milestone: dict[str, Any]) -> bool:
     return status in DROPPED_MILESTONE_STATUSES
 
 
-def is_task_retired(task: dict[str, Any]) -> bool:
-    """Return True if a task is superseded or cancelled."""
-    return task.get("status") in RETIRED_TASK_STATUSES
+def is_task_inactive(task: dict[str, Any]) -> bool:
+    """Return True if a task is replaced or cancelled."""
+    return task.get("status") in INACTIVE_TASK_STATUSES
 
 
 def append_replan_log(
@@ -457,7 +485,7 @@ def append_replan_log(
     detail: str,
     reason: str,
 ) -> dict[str, Any]:
-    """Append a structured plan evolution entry to replan_log."""
+    """Append a structured plan change entry to replan_log."""
     entry = {
         "timestamp": utc_now(),
         "action": action,
@@ -470,18 +498,18 @@ def append_replan_log(
 
 
 def record_seq_snapshot(data: dict[str, Any], seq: int) -> dict[str, Any]:
-    """Update last_milestone_seq monotonically and record or update burnup history."""
+    """Update last_milestone_seq monotonically and record or update completion history."""
     seq_int = int(seq)
     data["last_milestone_seq"] = max(int(data.get("last_milestone_seq", 0)), seq_int)
     tasks = data.get("tasks", {})
-    active_tasks = [t for t in tasks.values() if not is_task_retired(t)]
+    active_tasks = [t for t in tasks.values() if not is_task_inactive(t)]
     snapshot = {
         "seq": seq_int,
         "timestamp": utc_now(),
         "total_tasks": len(active_tasks),
         "done_tasks": sum(1 for t in active_tasks if t.get("status") == "done"),
     }
-    history = data.setdefault("burnup_history", [])
+    history = data.setdefault("completion_history", [])
     if (
         history
         and isinstance(history[-1], dict)
@@ -583,16 +611,44 @@ def file_lock(target_path: Path, timeout: float = 5.0) -> Iterator[None]:
             handle.close()
 
 
+_OBSOLETE_V1_SCHEDULE_KEYS = (
+    "raid",
+    "burnup_history",
+    "hygiene_rules",
+    "hygiene_baseline",
+    "wip_author",
+    "wip_review",
+)
+_OBSOLETE_V1_CATALOG_ENTRY_KEYS = ("capability_tier", "best_roles", "avoid_roles")
+
+
 def load_schedule(path: Path) -> dict[str, Any]:
-    """Load schedule.json from disk."""
+    """Load and validate schema_version 2 schedule.json from disk."""
     if not path.exists():
         raise FileNotFoundError(f"State file not found: {path}")
     with path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
     if not isinstance(data, dict):
         raise ValueError(f"State file must contain a JSON object: {path}")
+    ver = data.get("schema_version")
+    if isinstance(ver, bool) or ver != SCHEMA_VERSION:
+        raise ValueError(
+            f"Schedule '{path}' has unsupported schema_version '{ver}' (expected {SCHEMA_VERSION}). "
+            f"Run 'pm_track.py check-schema -f {path.as_posix()}' and rewrite directly in schema_version {SCHEMA_VERSION} format."
+        )
+    obsolete = [k for k in _OBSOLETE_V1_SCHEDULE_KEYS if k in data]
+    if obsolete:
+        raise ValueError(
+            f"Schedule '{path}' contains obsolete v1 top-level key(s): {', '.join(obsolete)}. "
+            f"Run 'pm_track.py check-schema -f {path.as_posix()}' and rewrite directly in schema_version {SCHEMA_VERSION} format."
+        )
     data.setdefault("replan_log", [])
     data.setdefault("vendor_cooldowns", {})
+    data.setdefault("metrics", {})
+    data.setdefault("request_anchor", {"locked": False, "core_goal": "", "request_file": None, "request_sha256": None, "locked_at": None, "updated_at": None})
+    data.setdefault("requirements", {})
+    data.setdefault("sources", {})
+    data.setdefault("blocked_domains", [])
     return data
 
 
@@ -629,23 +685,182 @@ def get_guards_path() -> Path:
     return Path.home() / ".gemini" / "config" / "swarm-teamwork" / "runtime-guards.json"
 
 
-def load_local_catalog_models(catalog_path: Path | None = None) -> dict[str, Any]:
-    """Read local model-catalog.json models dict if readable, else return empty dict."""
+def get_anchor_mirror_path(state_path: Path) -> Path:
+    """Return the out-of-band anchor mirror path under <guards_dir>/anchors/."""
+    digest = hashlib.sha256(state_path.resolve().as_posix().encode("utf-8")).hexdigest()[:16]
+    return get_guards_path().parent / "anchors" / f"{digest}.json"
+
+
+def load_local_catalog_models(
+    catalog_path: Path | None = None, strict: bool = False
+) -> dict[str, Any]:
+    """Read local v2 model-catalog.json models dict, rejecting v1 catalogs when strict."""
     target = catalog_path if catalog_path is not None else (get_guards_path().parent / "model-catalog.json")
     try:
         if not target.exists() or not target.is_file():
             return {}
         with target.open("r", encoding="utf-8") as handle:
             parsed = json.load(handle)
-        if isinstance(parsed, dict) and isinstance(parsed.get("models"), dict):
-            return parsed["models"]
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"Invalid catalog file '{target}': {exc}") from exc
         return {}
-    return {}
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("models"), dict):
+        if strict:
+            raise ValueError(
+                f"Catalog '{target}' must be a JSON object with a 'models' object. "
+                f"Run 'pm_track.py check-schema --catalog {target.as_posix()}'."
+            )
+        return {}
+
+    ver = parsed.get("schema_version")
+    if isinstance(ver, bool) or ver != SCHEMA_VERSION:
+        if strict:
+            raise ValueError(
+                f"Catalog '{target}' has unsupported schema_version '{ver}' (expected {SCHEMA_VERSION}). "
+                f"Run 'pm_track.py check-schema --catalog {target.as_posix()}' and rewrite in schema_version {SCHEMA_VERSION} format."
+            )
+        return {}
+
+    models = parsed["models"]
+    for mid, entry in models.items():
+        if not isinstance(entry, dict):
+            continue
+        legacy_hits = [k for k in _OBSOLETE_V1_CATALOG_ENTRY_KEYS if k in entry]
+        if legacy_hits:
+            if strict:
+                raise ValueError(
+                    f"Catalog '{target}' model '{mid}' contains obsolete v1 key(s): {', '.join(legacy_hits)}. "
+                    f"Run 'pm_track.py check-schema --catalog {target.as_posix()}' and rewrite in schema_version {SCHEMA_VERSION} format."
+                )
+            return {}
+    return models
+
+
+_PROGRESS_RENDERER: Callable[..., str] | None = None
+
+
+def register_progress_renderer(fn: Callable[..., str]) -> None:
+    """Register the PROGRESS.md renderer callback from the top render layer."""
+    global _PROGRESS_RENDERER
+    _PROGRESS_RENDERER = fn
+
+
+def get_progress_renderer() -> Callable[..., str]:
+    """Return the registered PROGRESS.md renderer callback."""
+    if _PROGRESS_RENDERER is None:
+        raise RuntimeError("Progress renderer is not registered.")
+    return _PROGRESS_RENDERER
+
+
+def _format_md_code(text: str) -> str:
+    """Format text as a Markdown inline code span safe inside table cells."""
+    escaped = text.replace("|", "\\|").replace("\n", " ").replace("\r", " ").strip()
+    if "`" not in escaped:
+        return f"`{escaped}`"
+    max_run = max(len(m.group(0)) for m in re.finditer(r"`+", escaped))
+    fence = "`" * (max_run + 1)
+    pad = " " if (escaped.startswith("`") or escaped.endswith("`")) else ""
+    return f"{fence}{pad}{escaped}{pad}{fence}"
+
+
+def _remove_worker_isolated_sessions(
+    data: dict[str, Any],
+    worker_name: str,
+    worker_dict: dict[str, Any] | None = None,
+) -> bool:
+    """Remove any isolated_sessions entries bound to worker_name."""
+    sessions = data.get("isolated_sessions")
+    if not isinstance(sessions, dict):
+        return False
+    conv_id = (
+        str(worker_dict.get("conversation_id") or "").strip()
+        if isinstance(worker_dict, dict)
+        else ""
+    )
+    removed = False
+    for key in list(sessions.keys()):
+        entry = sessions.get(key)
+        if (isinstance(entry, dict) and entry.get("worker") == worker_name) or (
+            conv_id and key == conv_id
+        ):
+            sessions.pop(key, None)
+            removed = True
+    return removed
+
+
+def _build_worker_guards(state_path: Path, data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build per-active-worker guard records for runtime-guards.json."""
+    workers = data.get("workers")
+    if not isinstance(workers, dict):
+        return {}
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
+    milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+    dropped_ms = {
+        mid for mid, ms in milestones.items() if isinstance(ms, dict) and is_milestone_dropped(ms)
+    }
+    repo_dir = str(data.get("repo_dir") or "").strip()
+    default_artifact_dir = state_path.resolve().parent.as_posix()
+
+    scopes_by_worker: dict[str, set[str]] = {}
+    for task in tasks.values():
+        if not isinstance(task, dict):
+            continue
+        if task.get("status") == "done" or is_task_inactive(task):
+            continue
+        if task.get("milestone") in dropped_ms:
+            continue
+        owner = str(task.get("owner_worker") or "").strip()
+        if not owner:
+            continue
+        bucket = scopes_by_worker.setdefault(owner, set())
+        for raw_file in task.get("files", []):
+            norm = normalize_path(str(raw_file))
+            if norm:
+                bucket.add(norm)
+
+    worker_guards: dict[str, dict[str, Any]] = {}
+    for wname in sorted(workers):
+        worker = workers[wname]
+        if not isinstance(worker, dict) or worker.get("status") != "active":
+            continue
+        raw_art = str(worker.get("artifact_dir") or "").strip()
+        if raw_art:
+            try:
+                art_dir = Path(raw_art).resolve().as_posix()
+            except OSError:
+                art_dir = raw_art.replace("\\", "/")
+        else:
+            art_dir = default_artifact_dir
+        raw_reads = worker.get("allowed_read_paths")
+        raw_writes = worker.get("allowed_write_paths")
+        raw_denied = worker.get("denied_read_paths")
+        worker_guards[str(wname)] = {
+            "worker_name": str(wname),
+            "conversation_id": str(worker.get("conversation_id") or "").strip(),
+            "role": str(worker.get("role") or "").strip(),
+            "tier": int(worker.get("tier", 1)),
+            "workspace": str(worker.get("workspace") or "").strip(),
+            "repo_dir": repo_dir,
+            "artifact_dir": art_dir,
+            "allowed_write_scopes": sorted(scopes_by_worker.get(str(wname), set())),
+            "allowed_read_paths": [str(p) for p in raw_reads if isinstance(p, str) and p.strip()]
+            if isinstance(raw_reads, list)
+            else [],
+            "allowed_write_paths": [str(p) for p in raw_writes if isinstance(p, str) and p.strip()]
+            if isinstance(raw_writes, list)
+            else [],
+            "denied_read_paths": [str(p) for p in raw_denied if isinstance(p, str) and p.strip()]
+            if isinstance(raw_denied, list)
+            else [],
+            "isolated_review": bool(worker.get("isolated_review", False)),
+        }
+    return worker_guards
 
 
 def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
-    """Synchronize cooldowns, pause window, and isolated sessions to runtime-guards.json."""
+    """Synchronize cooldowns, pause window, isolated sessions, and worker guards."""
     guards_path = get_guards_path()
     state_key = state_path.resolve().as_posix()
     with file_lock(guards_path):
@@ -654,9 +869,15 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
             try:
                 with guards_path.open("r", encoding="utf-8") as handle:
                     loaded = json.load(handle)
-                if isinstance(loaded, dict) and isinstance(loaded.get("schedules"), dict):
+                loaded_ver = loaded.get("schema_version") if isinstance(loaded, dict) else None
+                if (
+                    isinstance(loaded, dict)
+                    and not isinstance(loaded_ver, bool)
+                    and loaded_ver == SCHEMA_VERSION
+                    and isinstance(loaded.get("schedules"), dict)
+                ):
                     guards_data = {
-                        "schema_version": int(loaded.get("schema_version", SCHEMA_VERSION)),
+                        "schema_version": SCHEMA_VERSION,
                         "schedules": dict(loaded["schedules"]),
                     }
             except (OSError, json.JSONDecodeError, ValueError, TypeError):
@@ -676,18 +897,29 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
         vendor_cooldowns = dict(raw_cooldowns) if isinstance(raw_cooldowns, dict) else {}
         raw_paused = data.get("paused_until")
         paused_until = str(raw_paused).strip() if raw_paused else None
+        raw_paused_reason = data.get("paused_reason")
+        paused_reason = str(raw_paused_reason).strip() if raw_paused_reason else None
         raw_isolated = data.get("isolated_sessions")
         isolated_sessions = dict(raw_isolated) if isinstance(raw_isolated, dict) else {}
+        worker_guards = _build_worker_guards(state_path, data)
 
-        if not vendor_cooldowns and not paused_until and not isolated_sessions:
+        if (
+            not vendor_cooldowns
+            and not paused_until
+            and not isolated_sessions
+            and not worker_guards
+        ):
             schedules.pop(state_key, None)
         else:
-            schedules[state_key] = {
+            schedule_entry: dict[str, Any] = {
                 "updated_at": utc_now(),
                 "vendor_cooldowns": vendor_cooldowns,
                 "paused_until": paused_until,
+                "paused_reason": paused_reason,
                 "isolated_sessions": isolated_sessions,
+                "worker_guards": worker_guards,
             }
+            schedules[state_key] = schedule_entry
 
         text = json.dumps(guards_data, indent=2, sort_keys=False) + "\n"
         atomic_write_text(guards_path, text)

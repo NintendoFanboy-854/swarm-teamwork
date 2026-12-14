@@ -1,130 +1,112 @@
 #!/usr/bin/env python3
-"""PreToolUse hook enforcing isolated review rules, vendor cooldowns, and pause windows.
+"""PreToolUse hook for isolated review, leaf role rules, cooldowns, and pause windows.
 
 Uses Python 3.10+ standard library only and fails open on malformed input.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
-_SCRIPT_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
-
-from pm_track_lib.storage import (  # noqa: E402
-    get_guards_path,
-    infer_model_vendor,
-    is_cooldown_active,
-    load_local_catalog_models,
-    utc_now,
-)
-
 _ISOLATED_DENIED_TOOLS = {
-    "read_board",
-    "run_command",
-    "run_workflow",
-    "grep_search",
-    "find_by_name",
-    "search_web",
-    "view_code_item",
-    "view_file_outline",
+    "read_board", "run_command", "run_workflow", "grep_search",
+    "find_by_name", "search_web", "view_code_item", "view_file_outline",
+    "invoke_subagent", "define_subagent", "manage_subagents",
+    "call_mcp_tool", "list_resources", "read_resource",
 }
+_LEAF_DENIED_TOOLS = {
+    "invoke_subagent", "define_subagent", "manage_subagents", "run_workflow",
+}
+_UNREGISTERED_DENIED_TOOLS = {
+    "run_command", "run_workflow",
+    "invoke_subagent", "define_subagent", "manage_subagents",
+}
+_SHELL_WRITE_INDICATORS = (
+    ">", "set-content", "out-file", "open(", "write_text",
+    "sed -i", "tee ", "cp ", "mv ", "rm ",
+)
 _READ_PATH_TOOLS = {"read_file", "view_file", "list_dir"}
 _WRITE_PATH_TOOLS = {
-    "write_file",
-    "edit_file",
-    "write_to_file",
-    "replace_file_content",
-    "multi_replace_file_content",
+    "write_file", "edit_file", "write_to_file",
+    "replace_file_content", "multi_replace_file_content",
 }
+_LEAF_AUTHOR_ROLES = {"implementer", "fixer", "test-author"}
+_LEAF_VERIFIER_ROLES = {
+    "verifier", "critic", "challenger", "sec-auditor", "final-auditor",
+}
+_LEAF_BLOCKED_SWARM_ACTIONS = {"add", "kill", "model", "title"}
+_PROTECTED_DOC_FILENAMES = {
+    "schedule.json", "progress.md", "contracts.md", "codebase_map.md",
+    "decisions.md", "plan.md", "request.md", "handoff.md", "runtime-guards.json",
+}
+_AUTHOR_FORBIDDEN_ARTIFACT_SUBDIRS = ("reviews", "briefs", "archive", "isolated")
+_COORDINATOR_ONLY_REQ_TOKENS = {
+    "lock-request", "add-req", "update-req", "confirm-intent",
+}
+_MUTATING_PM_TRACK_TOKENS = {
+    "init", "add-milestone", "activate-milestone", "close-milestone",
+    "drop-milestone", "add-task", "update-task", "cancel-task",
+    "set-profile", "set-task-status", "run-verify", "record-review",
+    "complete-task", "add-worker", "switch-model", "kill-worker",
+    "vendor-cooldown", "check-quota", "prepare-isolated-review", "add-issue",
+    "close-issue", "set-metric", "set-seq", "gc", "model-stats",
+    "sync-models", "lock-request", "add-req", "update-req",
+    "confirm-intent", "add-source", "--save-baseline", "--save-rules",
+}
+_TRANSCRIPT_WORKER_RE = re.compile(
+    r"recorded on the board as #\d+ for @([a-z0-9][a-z0-9_-]{0,23})\)?:"
+)
+_PM_TRACK_CMD_RE = re.compile(r"(?<![A-Za-z0-9_-])pm_track\.py\b", re.IGNORECASE)
+_SHELL_SEP_RE = re.compile(r"&&|\|\||[;|\r\n]")
+_TOKEN_SPLIT_RE = re.compile(r"[\s()]+")
 
 
 def _emit(decision: str, reason: str | None = None) -> int:
     payload: dict[str, Any] = {"decision": decision}
     if reason is not None:
-        cleaned = reason.replace("!", ".").replace("\u2014", "-")
-        payload["reason"] = cleaned
+        payload["reason"] = reason.replace("\x21", ".").replace("\u2014", "-")
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
     return 0
 
 
-def _load_valid_guard_entries() -> list[dict[str, Any]]:
-    """Load runtime-guards.json entries whose schedule_path still exists on disk."""
-    guards_path = get_guards_path()
-    if not guards_path.exists() or not guards_path.is_file():
-        return []
-    try:
-        raw = json.loads(guards_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    if not isinstance(raw, dict):
-        return []
-    schedules = raw.get("schedules")
-    if not isinstance(schedules, dict):
-        return []
-    valid: list[dict[str, Any]] = []
-    for sched_key, entry in schedules.items():
-        if not isinstance(entry, dict):
-            continue
-        try:
-            if not Path(str(sched_key)).exists():
-                continue
-        except OSError:
-            continue
-        valid.append(entry)
-    return valid
+def _get_guards_path_fast() -> Path:
+    """Return runtime-guards.json path using only os and pathlib."""
+    for env_key in ("SWARM_TEAMWORK_GUARDS_PATH", "SWARM_TEAMWORK_GUARDS_FILE"):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            return Path(override)
+    return Path.home() / ".gemini" / "config" / "swarm-teamwork" / "runtime-guards.json"
 
 
-def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
-    """Load local schedule.json files under cwd or artifact_dir if present."""
-    candidates: list[Path] = []
-    seen: set[str] = set()
+def _load_pm_track_storage() -> Any:
+    """Import pm_track_lib.storage lazily after confirming active guard state."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    from pm_track_lib import storage  # noqa: PLC0415
+
+    return storage
+
+
+def _has_local_schedule_file(cwd: str, artifact_dir: str) -> bool:
+    """Return True if schedule.json exists under cwd or artifact_dir."""
     for base in (cwd, artifact_dir):
         cleaned = str(base or "").strip()
         if not cleaned:
             continue
         try:
-            sched = (Path(cleaned) / "schedule.json").resolve()
+            if (Path(cleaned) / "schedule.json").is_file():
+                return True
         except OSError:
             continue
-        key = sched.as_posix()
-        if key in seen:
-            continue
-        seen.add(key)
-        candidates.append(sched)
-
-    loaded: list[dict[str, Any]] = []
-    for sched_path in candidates:
-        try:
-            if not sched_path.exists() or not sched_path.is_file():
-                continue
-            parsed = json.loads(sched_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                loaded.append(parsed)
-        except (OSError, json.JSONDecodeError):
-            continue
-    return loaded
-
-
-def _extract_tool_path(tool_input: dict[str, Any]) -> str:
-    for key in (
-        "Path",
-        "AbsolutePath",
-        "DirectoryPath",
-        "TargetFile",
-        "path",
-        "file_path",
-        "target_file",
-    ):
-        val = tool_input.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return ""
+    return False
 
 
 def _resolve_candidate_path(raw_path: str, cwd: str) -> Path | None:
@@ -140,107 +122,570 @@ def _resolve_candidate_path(raw_path: str, cwd: str) -> Path | None:
         return None
 
 
-def _is_path_within_allowed(
-    raw_path: str, allowed_roots: list[Any], cwd: str
-) -> bool:
-    candidate = _resolve_candidate_path(raw_path, cwd)
-    if candidate is None:
-        return False
-    for raw_root in allowed_roots:
+def _is_resolved_within_roots(candidate: Path, roots: list[Any], cwd: str) -> bool:
+    for raw_root in roots:
         if not isinstance(raw_root, str) or not raw_root.strip():
             continue
         root = _resolve_candidate_path(raw_root, cwd)
-        if root is None:
-            continue
-        if candidate == root or candidate.is_relative_to(root):
+        if root is not None and (candidate == root or candidate.is_relative_to(root)):
             return True
     return False
 
 
-def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
-    """Evaluate a PreToolUse event and return (decision, optional_reason)."""
-    tool_call = (
-        payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    )
+def _is_path_within_allowed(raw_path: str, allowed_roots: list[Any], cwd: str) -> bool:
+    candidate = _resolve_candidate_path(raw_path, cwd)
+    return candidate is not None and _is_resolved_within_roots(candidate, allowed_roots, cwd)
+
+
+def _entry_priority(
+    sched_key: str, entry: dict[str, Any], cwd: str, artifact_dir: str
+) -> tuple[int, str]:
+    score = 0
+    try:
+        sched_dir = Path(sched_key).resolve().parent
+    except OSError:
+        sched_dir = None
+    if sched_dir is not None and artifact_dir:
+        art_p = _resolve_candidate_path(artifact_dir, cwd)
+        if art_p is not None and (art_p == sched_dir or art_p.is_relative_to(sched_dir)):
+            score += 2
+    if sched_dir is not None and cwd:
+        cwd_p = _resolve_candidate_path(cwd, "")
+        if cwd_p is not None and (cwd_p == sched_dir or cwd_p.is_relative_to(sched_dir)):
+            score += 1
+    return (score, str(entry.get("updated_at") or ""))
+
+
+def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[dict[str, Any]]:
+    """Load schema_version 2 runtime-guards.json entries whose schedule file still exists."""
+    guards_path = _get_guards_path_fast()
+    try:
+        if not guards_path.is_file() or guards_path.stat().st_size <= 2:
+            return []
+        raw = json.loads(guards_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    ver = raw.get("schema_version")
+    if isinstance(ver, bool) or ver != 2:
+        return []
+    schedules = raw.get("schedules")
+    if not isinstance(schedules, dict) or not schedules:
+        return []
+    scored: list[tuple[tuple[int, str], dict[str, Any]]] = []
+    for sched_key, entry in schedules.items():
+        if not isinstance(entry, dict):
+            continue
+        key_str = str(sched_key)
+        try:
+            if not Path(key_str).exists():
+                continue
+        except OSError:
+            continue
+        scored.append((_entry_priority(key_str, entry, cwd, artifact_dir), entry))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [entry for _, entry in scored]
+
+
+def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
+    """Load local schema_version 2 schedule.json files under cwd or artifact_dir if present."""
+    loaded: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for base in (cwd, artifact_dir):
+        cleaned = str(base or "").strip()
+        if not cleaned:
+            continue
+        try:
+            sched = (Path(cleaned) / "schedule.json").resolve()
+            key = sched.as_posix()
+            if key in seen or not sched.is_file():
+                continue
+            seen.add(key)
+            parsed = json.loads(sched.read_text(encoding="utf-8"))
+            ver = parsed.get("schema_version") if isinstance(parsed, dict) else None
+            if isinstance(parsed, dict) and not isinstance(ver, bool) and ver == 2:
+                loaded.append(parsed)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return loaded
+
+
+def _extract_tool_path(tool_input: dict[str, Any]) -> str:
+    for key in ("Path", "AbsolutePath", "DirectoryPath", "TargetFile", "path", "file_path", "target_file"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_command_line(tool_input: dict[str, Any]) -> str:
+    for key in ("CommandLine", "commandLine", "command", "cmd"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_worker_from_transcript(transcript_path: str, conv_id: str, cwd: str) -> str:
+    """Read head (16 KB) and tail (32 KB) of transcript and return last assigned worker name."""
+    resolved = _resolve_candidate_path(transcript_path, cwd) if transcript_path else None
+    try:
+        if (resolved is None or not resolved.is_file()) and conv_id:
+            fallback = (
+                Path.home()
+                / ".gemini"
+                / "antigravity"
+                / "brain"
+                / conv_id
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            if fallback.is_file():
+                resolved = fallback
+        if resolved is None or not resolved.is_file():
+            return ""
+        size = resolved.stat().st_size
+        with resolved.open("rb") as handle:
+            head_bytes = handle.read(16384)
+            tail_bytes = b""
+            sep = ""
+            if size > 16384:
+                tail_start = max(16384, size - 32768)
+                handle.seek(tail_start)
+                tail_bytes = handle.read(32768)
+                sep = "" if tail_start == 16384 else "\n"
+    except OSError:
+        return ""
+    text = head_bytes.decode("utf-8", errors="ignore") + sep + tail_bytes.decode("utf-8", errors="ignore")
+    matches = list(_TRANSCRIPT_WORKER_RE.finditer(text))
+    return matches[-1].group(1) if matches else ""
+
+
+def _resolve_worker_context(
+    conv_id: str, transcript_path: str, cwd: str, guard_entries: list[dict[str, Any]]
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    """Resolve (isolated_session, worker_guard, worker_name) from conversation or transcript."""
+    isolated_session: dict[str, Any] | None = None
+    worker_guard: dict[str, Any] | None = None
+    worker_name = ""
+
+    if conv_id:
+        for entry in guard_entries:
+            sessions = entry.get("isolated_sessions")
+            if isinstance(sessions, dict) and isinstance(sessions.get(conv_id), dict):
+                isolated_session = sessions[conv_id]
+                worker_name = str(isolated_session.get("worker") or "").strip()
+            wguards = entry.get("worker_guards")
+            if isinstance(wguards, dict):
+                for wname, wdata in wguards.items():
+                    if isinstance(wdata, dict) and str(wdata.get("conversation_id") or "").strip() == conv_id:
+                        worker_guard = wdata
+                        worker_name = str(wdata.get("worker_name") or wname).strip()
+                        break
+                if worker_guard is None and worker_name and isinstance(wguards.get(worker_name), dict):
+                    worker_guard = wguards[worker_name]
+            if isolated_session is not None or worker_guard is not None:
+                break
+
+    if isolated_session is None and worker_guard is None and (transcript_path or conv_id):
+        t_worker = _extract_worker_from_transcript(transcript_path, conv_id, cwd)
+        if t_worker:
+            worker_name = t_worker
+            for entry in guard_entries:
+                wguards = entry.get("worker_guards")
+                if isinstance(wguards, dict) and isinstance(wguards.get(t_worker), dict):
+                    worker_guard = wguards[t_worker]
+                sessions = entry.get("isolated_sessions")
+                if isinstance(sessions, dict):
+                    for sdata in sessions.values():
+                        if isinstance(sdata, dict) and str(sdata.get("worker") or "").strip() == t_worker:
+                            isolated_session = sdata
+                            break
+                if isolated_session is not None or worker_guard is not None:
+                    break
+
+    if worker_guard is not None and not worker_name:
+        worker_name = str(worker_guard.get("worker_name") or "").strip()
+    if isolated_session is not None and not worker_name:
+        worker_name = str(isolated_session.get("worker") or "").strip()
+    return isolated_session, worker_guard, worker_name
+
+
+def _is_protected_doc_or_guards(candidate: Path) -> bool:
+    """Return True if candidate targets runtime-guards.json or a protected project document."""
+    if candidate.name.lower() in _PROTECTED_DOC_FILENAMES:
+        return True
+    try:
+        return candidate == _get_guards_path_fast().resolve()
+    except OSError:
+        return False
+
+
+def _command_invokes_req_cmd(cmd_str: str) -> str | None:
+    """Return a denial reason if cmd_str runs coordinator-only requirement commands."""
+    if not cmd_str:
+        return None
+    for match in _PM_TRACK_CMD_RE.finditer(cmd_str):
+        tail = cmd_str[match.end() :]
+        sep = _SHELL_SEP_RE.search(tail)
+        segment = tail[: sep.start()] if sep else tail
+        for raw_tok in _TOKEN_SPLIT_RE.split(segment):
+            tok = raw_tok.strip("\"'`").lower()
+            if tok in _COORDINATOR_ONLY_REQ_TOKENS:
+                return f"Invoking pm_track.py with '{tok}' is reserved for coordinator only."
+    return None
+
+
+def _is_guards_state_path(candidate: Path) -> bool:
+    """Return True if candidate targets runtime-guards.json, anchors/, hook-errors.log, or guards dir."""
+    if candidate.name.lower() in ("runtime-guards.json", "runtime-guards.json.lock", "hook-errors.log"):
+        return True
+    try:
+        guards_path = _get_guards_path_fast().resolve()
+        guards_dir = guards_path.parent
+        anchors_dir = guards_dir / "anchors"
+        return (
+            candidate == guards_path
+            or candidate == guards_dir
+            or candidate == guards_dir / "hook-errors.log"
+            or candidate == anchors_dir
+            or candidate.is_relative_to(anchors_dir)
+        )
+    except OSError:
+        return False
+
+
+def _command_targets_guards_dir(cmd_str: str) -> str | None:
+    """Return a denial reason if cmd_str references runtime-guards.json, hook-errors.log, or anchors."""
+    if not cmd_str:
+        return None
+    cmd_norm = cmd_str.replace("\\", "/").lower()
+    if "runtime-guards.json" in cmd_norm or "hook-errors.log" in cmd_norm:
+        return "Commands referencing runtime-guards.json or hook-errors.log are blocked for active workers."
+    if "swarm-teamwork/anchors" in cmd_norm:
+        return "Commands referencing the anchors state directory are blocked for active workers."
+    try:
+        anchors_posix = (_get_guards_path_fast().resolve().parent / "anchors").as_posix().lower()
+    except OSError:
+        anchors_posix = ""
+    if anchors_posix and anchors_posix in cmd_norm:
+        return "Commands referencing the anchors state directory are blocked for active workers."
+    return None
+
+
+def _check_all_registered_worker(
+    tool_name: str, tool_input: dict[str, Any], cwd: str
+) -> tuple[str, str | None] | None:
+    """Block guards state access, REQUEST.md writes, and requirement commands for registered workers."""
+    if tool_name in _READ_PATH_TOOLS or tool_name in _WRITE_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is not None and _is_guards_state_path(candidate):
+            return "deny", "Access to runtime guard and anchor state files is blocked for active workers."
+        if tool_name in _WRITE_PATH_TOOLS:
+            raw_name = Path(target_path.replace("\\", "/")).name.lower() if target_path else ""
+            if (candidate is not None and candidate.name.lower() == "request.md") or raw_name == "request.md":
+                return "deny", "Only coordinator may update REQUEST.md after direct user confirmation."
+    if tool_name == "run_command":
+        cmd_str = _extract_command_line(tool_input)
+        guard_reason = _command_targets_guards_dir(cmd_str)
+        if guard_reason is not None:
+            return "deny", guard_reason
+        req_reason = _command_invokes_req_cmd(cmd_str)
+        if req_reason is not None:
+            return "deny", req_reason
+    return None
+
+
+def _command_mutates_schedule(cmd_str: str) -> str | None:
+    """Return a denial reason if cmd_str targets guards, modifies REQUEST.md, or changes pm_track state."""
+    if not cmd_str:
+        return None
+    cmd_low = cmd_str.lower()
+    if "runtime-guards.json" in cmd_low:
+        return "Commands referencing runtime-guards.json are blocked for leaf workers."
+    if "request.md" in cmd_low and any(ind in cmd_low for ind in _SHELL_WRITE_INDICATORS):
+        return "Commands writing or modifying REQUEST.md are blocked for leaf workers."
+    for match in _PM_TRACK_CMD_RE.finditer(cmd_str):
+        tail = cmd_str[match.end() :]
+        sep = _SHELL_SEP_RE.search(tail)
+        segment = tail[: sep.start()] if sep else tail
+        for raw_tok in _TOKEN_SPLIT_RE.split(segment):
+            tok = raw_tok.strip("\"'`").lower()
+            if not tok:
+                continue
+            if tok in _MUTATING_PM_TRACK_TOKENS or tok.startswith(("--save-baseline=", "--save-rules=")):
+                return f"Invoking pm_track.py with '{tok}' is blocked for leaf workers."
+    return None
+
+
+def _check_isolated_review(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str,
+    isolated_session: dict[str, Any] | None,
+    worker_guard: dict[str, Any] | None,
+) -> tuple[str, str | None] | None:
+    """Enforce isolated review boundaries. Return decision tuple if blocked, else None."""
+    if tool_name in _ISOLATED_DENIED_TOOLS:
+        return "deny", f"Tool '{tool_name}' is blocked inside an isolated review session."
+    if tool_name == "swarm":
+        action = str(tool_input.get("action") or "").strip().lower()
+        if action in _LEAF_BLOCKED_SWARM_ACTIONS:
+            return "deny", f"Swarm action '{action}' is blocked inside an isolated review session."
+
+    allowed_reads: list[Any] = []
+    allowed_writes: list[Any] = []
+    for source in (isolated_session, worker_guard):
+        if isinstance(source, dict):
+            if isinstance(source.get("allowed_read_paths"), list):
+                allowed_reads.extend(source["allowed_read_paths"])
+            if isinstance(source.get("allowed_write_paths"), list):
+                allowed_writes.extend(source["allowed_write_paths"])
+
+    if tool_name in _READ_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        if not _is_path_within_allowed(target_path, allowed_reads, cwd):
+            return (
+                "deny",
+                f"Read access to '{target_path or '<empty>'}' is outside the allowed paths for this isolated review session.",
+            )
+    if tool_name in _WRITE_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        if not _is_path_within_allowed(target_path, allowed_writes, cwd):
+            return (
+                "deny",
+                f"Write access to '{target_path or '<empty>'}' is outside the allowed paths for this isolated review session.",
+            )
+    return None
+
+
+def _check_leaf_verifier(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str,
+    payload_art_dir: str,
+    worker_guard: dict[str, Any],
+    worker_name: str,
+) -> tuple[str, str | None] | None:
+    """Enforce read and write boundaries for leaf verification roles."""
+    art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
+    if tool_name in _READ_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is not None:
+            denied_roots: list[Any] = [str(Path(art_dir) / "archive")] if art_dir else []
+            if isinstance(worker_guard.get("denied_read_paths"), list):
+                denied_roots.extend(worker_guard["denied_read_paths"])
+            if _is_resolved_within_roots(candidate, denied_roots, cwd):
+                return "deny", f"Read access to '{target_path}' is blocked for leaf verifier '{worker_name}'."
+        return None
+
+    if tool_name in _WRITE_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is None:
+            return "deny", f"Write access with an empty or invalid path is blocked for leaf verifier '{worker_name}'."
+        if _is_protected_doc_or_guards(candidate):
+            return "deny", f"Write access to protected file '{candidate.name}' is blocked for leaf verifier '{worker_name}'."
+        allowed_dirs: list[Any] = []
+        if art_dir:
+            base = Path(art_dir)
+            allowed_dirs.extend([str(base / "reviews"), str(base / "logs")])
+            if worker_name:
+                allowed_dirs.append(str(base / "tmp" / worker_name))
+        if not _is_resolved_within_roots(candidate, allowed_dirs, cwd):
+            return (
+                "deny",
+                f"Write access to '{target_path}' is outside allowed review and log directories for leaf verifier '{worker_name}'.",
+            )
+    return None
+
+
+def _check_leaf_author(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str,
+    payload_art_dir: str,
+    worker_guard: dict[str, Any],
+    worker_name: str,
+) -> tuple[str, str | None] | None:
+    """Enforce read and write boundaries for leaf authoring roles."""
+    art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
+    if tool_name in _READ_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is not None:
+            denied_roots: list[Any] = []
+            if art_dir:
+                base = Path(art_dir)
+                denied_roots.extend([str(base / "archive"), str(base / "DECISIONS.md")])
+            if isinstance(worker_guard.get("denied_read_paths"), list):
+                denied_roots.extend(worker_guard["denied_read_paths"])
+            if _is_resolved_within_roots(candidate, denied_roots, cwd):
+                return "deny", f"Read access to '{target_path}' is blocked for leaf author '{worker_name}'."
+        return None
+
+    if tool_name in _WRITE_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is None:
+            return "deny", f"Write access with an empty or invalid path is blocked for leaf author '{worker_name}'."
+        if _is_protected_doc_or_guards(candidate):
+            return "deny", f"Write access to protected file '{candidate.name}' is blocked for leaf author '{worker_name}'."
+        if art_dir:
+            base = Path(art_dir)
+            art_write_dirs: list[Any] = [str(base / "patches"), str(base / "logs")]
+            if worker_name:
+                art_write_dirs.append(str(base / "tmp" / worker_name))
+            if _is_resolved_within_roots(candidate, art_write_dirs, cwd):
+                return None
+
+        repo_dir = str(worker_guard.get("repo_dir") or "").strip()
+        if repo_dir:
+            repo_root = _resolve_candidate_path(repo_dir, cwd)
+            if repo_root is not None and (candidate == repo_root or candidate.is_relative_to(repo_root)):
+                rel_path = candidate.relative_to(repo_root).as_posix()
+                raw_scopes = worker_guard.get("allowed_write_scopes")
+                scopes = raw_scopes if isinstance(raw_scopes, list) else []
+                storage = _load_pm_track_storage()
+                if any(
+                    storage.path_matches_scope(rel_path, str(scope))
+                    for scope in scopes
+                    if isinstance(scope, str) and scope.strip()
+                ):
+                    return None
+                return (
+                    "deny",
+                    f"Write access to repository path '{rel_path}' is outside assigned write scopes for leaf author '{worker_name}'.",
+                )
+
+        if art_dir:
+            base = Path(art_dir)
+            forbidden_art = [str(base / subdir) for subdir in _AUTHOR_FORBIDDEN_ARTIFACT_SUBDIRS]
+            if _is_resolved_within_roots(candidate, forbidden_art, cwd):
+                return (
+                    "deny",
+                    f"Write access to '{target_path}' is blocked inside restricted artifact directories for leaf author '{worker_name}'.",
+                )
+    return None
+
+
+def _extract_tool_and_input(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(
-        tool_call.get("name")
-        or payload.get("tool_name")
-        or payload.get("toolName")
-        or ""
+        tool_call.get("name") or payload.get("tool_name") or payload.get("toolName") or ""
     ).strip()
     if isinstance(tool_call.get("args"), dict):
-        tool_input = tool_call["args"]
-    else:
-        raw_input = (
-            payload.get("tool_input")
-            if "tool_input" in payload
-            else (
-                payload.get("toolInput")
-                if "toolInput" in payload
-                else payload.get("input")
-            )
-        )
-        tool_input = raw_input if isinstance(raw_input, dict) else {}
-    conv_id = str(
-        payload.get("conversationId") or payload.get("conversation_id") or ""
-    ).strip()
+        return tool_name, tool_call["args"]
+    raw_input = (
+        payload.get("tool_input")
+        if "tool_input" in payload
+        else (payload.get("toolInput") if "toolInput" in payload else payload.get("input"))
+    )
+    return tool_name, raw_input if isinstance(raw_input, dict) else {}
+
+
+def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
+    """Evaluate a PreToolUse event and return (decision, optional_reason)."""
     cwd = str(payload.get("cwd") or "").strip()
     artifact_dir = str(
-        payload.get("artifactDirectoryPath")
-        or payload.get("artifact_directory_path")
-        or ""
+        payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path") or ""
     ).strip()
 
-    guard_entries = _load_valid_guard_entries()
-    active_isolated: dict[str, dict[str, Any]] = {}
-    for entry in guard_entries:
-        sessions = entry.get("isolated_sessions")
-        if isinstance(sessions, dict):
-            for sid, sdata in sessions.items():
-                if isinstance(sdata, dict):
-                    active_isolated[str(sid)] = sdata
+    guard_entries = _load_valid_guard_entries(cwd, artifact_dir)
+    has_local_sched = _has_local_schedule_file(cwd, artifact_dir)
+    if not guard_entries and not has_local_sched:
+        return "allow", None
 
-    # Fast path for non-swarm, non-post_message tools outside isolated sessions
-    if tool_name not in ("swarm", "post_message") and conv_id not in active_isolated:
+    tool_name, tool_input = _extract_tool_and_input(payload)
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+
+    isolated_session, worker_guard, worker_name = _resolve_worker_context(
+        conv_id, transcript_path, cwd, guard_entries
+    )
+    role = str(worker_guard.get("role") or "").strip().lower() if isinstance(worker_guard, dict) else ""
+    is_isolated = (
+        isolated_session is not None
+        or (isinstance(worker_guard, dict) and bool(worker_guard.get("isolated_review")))
+        or role == "isolated-reviewer"
+    )
+    is_registered_worker = isinstance(worker_guard, dict)
+    is_leaf_author = (not is_isolated) and (role in _LEAF_AUTHOR_ROLES)
+    is_leaf_verifier = (not is_isolated) and (role in _LEAF_VERIFIER_ROLES)
+    is_unregistered_worker = (
+        bool(guard_entries)
+        and not is_isolated
+        and not is_registered_worker
+        and bool(worker_name)
+        and worker_name != "monitor"
+    )
+
+    if (
+        not is_isolated
+        and not is_registered_worker
+        and not is_unregistered_worker
+        and tool_name not in ("swarm", "post_message")
+    ):
         return "allow", None
 
     # Rule 1: Isolated review session boundaries
-    if conv_id and conv_id in active_isolated:
-        session = active_isolated[conv_id]
-        if tool_name in _ISOLATED_DENIED_TOOLS:
-            return (
-                "deny",
-                f"Tool '{tool_name}' is blocked inside an isolated review session.",
-            )
+    if is_isolated:
+        iso_res = _check_isolated_review(tool_name, tool_input, cwd, isolated_session, worker_guard)
+        if iso_res is not None:
+            return iso_res
+
+    # Rule 1a: All active registered workers (including Tier 1/2 leads) cannot access guards state or edit REQUEST.md
+    if is_registered_worker:
+        req_res = _check_all_registered_worker(tool_name, tool_input, cwd)
+        if req_res is not None:
+            return req_res
+
+    # Rule 1b: Active leaf worker role rules
+    if (is_leaf_author or is_leaf_verifier) and isinstance(worker_guard, dict):
+        if tool_name in _LEAF_DENIED_TOOLS:
+            return "deny", f"Tool '{tool_name}' is blocked for leaf worker '{worker_name}' with role '{role}'."
         if tool_name == "swarm":
             action = str(tool_input.get("action") or "").strip().lower()
-            if action == "add":
-                return (
-                    "deny",
-                    "Spawning workers with swarm add is blocked inside an isolated review session.",
-                )
-        if tool_name in _READ_PATH_TOOLS:
-            target_path = _extract_tool_path(tool_input)
-            allowed_reads = session.get("allowed_read_paths")
-            allowed_list = allowed_reads if isinstance(allowed_reads, list) else []
-            if not _is_path_within_allowed(target_path, allowed_list, cwd):
-                return (
-                    "deny",
-                    f"Read access to '{target_path or '<empty>'}' is outside the allowed paths for this isolated review session.",
-                )
-        if tool_name in _WRITE_PATH_TOOLS:
-            target_path = _extract_tool_path(tool_input)
-            allowed_writes = session.get("allowed_write_paths")
-            allowed_list = allowed_writes if isinstance(allowed_writes, list) else []
-            if not _is_path_within_allowed(target_path, allowed_list, cwd):
-                return (
-                    "deny",
-                    f"Write access to '{target_path or '<empty>'}' is outside the allowed paths for this isolated review session.",
-                )
+            if action in _LEAF_BLOCKED_SWARM_ACTIONS:
+                return "deny", f"Swarm action '{action}' is blocked for leaf worker '{worker_name}' with role '{role}'."
+        if tool_name == "run_command":
+            cmd_reason = _command_mutates_schedule(_extract_command_line(tool_input))
+            if cmd_reason is not None:
+                return "deny", cmd_reason
+        if is_leaf_verifier:
+            ver_res = _check_leaf_verifier(tool_name, tool_input, cwd, artifact_dir, worker_guard, worker_name)
+            if ver_res is not None:
+                return ver_res
+        elif is_leaf_author:
+            auth_res = _check_leaf_author(tool_name, tool_input, cwd, artifact_dir, worker_guard, worker_name)
+            if auth_res is not None:
+                return auth_res
 
-    local_schedules = _load_local_schedules(cwd, artifact_dir)
+    # Rule 1c: Fail closed for unregistered or killed @worker sessions
+    if is_unregistered_worker:
+        unreg_action = str(tool_input.get("action") or "").strip().lower() if tool_name == "swarm" else ""
+        if (
+            tool_name in _WRITE_PATH_TOOLS
+            or tool_name in _UNREGISTERED_DENIED_TOOLS
+            or (tool_name == "swarm" and unreg_action in _LEAF_BLOCKED_SWARM_ACTIONS)
+        ):
+            return (
+                "deny",
+                f"Worker '@{worker_name}' is not active in worker_guards. "
+                "Ask parent to register it via pm_track.py add-worker first.",
+            )
+
+    if tool_name not in ("swarm", "post_message"):
+        return "allow", None
+
+    storage = _load_pm_track_storage()
+    local_schedules = _load_local_schedules(cwd, artifact_dir) if has_local_sched else []
     all_sources = [*guard_entries, *local_schedules]
-    now_iso = utc_now()
+    now_iso = storage.utc_now()
 
     # Rule 2: Vendor cooldown enforcement on swarm add / model
     if tool_name == "swarm":
@@ -248,26 +693,51 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
         if action in ("add", "model"):
             model_id = str(tool_input.get("model") or "").strip()
             if model_id:
-                catalog_models = load_local_catalog_models()
-                vendor = infer_model_vendor(model_id, catalog_models)
+                catalog_path = _get_guards_path_fast().parent / "model-catalog.json"
+                vendor = storage.infer_model_vendor(model_id, storage.load_local_catalog_models(catalog_path))
                 if vendor:
                     for src in all_sources:
                         cds = src.get("vendor_cooldowns")
                         if not isinstance(cds, dict) or vendor not in cds:
                             continue
                         cd_entry = cds[vendor]
-                        if is_cooldown_active(cd_entry, now_iso):
-                            until_desc = (
-                                cd_entry.get("expires_at")
-                                or cd_entry.get("until")
-                                or "unknown"
-                            )
+                        if storage.is_cooldown_active(cd_entry, now_iso):
+                            until_desc = cd_entry.get("expires_at") or cd_entry.get("until") or "unknown"
                             return (
                                 "deny",
                                 f"Cannot use model '{model_id}' for swarm {action}: vendor '{vendor}' is in active cooldown until {until_desc}.",
                             )
+        # Rule 2b: Block fork and enforce pre-registration on swarm add when active schedule exists
+        if action == "add" and guard_entries:
+            if tool_input.get("fork"):
+                return (
+                    "deny",
+                    "Forking swarm workers is blocked to preserve clean context and worker identity.",
+                )
+            base_name = str(tool_input.get("name") or "").strip()
+            tasks_arg = tool_input.get("tasks")
+            n_arg = tool_input.get("n")
+            if isinstance(tasks_arg, list) and tasks_arg:
+                expected_names = [f"{base_name}-{i}" for i in range(1, len(tasks_arg) + 1)]
+            elif isinstance(n_arg, int) and not isinstance(n_arg, bool) and n_arg > 1:
+                expected_names = [f"{base_name}-{i}" for i in range(1, n_arg + 1)]
+            else:
+                expected_names = [base_name]
+            active_workers: set[str] = set()
+            for entry in guard_entries:
+                wguards = entry.get("worker_guards")
+                if isinstance(wguards, dict):
+                    active_workers.update(str(k) for k in wguards.keys())
+            for w in expected_names:
+                if not w or w == "monitor":
+                    continue
+                if w not in active_workers:
+                    return (
+                        "deny",
+                        f"Register worker '{w}' via 'pm_track.py add-worker' before calling swarm add.",
+                    )
 
-    # Rule 3: Suppress [stall] posts during an active vendor-cooldown pause window
+    # Rule 3: Suppress [stall] posts during an active vendor cooldown pause window
     if tool_name == "post_message":
         text = str(tool_input.get("text") or tool_input.get("message") or "")
         if "[stall]" in text.lower():
@@ -282,17 +752,39 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
     return "allow", None
 
 
+def _log_hook_error(exc: Exception) -> None:
+    """Write unexpected internal hook errors to stderr and hook-errors.log."""
+    msg = f"[swarm_guard error] {type(exc).__name__}: {exc}"
+    try:
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+    try:
+        log_path = _get_guards_path_fast().parent / "hook-errors.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{ts} {msg}\n")
+    except OSError:
+        pass
+
+
 def main() -> int:
     try:
         raw_stdin = sys.stdin.read()
         if not raw_stdin or not raw_stdin.strip():
             return _emit("allow")
-        payload = json.loads(raw_stdin)
+        try:
+            payload = json.loads(raw_stdin)
+        except json.JSONDecodeError:
+            return _emit("allow")
         if not isinstance(payload, dict):
             return _emit("allow")
         decision, reason = evaluate_hook(payload)
         return _emit(decision, reason)
-    except Exception:
+    except Exception as exc:
+        _log_hook_error(exc)
         return _emit("allow")
 
 

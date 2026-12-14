@@ -1,0 +1,706 @@
+"""Deterministic schema_version 2 conflict detector for schedules, catalogs, and artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+from .storage import (
+    SCHEMA_VERSION,
+    VALID_DIMENSION_TIERS,
+    VALID_RECALL_TIERS,
+    VALID_SOURCE_TIERS,
+)
+
+REQUIRED_SCHEDULE_V2_KEYS = (
+    "schema_version",
+    "project",
+    "profile",
+    "depth",
+    "wip_limits",
+    "integrity_mode",
+    "last_milestone_seq",
+    "milestones",
+    "tasks",
+    "workers",
+    "issues",
+    "metrics",
+    "completion_history",
+    "replan_log",
+    "vendor_cooldowns",
+    "request_anchor",
+    "requirements",
+    "sources",
+)
+
+_OBSOLETE_SCHEDULE_TOP_KEYS: dict[str, str] = {
+    "raid": "use 'issues'",
+    "burnup_history": "use 'completion_history'",
+    "hygiene_rules": "use 'code_rules'",
+    "hygiene_baseline": "use 'code_baseline'",
+    "wip_author": "use 'wip_limits.author'",
+    "wip_review": "use 'wip_limits.review'",
+}
+
+_OBSOLETE_TASK_KEYS: dict[str, str] = {
+    "optimistic": "remove unused duration estimate",
+    "likely": "remove unused duration estimate",
+    "pessimistic": "remove unused duration estimate",
+    "signoffs": "use 'reviews'",
+    "retired_reason": "use 'cancel_reason'",
+    "reopened_at_signoff_count": "use 'reopened_at_review_count'",
+}
+
+_OBSOLETE_VERIFY_KEYS: dict[str, str] = {
+    "after_signoff_count": "use 'after_review_count'",
+    "hygiene_check_passed": "use 'code_check_passed'",
+}
+
+_OBSOLETE_REVIEW_KEYS: dict[str, str] = {
+    "verifier": "use 'reviewer'",
+    "verdict": "use 'result'",
+    "verifier_model": "use 'reviewer_model'",
+}
+
+_OBSOLETE_WORKER_KEYS: dict[str, str] = {
+    "context_tier": "use 'recall_tier'",
+    "context_durability": "use 'recall_tier'",
+}
+
+_OBSOLETE_RECALL_VALUES: dict[str, str] = {
+    "deep_recall": "use 'deep'",
+    "standard_recall": "use 'standard'",
+    "shallow_recall": "use 'shallow'",
+}
+
+_OBSOLETE_CATALOG_KEYS: dict[str, str] = {
+    "capability_tier": "use 'dimensions'",
+    "best_roles": "use 'dimensions'",
+    "avoid_roles": "use 'dimensions'",
+    "context_durability": "use 'dimensions.long_context_recall'",
+}
+
+_OLD_PLAYBOOK_REF_RE = re.compile(r"\b([A-Za-z0-9_-]+-playbook\.md)\b", re.IGNORECASE)
+
+_OLD_PROGRESS_MARKERS: tuple[tuple[str, str], ...] = (
+    ("## 3. Active-Wave Schedule", "use '## 3. Active Wave Tasks'"),
+    ("## 4. Scope vs Completion Burnup", "use '## 4. Task Completion Over Time'"),
+    ("## 6. RAID Register", "use '## 6. Risks, Issues, and Dead Ends'"),
+    ("## 7. Verification Evidence Ledger", "use '## 7. Verification and Review Log'"),
+    ("## 8. Plan Evolution Log", "use '## 8. Plan Change Log'"),
+    ('title "Scope vs Done Tasks Burnup"', 'use \'title "Total vs Completed Tasks"\''),
+    ("| Retired Tasks |", "use '| Replaced or Cancelled Tasks |'"),
+    ("| Verifier Sign-Off |", "use '| Review Result |'"),
+)
+
+
+def _is_exact_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def check_schedule_schema(path: Path) -> list[str]:
+    """Inspect a schedule JSON file on disk and return schema_version 2 conflicts."""
+    label = path.as_posix()
+    if not path.exists() or not path.is_file():
+        return [f"{label}: schedule file not found."]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return [f"{label}: could not read file: {exc}"]
+    except json.JSONDecodeError as exc:
+        return [f"{label}: invalid JSON: {exc}"]
+    if not isinstance(data, dict):
+        return [f"{label}: top-level JSON value must be an object."]
+
+    conflicts: list[str] = []
+    ver = data.get("schema_version")
+    if not _is_exact_int(ver) or ver != SCHEMA_VERSION:
+        conflicts.append(
+            f"{label}: schema_version is {ver!r}, expected {SCHEMA_VERSION}."
+        )
+
+    for req_key in REQUIRED_SCHEDULE_V2_KEYS:
+        if req_key not in data:
+            conflicts.append(f"{label}: missing required top-level key '{req_key}'.")
+
+    wip = data.get("wip_limits")
+    if "wip_limits" in data:
+        if not isinstance(wip, dict):
+            conflicts.append(f"{label}: 'wip_limits' must be an object with 'author' and 'review'.")
+        else:
+            for wk in ("author", "review"):
+                wv = wip.get(wk)
+                if not _is_exact_int(wv) or wv < 1:
+                    conflicts.append(
+                        f"{label}: 'wip_limits.{wk}' must be a positive integer."
+                    )
+
+    for old_key, hint in _OBSOLETE_SCHEDULE_TOP_KEYS.items():
+        if old_key in data:
+            conflicts.append(
+                f"{label}: obsolete top-level key '{old_key}' ({hint})."
+            )
+
+    tasks = data.get("tasks")
+    if isinstance(tasks, dict):
+        for tid in sorted(tasks):
+            task = tasks[tid]
+            if not isinstance(task, dict):
+                conflicts.append(f"{label}: tasks.{tid} must be an object.")
+                continue
+            if task.get("status") == "superseded":
+                conflicts.append(
+                    f"{label}: tasks.{tid}.status is 'superseded' (use 'replaced' or 'cancelled')."
+                )
+            for old_key, hint in _OBSOLETE_TASK_KEYS.items():
+                if old_key in task:
+                    conflicts.append(
+                        f"{label}: tasks.{tid}.{old_key}: obsolete key ({hint})."
+                    )
+            verifs = task.get("verifications")
+            if isinstance(verifs, list):
+                for idx, v in enumerate(verifs):
+                    if not isinstance(v, dict):
+                        continue
+                    for old_key, hint in _OBSOLETE_VERIFY_KEYS.items():
+                        if old_key in v:
+                            conflicts.append(
+                                f"{label}: tasks.{tid}.verifications[{idx}].{old_key}: obsolete key ({hint})."
+                            )
+            for list_key in ("reviews", "signoffs"):
+                revs = task.get(list_key)
+                if isinstance(revs, list):
+                    for idx, rev in enumerate(revs):
+                        if not isinstance(rev, dict):
+                            continue
+                        for old_key, hint in _OBSOLETE_REVIEW_KEYS.items():
+                            if old_key in rev:
+                                conflicts.append(
+                                    f"{label}: tasks.{tid}.{list_key}[{idx}].{old_key}: obsolete key ({hint})."
+                                )
+
+    workers = data.get("workers")
+    if isinstance(workers, dict):
+        for wname in sorted(workers):
+            worker = workers[wname]
+            if not isinstance(worker, dict):
+                conflicts.append(f"{label}: workers.{wname} must be an object.")
+                continue
+            for old_key, hint in _OBSOLETE_WORKER_KEYS.items():
+                if old_key in worker:
+                    conflicts.append(
+                        f"{label}: workers.{wname}.{old_key}: obsolete key ({hint})."
+                    )
+            rt = worker.get("recall_tier")
+            if isinstance(rt, str) and rt.strip().lower() in _OBSOLETE_RECALL_VALUES:
+                hint = _OBSOLETE_RECALL_VALUES[rt.strip().lower()]
+                conflicts.append(
+                    f"{label}: workers.{wname}.recall_tier has obsolete value '{rt}' ({hint})."
+                )
+
+    return conflicts
+
+
+def check_catalog_schema(path: Path) -> list[str]:
+    """Inspect a model-catalog.json file on disk and return schema_version 2 conflicts."""
+    label = path.as_posix()
+    if not path.exists() or not path.is_file():
+        return [f"{label}: catalog file not found."]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return [f"{label}: could not read file: {exc}"]
+    except json.JSONDecodeError as exc:
+        return [f"{label}: invalid JSON: {exc}"]
+    if not isinstance(data, dict):
+        return [f"{label}: top-level JSON value must be an object."]
+
+    conflicts: list[str] = []
+    ver = data.get("schema_version")
+    if not _is_exact_int(ver) or ver != SCHEMA_VERSION:
+        conflicts.append(
+            f"{label}: schema_version is {ver!r}, expected {SCHEMA_VERSION}."
+        )
+
+    models = data.get("models")
+    if not isinstance(models, dict):
+        conflicts.append(f"{label}: missing or non-object 'models' field.")
+        return conflicts
+
+    for mid in sorted(models):
+        entry = models[mid]
+        if not isinstance(entry, dict):
+            conflicts.append(f"{label}: models.{mid} must be an object.")
+            continue
+        for old_key, hint in _OBSOLETE_CATALOG_KEYS.items():
+            if old_key in entry:
+                conflicts.append(
+                    f"{label}: models.{mid}.{old_key}: obsolete key ({hint})."
+                )
+
+        if "supports_vision" not in entry:
+            conflicts.append(
+                f"{label}: models.{mid}: missing required key 'supports_vision' (bool or null)."
+            )
+        else:
+            vis = entry.get("supports_vision")
+            if vis is not None and not isinstance(vis, bool):
+                conflicts.append(
+                    f"{label}: models.{mid}.supports_vision must be a boolean or null."
+                )
+
+        dims = entry.get("dimensions")
+        if not isinstance(dims, dict):
+            conflicts.append(
+                f"{label}: models.{mid}: missing required 'dimensions' object."
+            )
+        else:
+            if "context_durability" in dims:
+                conflicts.append(
+                    f"{label}: models.{mid}.dimensions.context_durability: obsolete key (use 'long_context_recall')."
+                )
+            for dk in ("planning_and_precision", "agentic_coding", "critique_discipline"):
+                if dk not in dims:
+                    conflicts.append(
+                        f"{label}: models.{mid}.dimensions: missing required key '{dk}'."
+                    )
+                else:
+                    dv = str(dims.get(dk) or "").strip().lower()
+                    if dv not in VALID_DIMENSION_TIERS:
+                        conflicts.append(
+                            f"{label}: models.{mid}.dimensions.{dk} has invalid value {dims.get(dk)!r}."
+                        )
+            if "long_context_recall" not in dims:
+                conflicts.append(
+                    f"{label}: models.{mid}.dimensions: missing required key 'long_context_recall'."
+                )
+            else:
+                rv = str(dims.get("long_context_recall") or "").strip().lower()
+                if rv in _OBSOLETE_RECALL_VALUES:
+                    conflicts.append(
+                        f"{label}: models.{mid}.dimensions.long_context_recall has obsolete value '{rv}' ({_OBSOLETE_RECALL_VALUES[rv]})."
+                    )
+                elif rv not in VALID_RECALL_TIERS:
+                    conflicts.append(
+                        f"{label}: models.{mid}.dimensions.long_context_recall has invalid value {dims.get('long_context_recall')!r}."
+                    )
+
+        if "source_tier" in entry:
+            st = entry.get("source_tier")
+            if not _is_exact_int(st) or st not in VALID_SOURCE_TIERS:
+                conflicts.append(
+                    f"{label}: models.{mid}.source_tier has invalid value {st!r} (expected 1, 2, or 3)."
+                )
+
+        local_stats = entry.get("local_stats")
+        if isinstance(local_stats, dict):
+            by_proj = local_stats.get("by_project")
+            if isinstance(by_proj, dict) and "_legacy" in by_proj:
+                conflicts.append(
+                    f"{label}: models.{mid}.local_stats.by_project._legacy: obsolete legacy stats bucket."
+                )
+
+    return conflicts
+
+
+def check_artifact_dir_schema(artifact_dir: Path) -> list[str]:
+    """Inspect an artifact directory for stale guide references and old PROGRESS.md headings."""
+    label = artifact_dir.as_posix()
+    if not artifact_dir.exists() or not artifact_dir.is_dir():
+        return [f"{label}: artifact directory not found."]
+
+    conflicts: list[str] = []
+    briefs_dir = artifact_dir / "briefs"
+    if briefs_dir.is_dir():
+        for md_file in sorted(briefs_dir.glob("*.md"), key=lambda p: p.name):
+            if not md_file.is_file():
+                continue
+            try:
+                text = md_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            seen_refs: set[str] = set()
+            for match in _OLD_PLAYBOOK_REF_RE.finditer(text):
+                ref = match.group(1)
+                if ref not in seen_refs:
+                    seen_refs.add(ref)
+                    conflicts.append(
+                        f"{md_file.as_posix()}: stale reference '{ref}' (update to '*-guide.md')."
+                    )
+
+    progress_path = artifact_dir / "PROGRESS.md"
+    if progress_path.is_file():
+        try:
+            progress_text = progress_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            progress_text = ""
+        for marker, hint in _OLD_PROGRESS_MARKERS:
+            if marker in progress_text:
+                conflicts.append(
+                    f"{progress_path.as_posix()}: obsolete v1 heading or label {marker!r} ({hint})."
+                )
+
+    return conflicts
+
+
+def _target_schema_summary() -> str:
+    return (
+        "Target schema_version 2 structure:\n"
+        "  - schedule.json: schema_version=2, project, profile, depth, wip_limits={author, review}, "
+        "integrity_mode, last_milestone_seq, milestones, tasks, workers, issues, metrics, "
+        "completion_history, replan_log, vendor_cooldowns, request_anchor, requirements, sources "
+        "(optional: blocked_domains, ssh_host, repo_dir, code_rules, code_baseline, vendor_quotas, isolated_sessions).\n"
+        "  - task entries: id, milestone, title, owner_worker, files, deps, complexity, kind, "
+        "competitive_group, wave, status (todo|in_progress|in_review|done|blocked|replaced|cancelled), "
+        "commit, verifications (with after_review_count, owner_model, code_check_passed), "
+        "reviews (with reviewer, result, review_file, round, timestamp, reviewer_model, author_model), "
+        "rejection_rounds, created_at, updated_at.\n"
+        "  - worker entries: recall_tier (deep|standard|shallow|unknown).\n"
+        "  - model-catalog.json: schema_version=2, models.<id>.supports_vision (bool|null), "
+        "models.<id>.dimensions={planning_and_precision, agentic_coding, critique_discipline, long_context_recall}.\n"
+        "Rewrite any conflicting file cleanly in schema_version 2 format, then re-run 'pm_track.py check-schema'."
+    )
+
+
+def cmd_check_schema(args: argparse.Namespace, state_path: Path) -> int:
+    """Inspect schedule.json, model-catalog.json, and artifact files for schema_version 2 conflicts."""
+    conflicts: list[str] = []
+    no_schedule = bool(getattr(args, "no_schedule", False))
+    cat_arg = getattr(args, "catalog", None)
+    art_arg = getattr(args, "artifact_dir", None)
+    explicit_file = hasattr(args, "sub_file") or (getattr(args, "file", "schedule.json") != "schedule.json")
+
+    if not no_schedule:
+        if not explicit_file and not state_path.exists() and (cat_arg or art_arg):
+            pass
+        else:
+            conflicts.extend(check_schedule_schema(state_path))
+
+    if cat_arg:
+        cat_path = Path(str(cat_arg))
+        if cat_path.exists():
+            conflicts.extend(check_catalog_schema(cat_path))
+
+    if art_arg:
+        art_path = Path(str(art_arg))
+        if art_path.exists():
+            conflicts.extend(check_artifact_dir_schema(art_path))
+
+    if not conflicts:
+        print("OK: schema_version 2 check passed.")
+        return 0
+
+    print(
+        f"Schema check failed with {len(conflicts)} conflict(s):",
+        file=sys.stderr,
+    )
+    for item in conflicts:
+        print(f"  - {item}", file=sys.stderr)
+    print("", file=sys.stderr)
+    print(_target_schema_summary(), file=sys.stderr)
+    return 1
+
+
+_VERIFY_HOOKS_REQUIRED_TOOLS = (
+    "invoke_subagent",
+    "call_mcp_tool",
+    "swarm",
+    "write_file",
+    "run_command",
+)
+
+
+def _run_hook_probe(
+    name: str,
+    shell_cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    event: dict[str, Any],
+    expected: str,
+) -> dict[str, Any]:
+    """Execute one isolated hooks.json subprocess probe and return a structured result."""
+    try:
+        proc = subprocess.run(
+            shell_cmd,
+            cwd=str(cwd),
+            input=json.dumps(event),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "name": name,
+            "expected": expected,
+            "actual": None,
+            "exit_code": 1,
+            "passed": False,
+            "reason": None,
+            "error": str(exc),
+        }
+    actual: str | None = None
+    reason: str | None = None
+    parse_err = ""
+    try:
+        parsed = json.loads(proc.stdout)
+        if isinstance(parsed, dict):
+            actual = parsed.get("decision")
+            reason = parsed.get("reason")
+    except json.JSONDecodeError as exc:
+        parse_err = f"invalid stdout JSON: {exc}"
+    ok = proc.returncode == 0 and actual == expected and not parse_err
+    result: dict[str, Any] = {
+        "name": name,
+        "expected": expected,
+        "actual": actual,
+        "exit_code": int(proc.returncode),
+        "passed": ok,
+        "reason": reason,
+    }
+    if parse_err:
+        result["error"] = parse_err
+    if proc.stderr.strip():
+        result["stderr"] = proc.stderr.strip()
+    return result
+
+
+def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
+    """Verify hooks.json matcher and PreToolUse command against four isolated probe payloads."""
+    del state_path
+    raw_plugin_dir = getattr(args, "plugin_dir", None)
+    if raw_plugin_dir and str(raw_plugin_dir).strip():
+        hooks_file = (Path(str(raw_plugin_dir).strip()) / "hooks.json").resolve()
+    else:
+        hooks_file = (Path(__file__).resolve().parents[4] / "hooks.json").resolve()
+
+    if not hooks_file.is_file():
+        print(
+            json.dumps(
+                {
+                    "passed": False,
+                    "hooks_file": hooks_file.as_posix(),
+                    "error": "hooks.json not found.",
+                    "probes": [],
+                },
+                indent=2,
+            )
+        )
+        return 1
+
+    try:
+        raw_hooks = json.loads(hooks_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            json.dumps(
+                {
+                    "passed": False,
+                    "hooks_file": hooks_file.as_posix(),
+                    "error": f"Failed to parse hooks.json: {exc}",
+                    "probes": [],
+                },
+                indent=2,
+            )
+        )
+        return 1
+
+    entry: dict[str, Any] | None = None
+    if isinstance(raw_hooks, dict):
+        for val in raw_hooks.values():
+            if isinstance(val, dict) and isinstance(val.get("PreToolUse"), list) and val["PreToolUse"]:
+                cand = val["PreToolUse"][0]
+                if isinstance(cand, dict):
+                    entry = cand
+                    break
+
+    matcher = str(entry.get("matcher") or "").strip() if isinstance(entry, dict) else ""
+    hooks_list = entry.get("hooks") if isinstance(entry, dict) and isinstance(entry.get("hooks"), list) else []
+    command = (
+        str(hooks_list[0].get("command") or "").strip()
+        if hooks_list and isinstance(hooks_list[0], dict)
+        else ""
+    )
+    if not matcher or not command:
+        print(
+            json.dumps(
+                {
+                    "passed": False,
+                    "hooks_file": hooks_file.as_posix(),
+                    "error": "hooks.json is missing a PreToolUse matcher or command.",
+                    "probes": [],
+                },
+                indent=2,
+            )
+        )
+        return 1
+
+    missing_tools: list[str] = []
+    try:
+        matcher_re = re.compile(f"^(?:{matcher})$")
+        for tool in _VERIFY_HOOKS_REQUIRED_TOOLS:
+            if matcher_re.match(tool) is None:
+                missing_tools.append(tool)
+    except re.error:
+        missing_tools = list(_VERIFY_HOOKS_REQUIRED_TOOLS)
+    matcher_ok = len(missing_tools) == 0
+
+    shell_cmd = ["cmd", "/c", command] if sys.platform == "win32" else ["sh", "-c", command]
+    probes: list[dict[str, Any]] = []
+    errors_empty = True
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir).resolve()
+        guards_path = tmp / "runtime-guards.json"
+        env = dict(os.environ)
+        env.pop("SWARM_TEAMWORK_GUARDS_FILE", None)
+        env["SWARM_TEAMWORK_GUARDS_PATH"] = str(guards_path)
+
+        idle_dir = tmp / "idle"
+        idle_dir.mkdir(parents=True, exist_ok=True)
+        probes.append(
+            _run_hook_probe(
+                "idle_allow",
+                shell_cmd,
+                hooks_file.parent,
+                env,
+                {
+                    "toolCall": {"name": "write_file", "args": {"Path": str(idle_dir / "note.txt")}},
+                    "conversationId": "conv-idle",
+                    "cwd": str(idle_dir),
+                    "artifactDirectoryPath": str(idle_dir),
+                },
+                "allow",
+            )
+        )
+
+        sched_path = tmp / "schedule.json"
+        sched_path.write_text(json.dumps({"schema_version": SCHEMA_VERSION}), encoding="utf-8")
+        repo_dir = tmp / "repo"
+        (repo_dir / "src").mkdir(parents=True, exist_ok=True)
+        guards_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "schedules": {
+                sched_path.as_posix(): {
+                    "updated_at": "2099-01-01T00:00:00Z",
+                    "vendor_cooldowns": {},
+                    "paused_until": None,
+                    "paused_reason": None,
+                    "isolated_sessions": {},
+                    "worker_guards": {
+                        "impl-probe": {
+                            "worker_name": "impl-probe",
+                            "conversation_id": "conv-impl-probe",
+                            "role": "implementer",
+                            "tier": 2,
+                            "workspace": "share",
+                            "repo_dir": repo_dir.as_posix(),
+                            "artifact_dir": tmp.as_posix(),
+                            "allowed_write_scopes": ["src/a.py"],
+                            "allowed_read_paths": [],
+                            "allowed_write_paths": [],
+                            "denied_read_paths": [],
+                            "isolated_review": False,
+                        },
+                        "orch-m1": {
+                            "worker_name": "orch-m1",
+                            "conversation_id": "conv-orch-m1",
+                            "role": "orch-m1",
+                            "tier": 1,
+                            "workspace": "inherit",
+                            "repo_dir": repo_dir.as_posix(),
+                            "artifact_dir": tmp.as_posix(),
+                            "allowed_write_scopes": [],
+                            "allowed_read_paths": [],
+                            "allowed_write_paths": [],
+                            "denied_read_paths": [],
+                            "isolated_review": False,
+                        },
+                    },
+                }
+            },
+        }
+        guards_path.write_text(json.dumps(guards_payload, indent=2), encoding="utf-8")
+
+        probes.append(
+            _run_hook_probe(
+                "leaf_out_of_scope_deny",
+                shell_cmd,
+                hooks_file.parent,
+                env,
+                {
+                    "toolCall": {"name": "write_file", "args": {"Path": str(repo_dir / "src" / "b.py")}},
+                    "conversationId": "conv-impl-probe",
+                    "cwd": str(repo_dir),
+                    "artifactDirectoryPath": str(tmp),
+                },
+                "deny",
+            )
+        )
+
+        probes.append(
+            _run_hook_probe(
+                "wave_lead_request_md_deny",
+                shell_cmd,
+                hooks_file.parent,
+                env,
+                {
+                    "toolCall": {"name": "write_file", "args": {"Path": str(tmp / "REQUEST.md")}},
+                    "conversationId": "conv-orch-m1",
+                    "cwd": str(repo_dir),
+                    "artifactDirectoryPath": str(tmp),
+                },
+                "deny",
+            )
+        )
+
+        unreg_tr = tmp / "unreg.jsonl"
+        unreg_tr.write_text(
+            json.dumps(
+                {
+                    "role": "user",
+                    "content": "You have just started. Your assignment (recorded on the board as #99 for @unreg-worker):\nWork.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        probes.append(
+            _run_hook_probe(
+                "unregistered_worker_deny",
+                shell_cmd,
+                hooks_file.parent,
+                env,
+                {
+                    "toolCall": {"name": "write_file", "args": {"Path": str(repo_dir / "src" / "a.py")}},
+                    "conversationId": "conv-unreg",
+                    "transcriptPath": str(unreg_tr),
+                    "cwd": str(repo_dir),
+                    "artifactDirectoryPath": str(tmp),
+                },
+                "deny",
+            )
+        )
+
+        err_log = tmp / "hook-errors.log"
+        errors_empty = (not err_log.exists()) or (err_log.stat().st_size == 0)
+
+    all_passed = matcher_ok and errors_empty and all(p["passed"] for p in probes)
+    report: dict[str, Any] = {
+        "passed": all_passed,
+        "hooks_file": hooks_file.as_posix(),
+        "matcher_ok": matcher_ok,
+        "hook_errors_empty": errors_empty,
+        "probes": probes,
+    }
+    if missing_tools:
+        report["missing_matcher_tools"] = missing_tools
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1

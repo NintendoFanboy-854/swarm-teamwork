@@ -1,13 +1,13 @@
 {
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/NintendoFanboy-854/swarm-teamwork",
-  "description": "Run non-linear, multi-tier iterative software engineering workflows on Antigravity swarm with directed task graphs, live replanning, and 1 to 3 hierarchy tiers. It pairs 4 role playbooks and artifact read allowlists with PreToolUse hook checks, vendor quota cooldowns, isolated output review, workspace cleanup, independent verification, and stall monitoring.",
+  "description": "Run iterative software engineering workflows on Antigravity swarm across 1 to 3 hierarchy tiers with directed task graphs, early intent checks, locked core goals, requirement rework checks, tiered external source rules, and 37 CLI subcommands. Pairs 4 role guides with PreToolUse hook guards, startup verify-hooks shell probes, external anchor mirrors, Git file scope checks, schema_version 2 validation, capability routing, vendor cooldowns, isolated review, and workspace cleanup.",
   "suggestedPrompts": [
-    "/swarm-teamwork Build a feature across multiple modules with process selection, custom live models, DAG scheduling, and independent verification",
-    "/swarm-teamwork Migrate a legacy module with characterization tests, small batch integration, and independent blind audit",
-    "/swarm-teamwork [skip-interview] Execute the specification in REQUEST.md using a tiered swarm with custom models"
+    "/swarm-teamwork Build a feature across multiple modules with live model routing, directed task scheduling, and independent verification",
+    "/swarm-teamwork Replace a legacy module incrementally with characterization tests, small batch integration, and an independent final audit",
+    "/swarm-teamwork [skip-interview] Execute the specification in REQUEST.md using a tiered swarm with confirmed live models"
   ]
 }
