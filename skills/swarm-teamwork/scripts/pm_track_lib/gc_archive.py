@@ -16,7 +16,7 @@ from .storage import (
     is_task_inactive, is_unsafe_root_dir, load_local_catalog_models, load_schedule, normalize_path,
     record_seq_snapshot, run_git_cmd, sanitize_filename_part, save_schedule, utc_now,
 )
-from .validation import compute_dag_blocking, compute_worker_staleness
+from .validation import compute_dag_blocking, compute_worker_reuse_facts
 
 _WAVE_H2_RE = re.compile(
     r"^##\s+(?:\[([A-Za-z0-9_-]+)\]|Wave\s+([A-Za-z0-9_-]+)\b|([A-Za-z0-9_-]+)\s*:)",
@@ -509,7 +509,7 @@ def _plan_and_apply_gc(
         if int(data.get("last_milestone_seq", 0)) == 0 and has_progress:
             warnings.append(
                 "last_milestone_seq is still 0 while milestones or done tasks exist; "
-                "pass --seq <N> or run 'set-seq --seq <N>' to keep completion history current."
+                "pass --seq <N> on close-milestone, complete-task, or gc to keep completion history current."
             )
 
     docs_compacted: list[str] = []
@@ -735,14 +735,14 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
         or str(data.get("repo_dir") or "").strip()
     ) or None
     cat_arg = getattr(args, "catalog", None)
-    catalog_models = load_local_catalog_models(Path(cat_arg) if cat_arg else None, strict=bool(cat_arg))
+    if cat_arg:
+        load_local_catalog_models(Path(cat_arg), strict=True)
 
     head_sha = _read_git_head(eff_repo, ssh_host=eff_ssh) if eff_repo else None
     worktrees = list_linked_worktrees(eff_repo, ssh_host=eff_ssh) if eff_repo else []
 
     milestones: dict[str, Any] = data.get("milestones", {})
     tasks: dict[str, Any] = data.get("tasks", {})
-    workers: dict[str, Any] = data.get("workers", {})
     issues: dict[str, Any] = data.get("issues", {})
     cooldowns: dict[str, Any] = data.get("vendor_cooldowns", {})
     quotas: dict[str, Any] = data.get("vendor_quotas", {})
@@ -782,11 +782,7 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
             scope_key = str(item.get("scope") or "general").strip() or "general"
             dead_ends_by_scope.setdefault(scope_key, []).append(item)
 
-    rotate_workers = [
-        stale
-        for wname in sorted(workers)
-        if (stale := compute_worker_staleness(data, wname, catalog_models))["should_rotate"]
-    ]
+    worker_facts = compute_worker_reuse_facts(data)
 
     project = str(data.get("project") or "Unnamed Project")
     now = utc_now()
@@ -804,6 +800,26 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
         lines.append("- Linked worktrees: " + ", ".join(_format_md_code(wt) for wt in worktrees))
     else:
         lines.append("- Linked worktrees: none")
+
+    code_rules = data.get("code_rules") if isinstance(data.get("code_rules"), dict) else {}
+    last_mass = code_rules.get("last_repo_mass") if isinstance(code_rules.get("last_repo_mass"), dict) else None
+    if last_mass:
+        mass_desc = (
+            f"source files {last_mass.get('source_files', 0)}, "
+            f"source lines {last_mass.get('source_lines', 0)}, "
+            f"test files {last_mass.get('test_files', 0)}, "
+            f"test lines {last_mass.get('test_lines', 0)}, "
+            f"estimated tokens {last_mass.get('estimated_tokens', 0)}"
+        )
+        net_delta = last_mass.get("net_delta")
+        if isinstance(net_delta, dict):
+            mass_desc += (
+                f" (delta: source files {int(net_delta.get('source_files', 0)):+d}, "
+                f"source lines {int(net_delta.get('source_lines', 0)):+d}, "
+                f"test lines {int(net_delta.get('test_lines', 0)):+d}, "
+                f"estimated tokens {int(net_delta.get('estimated_tokens', 0)):+d})"
+            )
+        lines.append(f"- Repository files and lines: {mass_desc}")
 
     anchor = data.get("request_anchor") if isinstance(data.get("request_anchor"), dict) else {}
     reqs = data.get("requirements") if isinstance(data.get("requirements"), dict) else {}
@@ -857,8 +873,8 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
     if not pending_ids:
         lines.append("No active, blocked, in-review, or pending tasks.")
     else:
-        lines.append("| Task | Status | Milestone | Owner | Complexity | Kind | Blocks | Depth | Dependencies |")
-        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :--- |")
+        lines.append("| Task | Status | Milestone | Owner | Kind | Blocks | Depth | Dependencies |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :--- |")
         for tid in pending_ids:
             t = tasks[tid]
             b_cnt, c_dep = blocking.get(tid, (0, 0))
@@ -868,7 +884,6 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
                 f"| {_format_md_code(str(t.get('status', 'todo')))} "
                 f"| {_format_md_code(str(t.get('milestone', '')))} "
                 f"| {_format_md_code(str(t.get('owner_worker', '')))} "
-                f"| {_format_md_code(str(t.get('complexity', 'coupled')))} "
                 f"| {_format_md_code(str(t.get('kind', 'feature')))} "
                 f"| {b_cnt} | {c_dep} | {_format_md_code(deps_str)} |"
             )
@@ -908,20 +923,22 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
                 f"| {_format_md_code(vendor)} | {pct_str} | {cd_act} | {_format_md_code(cd_until)} | {cd_reason} |"
             )
 
-    lines.extend(["", "## Workers Recommended for Rotation", ""])
-    if not rotate_workers:
-        lines.append("No active workers currently require rotation.")
+    lines.extend(["", "## Active Worker Reuse Facts", ""])
+    if not worker_facts:
+        lines.append("No active workers currently registered.")
     else:
-        lines.append("| Worker | Model | Recall Tier | Load | Seq Span | Reason |")
-        lines.append("| :--- | :--- | :--- | :---: | :---: | :--- |")
-        for st in rotate_workers:
+        lines.append("| Worker | Role | Model | Tasks Handled | Reused After Rejection | Transcript (KB) |")
+        lines.append("| :--- | :--- | :--- | :---: | :---: | :---: |")
+        for wname, st in sorted(worker_facts.items()):
+            reused_str = "yes" if st["reused_after_rejection"] else "no"
+            kb_str = f"{st['transcript_kb']:g}" if st["transcript_kb"] is not None else "-"
             lines.append(
-                f"| {_format_md_code(st['worker'])} "
+                f"| {_format_md_code(wname)} "
+                f"| {_format_md_code(st['role'])} "
                 f"| {_format_md_code(st['model'])} "
-                f"| {_format_md_code(st['recall_tier'])} "
-                f"| {st['load']}/{st['load_limit']} "
-                f"| {st['seq_span']}/{st['seq_limit']} "
-                f"| {st['reason']} |"
+                f"| {st['tasks_handled']} "
+                f"| {reused_str} "
+                f"| {kb_str} |"
             )
 
     lines.extend(["", "## First Recovery Command", ""])

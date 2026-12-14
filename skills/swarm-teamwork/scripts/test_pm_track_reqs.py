@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for requirement anchor, cost-tiered changes, sample brake, and tiered sources."""
+"""Unit tests for requirement anchor, causal DAG impact checks, sample brake, and tiered sources."""
 
 from __future__ import annotations
 
@@ -157,16 +157,24 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         self.assertIn("[completion] Milestone 'M0' has unconfirmed --user-check intent", err_cc1)
         self.assertIn("[completion] Active 'must' requirement 'REQ-1' has no done task", err_cc1)
 
-        # Lock request -> adding new req now requires --reason
+        # Lock request -> adding new req now requires --reason; legacy should/could rejected
         self.assertEqual(
             self.run_cli("lock-request", "--goal", "Build CSV parser.")[0], 0
         )
+        for bad_kind in ("should", "could"):
+            self.assertNotEqual(
+                self.run_cli(
+                    "add-req", "--id", "REQ-BAD", "--kind", bad_kind,
+                    "--title", "Legacy kind", "--reason", "test",
+                )[0],
+                0,
+            )
         self.assertEqual(
-            self.run_cli("add-req", "--id", "REQ-2", "--kind", "should", "--title", "Stream mode")[0], 1
+            self.run_cli("add-req", "--id", "REQ-2", "--kind", "optional", "--title", "Stream mode")[0], 1
         )
         self.assertEqual(
             self.run_cli(
-                "add-req", "--id", "REQ-2", "--kind", "should", "--title", "Stream mode",
+                "add-req", "--id", "REQ-2", "--kind", "optional", "--title", "Stream mode",
                 "--reason", "Added optional streaming requirement",
             )[0],
             0,
@@ -181,143 +189,144 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         self.assertEqual(rc_cc2, 0, err_cc2)
         self.assertIn("OK:", out_cc2)
 
-    def test_update_req_cost_tiers_reopen_and_keep_done_rules(self) -> None:
+    def test_update_req_exact_dag_impact_reopen_and_keep_done_rules(self) -> None:
         self.init_default(depth=1)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
         self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2", "--active")
-        self.run_cli("add-milestone", "--id", "M3", "--title", "Wave 3", "--active")
-        self.run_cli("add-req", "--id", "REQ-LOW", "--kind", "must", "--title", "Low req")
-        self.run_cli("add-req", "--id", "REQ-MED", "--kind", "must", "--title", "Med req")
-        self.run_cli("add-req", "--id", "REQ-HIGH", "--kind", "must", "--title", "High req")
+        self.run_cli("add-req", "--id", "REQ-ZERO", "--kind", "must", "--title", "Zero verified req")
+        self.run_cli("add-req", "--id", "REQ-ONE", "--kind", "must", "--title", "Single verified req")
+        self.run_cli("add-req", "--id", "REQ-CHAIN", "--kind", "must", "--title", "Chain req")
 
-        # Low-cost requirement: linked only to a todo task -> updates directly with --reason
+        # 0 verified impacted tasks -> dry-run reports requires_confirm_rework=False and updates with --reason alone
         self.run_cli(
-            "add-task", "--id", "T-LOW", "--milestone", "M1", "--title", "Low task",
-            "--owner-worker", "impl-1", "--files", "src/low.py", "--reqs", "REQ-LOW",
+            "add-task", "--id", "T-ZERO", "--milestone", "M1", "--title", "Todo task",
+            "--owner-worker", "impl-1", "--files", "src/zero.py", "--reqs", "REQ-ZERO",
         )
         rc_dry, out_dry, err_dry = self.run_cli(
-            "update-req", "--id", "REQ-LOW", "--title", "Low req v2",
+            "update-req", "--id", "REQ-ZERO", "--title", "Zero verified req v2",
             "--reason", "clarify", "--dry-run",
         )
         self.assertEqual(rc_dry, 0, err_dry)
-        self.assertEqual(json.loads(out_dry)["cost_tier"], "low")
-        self.assertEqual(self.load_state()["requirements"]["REQ-LOW"]["title"], "Low req")
+        dry_impact = json.loads(out_dry)
+        self.assertEqual(dry_impact["verified_tasks"], [])
+        self.assertEqual(dry_impact["unverified_tasks"], ["T-ZERO"])
+        self.assertFalse(dry_impact["requires_confirm_rework"])
+        self.assertEqual(self.load_state()["requirements"]["REQ-ZERO"]["title"], "Zero verified req")
 
-        rc_low, _, err_low = self.run_cli(
-            "update-req", "--id", "REQ-LOW", "--title", "Low req v2", "--reason", "clarify"
+        rc_zero, _, err_zero = self.run_cli(
+            "update-req", "--id", "REQ-ZERO", "--title", "Zero verified req v2", "--reason", "clarify"
         )
-        self.assertEqual(rc_low, 0, err_low)
-        self.assertEqual(self.load_state()["requirements"]["REQ-LOW"]["title"], "Low req v2")
+        self.assertEqual(rc_zero, 0, err_zero)
+        self.assertEqual(self.load_state()["requirements"]["REQ-ZERO"]["title"], "Zero verified req v2")
 
-        # Build done tasks so total_done_load >= 6:
-        # T-M1 (routine=1, M1, REQ-MED), T-H1 (hard=3, M1, REQ-HIGH) -> T-H2 (hard=3, M2, dep T-H1)
+        # Build verified tasks across closed milestones M1 and M2
         self.run_cli(
-            "add-task", "--id", "T-M1", "--milestone", "M1", "--title", "Med task",
-            "--owner-worker", "impl-1", "--files", "src/med.py", "--complexity", "routine", "--reqs", "REQ-MED",
+            "add-task", "--id", "T-ONE", "--milestone", "M1", "--title", "Verified M1 task",
+            "--owner-worker", "impl-1", "--files", "src/one.py", "--reqs", "REQ-ONE",
         )
         self.run_cli(
-            "add-task", "--id", "T-H1", "--milestone", "M1", "--title", "High base",
-            "--owner-worker", "impl-1", "--files", "src/h1.py", "--complexity", "hard", "--reqs", "REQ-HIGH",
+            "add-task", "--id", "T-C1", "--milestone", "M1", "--title", "Chain base",
+            "--owner-worker", "impl-1", "--files", "src/c1.py", "--reqs", "REQ-CHAIN",
         )
         self.run_cli(
-            "add-task", "--id", "T-H2", "--milestone", "M2", "--title", "High downstream",
-            "--owner-worker", "impl-1", "--files", "src/h2.py", "--complexity", "hard", "--deps", "T-H1",
+            "add-task", "--id", "T-C2", "--milestone", "M2", "--title", "Chain downstream",
+            "--owner-worker", "impl-1", "--files", "src/c2.py", "--deps", "T-C1",
         )
-        self.complete_task("T-LOW")
-        self.complete_task("T-M1")
-        self.complete_task("T-H1")
+        self.complete_task("T-ZERO")
+        self.complete_task("T-ONE")
+        self.complete_task("T-C1")
         self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "10")[0], 0)
-        self.complete_task("T-H2")
+        self.complete_task("T-C2")
         self.assertEqual(self.run_cli("close-milestone", "--id", "M2", "--seq", "20")[0], 0)
 
-        # Medium cost on REQ-MED (rework_load=1 out of total_done_load=9, 1 closed milestone M1)
-        rc_m_no, out_m_no, err_m_no = self.run_cli(
-            "update-req", "--id", "REQ-MED", "--title", "Med req changed", "--reason", "new detail"
+        # >=1 verified impacted task -> fails without --confirm-rework and prints exact DAG impact
+        rc_no, out_no, err_no = self.run_cli(
+            "update-req", "--id", "REQ-ONE", "--title", "Single verified req changed", "--reason", "new detail"
         )
-        self.assertEqual(rc_m_no, 1)
-        bill_med = json.loads(out_m_no)
-        self.assertEqual(bill_med["cost_tier"], "medium")
-        self.assertEqual(bill_med["affected_done_or_review"], ["T-M1"])
-        self.assertEqual(bill_med["affected_closed_milestones"], ["M1"])
-        self.assertIn("medium rework cost", err_m_no)
+        self.assertEqual(rc_no, 1)
+        imp_one = json.loads(out_no)
+        self.assertTrue(imp_one["requires_confirm_rework"])
+        self.assertEqual(imp_one["verified_tasks"], ["T-ONE"])
+        self.assertEqual(imp_one["closed_milestones"], ["M1"])
+        self.assertIn("--confirm-rework", err_no)
 
-        # Medium with --confirm-cost medium but without --reopen-affected or --keep-done -> rejected
+        # --confirm-rework alone without --reopen-affected or --keep-done is rejected
         self.assertEqual(
             self.run_cli(
-                "update-req", "--id", "REQ-MED", "--title", "Med req changed",
-                "--reason", "new detail", "--confirm-cost", "medium",
+                "update-req", "--id", "REQ-ONE", "--title", "Single verified req changed",
+                "--reason", "new detail", "--confirm-rework",
             )[0],
             1,
         )
 
-        # --keep-done rejected when changing --title or moving to wont
+        # --keep-done is rejected when changing --title or moving to wont
         rc_kd_bad, _, err_kd_bad = self.run_cli(
-            "update-req", "--id", "REQ-MED", "--title", "Med req changed",
-            "--reason", "new detail", "--confirm-cost", "medium", "--keep-done",
+            "update-req", "--id", "REQ-ONE", "--title", "Single verified req changed",
+            "--reason", "new detail", "--confirm-rework", "--keep-done",
         )
         self.assertEqual(rc_kd_bad, 1)
         self.assertIn("--keep-done", err_kd_bad)
         self.assertEqual(
             self.run_cli(
-                "update-req", "--id", "REQ-MED", "--kind", "wont",
-                "--reason", "exclude", "--confirm-cost", "medium", "--keep-done",
+                "update-req", "--id", "REQ-ONE", "--kind", "wont",
+                "--reason", "exclude", "--confirm-rework", "--keep-done",
             )[0],
             1,
         )
 
-        # --keep-done allowed when relaxing must -> should without title change
+        # --keep-done succeeds when relaxing must -> optional without title change
         rc_kd_ok, _, err_kd_ok = self.run_cli(
-            "update-req", "--id", "REQ-MED", "--kind", "should",
-            "--reason", "relax priority", "--confirm-cost", "medium", "--keep-done",
+            "update-req", "--id", "REQ-ONE", "--kind", "optional",
+            "--reason", "relax priority", "--confirm-rework", "--keep-done",
         )
         self.assertEqual(rc_kd_ok, 0, err_kd_ok)
         st_kd = self.load_state()
-        self.assertEqual(st_kd["requirements"]["REQ-MED"]["kind"], "should")
-        self.assertEqual(st_kd["tasks"]["T-M1"]["status"], "done")
+        self.assertEqual(st_kd["requirements"]["REQ-ONE"]["kind"], "optional")
+        self.assertEqual(st_kd["tasks"]["T-ONE"]["status"], "done")
         self.assertEqual(st_kd["milestones"]["M1"]["status"], "closed")
 
-        # Medium with --confirm-cost medium --reopen-affected resets T-M1 and reopens M1
-        rc_m_re, _, err_m_re = self.run_cli(
-            "update-req", "--id", "REQ-MED", "--title", "Med req v2",
-            "--reason", "user approved rework", "--confirm-cost", "medium", "--reopen-affected",
+        # --keep-done is rejected when tightening optional -> must
+        rc_tight, _, err_tight = self.run_cli(
+            "update-req", "--id", "REQ-ONE", "--kind", "must",
+            "--reason", "tighten priority", "--confirm-rework", "--keep-done",
         )
-        self.assertEqual(rc_m_re, 0, err_m_re)
-        st_re = self.load_state()
-        self.assertEqual(st_re["tasks"]["T-M1"]["status"], "todo")
-        self.assertEqual(st_re["tasks"]["T-M1"]["reopen_count"], 1)
-        self.assertEqual(st_re["tasks"]["T-M1"]["reopened_reason"], "user approved rework")
-        self.assertTrue(st_re["tasks"]["T-M1"]["reopened_at"])
-        self.assertEqual(st_re["milestones"]["M1"]["status"], "active")
-        self.assertTrue(st_re["milestones"]["M1"]["active"])
+        self.assertEqual(rc_tight, 1)
+        self.assertIn("--keep-done", err_tight)
 
-        # Re-close M1 after completing T-M1 so M1 and M2 are both closed for high-cost test
-        self.complete_task("T-M1")
-        self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "25")[0], 0)
-
-        # High cost on REQ-HIGH: affects 2 closed milestones (M1, M2) and rework_load=6 > 0.5*9
-        rc_h_no, out_h_no, err_h_no = self.run_cli(
-            "update-req", "--id", "REQ-HIGH", "--kind", "wont",
-            "--reason", "major pivot", "--confirm-cost", "medium", "--reopen-affected",
+        # --keep-done succeeds when setting --status dropped
+        rc_drop_kd, _, err_drop_kd = self.run_cli(
+            "update-req", "--id", "REQ-ONE", "--status", "dropped",
+            "--reason", "drop relaxed requirement", "--confirm-rework", "--keep-done",
         )
-        self.assertEqual(rc_h_no, 1)
-        bill_high = json.loads(out_h_no)
-        self.assertEqual(bill_high["cost_tier"], "high")
-        self.assertEqual(bill_high["affected_done_or_review"], ["T-H1", "T-H2"])
-        self.assertEqual(bill_high["affected_closed_milestones"], ["M1", "M2"])
-        self.assertIn("high rework cost", err_h_no)
+        self.assertEqual(rc_drop_kd, 0, err_drop_kd)
+        self.assertEqual(self.load_state()["requirements"]["REQ-ONE"]["status"], "dropped")
+        self.assertEqual(self.load_state()["tasks"]["T-ONE"]["status"], "done")
+        self.assertNotIn("REQ-ONE", self.load_state()["tasks"]["T-ONE"]["reqs"])
 
-        # High cost passes with --confirm-cost high --reopen-affected, reopens M1+M2 and removes REQ-HIGH from tasks
-        rc_h_ok, _, err_h_ok = self.run_cli(
-            "update-req", "--id", "REQ-HIGH", "--kind", "wont",
-            "--reason", "explicitly approved pivot", "--confirm-cost", "high", "--reopen-affected",
+        # Transitive DAG impact on REQ-CHAIN affects both T-C1 (M1) and T-C2 (M2)
+        rc_c_dry, out_c_dry, err_c_dry = self.run_cli(
+            "update-req", "--id", "REQ-CHAIN", "--kind", "wont",
+            "--reason", "pivot", "--dry-run",
         )
-        self.assertEqual(rc_h_ok, 0, err_h_ok)
-        st_h = self.load_state()
-        self.assertEqual(st_h["tasks"]["T-H1"]["status"], "todo")
-        self.assertEqual(st_h["tasks"]["T-H2"]["status"], "todo")
-        self.assertNotIn("REQ-HIGH", st_h["tasks"]["T-H1"]["reqs"])
-        self.assertEqual(st_h["milestones"]["M1"]["status"], "active")
-        self.assertEqual(st_h["milestones"]["M2"]["status"], "active")
+        self.assertEqual(rc_c_dry, 0, err_c_dry)
+        imp_chain = json.loads(out_c_dry)
+        self.assertEqual(imp_chain["verified_tasks"], ["T-C1", "T-C2"])
+        self.assertEqual(imp_chain["closed_milestones"], ["M1", "M2"])
+
+        # --confirm-rework --reopen-affected reopens T-C1, T-C2, M1, and M2 and strips REQ-CHAIN
+        rc_c_ok, _, err_c_ok = self.run_cli(
+            "update-req", "--id", "REQ-CHAIN", "--kind", "wont",
+            "--reason", "approved pivot", "--confirm-rework", "--reopen-affected",
+        )
+        self.assertEqual(rc_c_ok, 0, err_c_ok)
+        st_c = self.load_state()
+        self.assertEqual(st_c["tasks"]["T-C1"]["status"], "todo")
+        self.assertEqual(st_c["tasks"]["T-C2"]["status"], "todo")
+        self.assertEqual(st_c["tasks"]["T-C1"]["reopen_count"], 1)
+        self.assertEqual(st_c["tasks"]["T-C1"]["reopened_reason"], "approved pivot")
+        self.assertNotIn("REQ-CHAIN", st_c["tasks"]["T-C1"]["reqs"])
+        self.assertEqual(st_c["milestones"]["M1"]["status"], "active")
+        self.assertEqual(st_c["milestones"]["M2"]["status"], "active")
         self.assertEqual(self.run_cli("validate")[0], 0)
 
     def test_early_sample_brake_blocks_close_and_later_milestones(self) -> None:
@@ -510,7 +519,7 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         cat_ok.write_text(
             json.dumps(
                 {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "models": {
                         "comm-model": {
                             "vendor": "openai",
@@ -520,7 +529,6 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
                                 "planning_and_precision": "standard",
                                 "agentic_coding": "standard",
                                 "critique_discipline": "standard",
-                                "long_context_recall": "standard",
                             },
                         }
                     },
@@ -543,7 +551,7 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         cat_bad.write_text(
             json.dumps(
                 {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "models": {
                         "bad-model": {
                             "vendor": "openai",
@@ -553,7 +561,6 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
                                 "planning_and_precision": "standard",
                                 "agentic_coding": "standard",
                                 "critique_discipline": "standard",
-                                "long_context_recall": "standard",
                             },
                         }
                     },
@@ -637,7 +644,7 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         self.state_file.write_text(good_raw, encoding="utf-8")
         req_file.write_text("# Request\nGoal: Exact core goal.\nDetail: added REQ-1.\n", encoding="utf-8")
         rc_ar, _, err_ar = self.run_cli(
-            "add-req", "--id", "REQ-1", "--kind", "should", "--title", "Extra detail",
+            "add-req", "--id", "REQ-1", "--kind", "optional", "--title", "Extra detail",
             "--reason", "User clarified detail", "--request-file", str(req_file),
         )
         self.assertEqual(rc_ar, 0, err_ar)
@@ -863,7 +870,7 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         self.assertEqual(proc_nm.returncode, 1)
         self.assertIn("At least one active 'must' requirement", proc_nm.stderr)
 
-    def test_baseline_must_hollow_out_and_cumulative_rework_drift(self) -> None:
+    def test_baseline_must_hollow_out_hard_block(self) -> None:
         self.init_default(depth=1)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
         self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Feature A")
@@ -877,92 +884,38 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
             "--owner-worker", "impl-1", "--files", "src/b.py", "--reqs", "REQ-2",
         )
         self.assertEqual(self.run_cli("lock-request", "--goal", "Deliver A and B.")[0], 0)
-        self.assertEqual(
-            self.load_state()["request_anchor"]["baseline_must"],
-            {"REQ-1": "Feature A", "REQ-2": "Feature B"},
-        )
+        anchor = self.load_state()["request_anchor"]
+        self.assertEqual(anchor["baseline_must"], {"REQ-1": "Feature A", "REQ-2": "Feature B"})
+        self.assertNotIn("cumulative_rework_load", anchor)
+        self.assertNotIn("peak_done_load", anchor)
 
-        # Dropping 1 of 2 baseline must requirements (50% erosion) escalates to high cost even before done tasks
+        # Dropping 1 of 2 baseline must requirements with 0 verified impacted tasks succeeds with --reason
         rc_d1, out_d1, _ = self.run_cli(
             "update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "cut B", "--dry-run"
         )
         self.assertEqual(rc_d1, 0)
-        bill1 = json.loads(out_d1)
-        self.assertEqual(bill1["cost_tier"], "high")
-        self.assertEqual(bill1["baseline_must_total"], 2)
-        self.assertEqual(bill1["baseline_must_remaining"], 1)
-        self.assertEqual(
-            self.run_cli("update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "cut B")[0], 1
-        )
+        impact1 = json.loads(out_d1)
+        self.assertEqual(impact1["baseline_must_total"], 2)
+        self.assertEqual(impact1["baseline_must_remaining"], 1)
+        self.assertFalse(impact1["requires_confirm_rework"])
         rc_ok1, _, err_ok1 = self.run_cli(
-            "update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "cut B", "--confirm-cost", "high"
+            "update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "cut B"
         )
         self.assertEqual(rc_ok1, 0, err_ok1)
 
-        # Dropping or demoting the last baseline must requirement is unconditionally rejected
+        # Dropping or demoting the last baseline must requirement is unconditionally blocked
         rc_last, _, err_last = self.run_cli(
             "update-req", "--id", "REQ-1", "--status", "dropped",
-            "--reason", "cut A too", "--confirm-cost", "high",
+            "--reason", "cut A too", "--confirm-rework",
         )
         self.assertEqual(rc_last, 1)
         self.assertIn("Cannot drop or demote all baseline 'must' requirements", err_last)
         rc_demote, _, err_demote = self.run_cli(
-            "update-req", "--id", "REQ-1", "--kind", "should",
-            "--reason", "demote A", "--confirm-cost", "high",
+            "update-req", "--id", "REQ-1", "--kind", "optional",
+            "--reason", "demote A", "--confirm-rework",
         )
         self.assertEqual(rc_demote, 1)
         self.assertIn("Cannot drop or demote all baseline 'must' requirements", err_demote)
-
-        # Cumulative rework exceeding 50% of peak_done_load escalates second medium rework to high
-        cum_state = self.root / "cum_schedule.json"
-        def _run_cum(*argv: str) -> tuple[int, str, str]:
-            proc = subprocess.run(
-                [sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"), "-f", str(cum_state), *argv],
-                capture_output=True, text=True, check=False, env=dict(os.environ),
-            )
-            return proc.returncode, proc.stdout, proc.stderr
-
-        self.assertEqual(_run_cum("init", "--project", "CumDrift", "--depth", "1")[0], 0)
-        self.assertEqual(_run_cum("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
-        for suffix in ("A", "B", "C"):
-            self.assertEqual(_run_cum("add-req", "--id", f"REQ-{suffix}", "--kind", "must", "--title", f"Req {suffix}")[0], 0)
-            self.assertEqual(
-                _run_cum(
-                    "add-task", "--id", f"T-{suffix}", "--milestone", "M1", "--title", f"Task {suffix}",
-                    "--owner-worker", "impl-1", "--files", f"src/{suffix.lower()}.py",
-                    "--complexity", "coupled", "--reqs", f"REQ-{suffix}",
-                )[0],
-                0,
-            )
-            pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
-            self.assertEqual(_run_cum("run-verify", "--task", f"T-{suffix}", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))[0], 0)
-            self.assertEqual(_run_cum("complete-task", "--id", f"T-{suffix}", "--reviewer", "ver-1")[0], 0)
-        self.assertEqual(_run_cum("lock-request", "--goal", "Build A, B, and C.")[0], 0)
-
-        # First rework: 2 / 6 <= 50% -> medium passes
-        rc_r1, _, err_r1 = _run_cum(
-            "update-req", "--id", "REQ-A", "--title", "Req A v2",
-            "--reason", "rework 1", "--confirm-cost", "medium", "--reopen-affected",
-        )
-        self.assertEqual(rc_r1, 0, err_r1)
-        st_c1 = json.loads(cum_state.read_text(encoding="utf-8"))
-        self.assertEqual(st_c1["request_anchor"]["peak_done_load"], 6)
-        self.assertEqual(st_c1["request_anchor"]["cumulative_rework_load"], 2)
-
-        # Second rework: cumulative (2 + 2 = 4) > 0.5 * peak_done_load (3.0) -> escalates to high
-        rc_r2_med, out_r2_med, err_r2_med = _run_cum(
-            "update-req", "--id", "REQ-B", "--title", "Req B v2",
-            "--reason", "rework 2", "--confirm-cost", "medium", "--reopen-affected",
-        )
-        self.assertEqual(rc_r2_med, 1)
-        self.assertEqual(json.loads(out_r2_med)["cost_tier"], "high")
-        self.assertIn("high rework cost", err_r2_med)
-        rc_r2_hi, _, err_r2_hi = _run_cum(
-            "update-req", "--id", "REQ-B", "--title", "Req B v2",
-            "--reason", "rework 2 approved", "--confirm-cost", "high", "--reopen-affected",
-        )
-        self.assertEqual(rc_r2_hi, 0, err_r2_hi)
-        self.assertEqual(json.loads(cum_state.read_text(encoding="utf-8"))["request_anchor"]["cumulative_rework_load"], 4)
 
     def test_apply_plan_atomic_transaction_rollback_and_leaf_guard(self) -> None:
         req_file = self.root / "REQ_BATCH.md"
@@ -987,7 +940,10 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
                 {"id": "T-02", "milestone": "M0", "title": "Tests", "owner_worker": "impl-1", "files": ["tests/test_a.py"], "deps": ["T-01"], "reqs": ["REQ-1"]},
             ],
             "metrics": [{"name": "latency_ms", "op": "max", "target": 50, "unit": "ms"}],
-            "issues": [{"id": "R-1", "kind": "risk", "severity": "low", "title": "Cold start", "owner": "lead-1", "milestone": "M0"}],
+            "issues": [
+                {"id": "R-1", "kind": "risk", "blocking": False, "title": "Cold start", "owner": "lead-1", "milestone": "M0"},
+                {"id": "R-2", "kind": "issue", "blocking": True, "title": "Need sample signoff", "owner": "lead-1", "milestone": "M0"},
+            ],
             "seq": 10,
             "lock_request": {"goal": "Deliver batch project.", "request_file": str(req_file)},
         }
@@ -1002,10 +958,33 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         self.assertTrue(res["provisional"])
         self.assertEqual(res["counts"]["tasks"], 2)
         self.assertEqual(res["counts"]["workers"], 2)
+        self.assertEqual(res["counts"]["issues"], 2)
+        st_batch = self.load_state()
+        self.assertFalse(st_batch["issues"]["R-1"]["blocking"])
+        self.assertTrue(st_batch["issues"]["R-2"]["blocking"])
         self.assertTrue(self.state_file.is_file())
         self.assertTrue(render_out.is_file())
         self.assertTrue(pm_track.get_anchor_mirror_path(self.state_file).is_file())
         self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # apply-plan rejects legacy severity, non-boolean blocking, and obsolete task wave
+        for bad_payload, expected_err in (
+            (
+                {"issues": [{"id": "R-BAD1", "kind": "risk", "severity": "high", "title": "Legacy", "owner": "lead-1"}]},
+                "boolean 'blocking'",
+            ),
+            (
+                {"issues": [{"id": "R-BAD2", "kind": "risk", "blocking": "yes", "title": "BadType", "owner": "lead-1"}]},
+                "must be a boolean",
+            ),
+            (
+                {"tasks": [{"id": "T-BADW", "milestone": "M0", "title": "Wave", "owner_worker": "impl-1", "wave": "active"}]},
+                "obsolete key 'wave'",
+            ),
+        ):
+            rc_bp, _, err_bp = self.run_cli("apply-plan", "--plan-json", json.dumps(bad_payload))
+            self.assertEqual(rc_bp, 1)
+            self.assertIn(expected_err, err_bp)
 
         # Atomic rollback on cycle leaves zero files created on a fresh target
         fresh_dir = self.root / "rollback_fresh"

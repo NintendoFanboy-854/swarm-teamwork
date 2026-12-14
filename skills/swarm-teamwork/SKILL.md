@@ -1,106 +1,80 @@
 ---
 name: swarm-teamwork
 description: >-
-  Run iterative software engineering workflows on Antigravity swarm across 1 to 3
-  tiers with directed task graphs, early intent checks, two stage core goal
-  anchors, drift controls, tiered external sources, lightweight single wave
-  mode, 38 CLI subcommands, and 3 enforcement layers. Activate ONLY when the
-  user invokes /swarm-teamwork or asks to run swarm-teamwork.
+  Run iterative software engineering on Antigravity swarm across 1 to 3 worker
+  tiers with schema_version 3 validation, 37 CLI subcommands, 1-task vs
+  multi-task scaling, two-stage core goal anchors, requirement rework controls,
+  architecture challenge reviews, adversarial probes, and subtractive code
+  checks. Activate ONLY on /swarm-teamwork or explicit user request.
 ---
 
-# Swarm Teamwork Coordinator
+# Swarm Teamwork Coordinator (v0.8.0)
 
-Coordinate a native `swarm` team via `swarm` (`status`, `models`, `add`, `model`, `kill`, `title`) and board tools (`post_message`, `read_board`, `swarm_wait`). Run every role as a native `swarm` worker on confirmed live models sharing one board.
+Coordinate a native `swarm` team via `swarm` (`status`, `models`, `add`, `model`, `kill`, `title`) and board tools (`post_message`, `read_board`, `swarm_wait`) on confirmed live models. Version `0.8.0` requires `schema_version` 3 and drops `schema_version` 1 and 2 compatibility; run `check-schema` at startup and rewrite outdated files cleanly.
 
-## Role Guide and Artifact Routing Table
+## Role Routing Table and Artifact Read Allowlist
 
-Give every lower worker **EXACTLY ONE** role guide and read list in its brief.
+Give every worker **EXACTLY ONE** role guide and its read allowlist in `<artifact_dir>/briefs/<id>.md` (`<id>` is `<task-id>` for the primary `implementer`/`test-author` brief and `<worker-name>` or `<task-id>-<role>` for `verifier`, `fixer`, `challenger`, `isolated-reviewer`, `critic`, leads, explorers, and auditors), plus [technical-writing-guide.md](./references/technical-writing-guide.md) for external documents, papers, reports, guides, figures, or tables. Keep briefs, patches, reviews, logs, isolated outputs, and `tmp/` under `<artifact_dir>/`, never in the repo.
 
-| Role / Block | Single Guide | Artifact Read List |
+| Role | Guide | Artifact Read Allowlist |
 | :--- | :--- | :--- |
-| **Block A** (`coordinator` / `explorer`) | [setup-models-and-env.md](./references/setup-models-and-env.md) | Repo without edits + `~/.gemini/config/swarm-teamwork/model-catalog.json` |
-| **Block B** / `program-lead` / `orch-m{N}` / `lead-<area>` | [lead-guide.md](./references/lead-guide.md) (38 subcommands) | Active `REQUEST.md`, `CODEBASE_MAP.md` (`<= 120` lines), `CONTRACTS.md`, `contracts/<area>.md`, `DECISIONS.md`, `PLAN.md`, `PROGRESS.md`, `HANDOFF.md`, `schedule.json` (NOT `archive/`) |
-| `implementer` / `fixer` / `test-author` | [implementer-guide.md](./references/implementer-guide.md) | Brief + `CODEBASE_MAP.md` + `CONTRACTS.md` or `contracts/<area>.md` (NOT `DECISIONS.md`, prior audits, `archive/`) |
-| `verifier` / `critic` / `challenger` / `sec-auditor` | [verifier-guide.md](./references/verifier-guide.md) | Brief + `REQUEST.md` + `CODEBASE_MAP.md` + contracts + patch/diff (NOT `archive/`); B1 cold `critic` reads ONLY raw prompt, `CODEBASE_MAP.md`, draft `REQUEST.md` |
-| `isolated-reviewer` | [verifier-guide.md](./references/verifier-guide.md) (Sec 5) | ONLY brief + `<artifact_dir>/isolated/<task-id>/` (`hooks.json` enforced) |
-| `final-auditor` (Block C) | [verifier-guide.md](./references/verifier-guide.md) (Sec 4) | `REQUEST.md` + `CODEBASE_MAP.md` + active `DECISIONS.md` + contracts + `PROGRESS.md` (NOT `archive/`) |
-| Other `explorer` / `researcher` | Brief rules only | Brief + `REQUEST.md` + `CODEBASE_MAP.md` + repo files (NOT `archive/`) |
+| `explorer` (Block A) | [setup-models-and-env.md](./references/setup-models-and-env.md) | Brief, repo (read-only), `~/.gemini/config/swarm-teamwork/model-catalog.json` |
+| `lead` (`program-lead`, `orch-m{N}`, `lead-<area>`, Block B `coordinator`) | [lead-guide.md](./references/lead-guide.md) | Brief, `REQUEST.md`, `CODEBASE_MAP.md`, `CONTRACTS.md`, `contracts/<area>.md`, `DECISIONS.md`, `PLAN.md`, `PROGRESS.md`, `HANDOFF.md`, `schedule.json`, repo files, `<artifact_dir>/{patches,reviews,logs}/`, read-only `model-catalog.json` (never `archive/`) |
+| `implementer`/`fixer`/`test-author` | [implementer-guide.md](./references/implementer-guide.md) | Brief, active task review (`<artifact_dir>/reviews/<task-id>-r<round>.md`), `CODEBASE_MAP.md`, `CONTRACTS.md` or `contracts/<area>.md`, repo files (never `DECISIONS.md`, other/prior-wave reviews, `archive/`) |
+| `verifier`/`critic`/`sec-auditor` | [verifier-guide.md](./references/verifier-guide.md) | Brief, `REQUEST.md`, `CODEBASE_MAP.md`, contracts, patch/diff, author logs (`<artifact_dir>/logs/<task-id>-*.log`), repo files (never `archive/`; Block A `critic` reads ONLY brief with raw prompt, `CODEBASE_MAP.md` (when present), draft `REQUEST.md`) |
+| `challenger` | [verifier-guide.md](./references/verifier-guide.md) | Brief, `REQUEST.md`, `CONTRACTS.md` or `contracts/<area>.md`, `CODEBASE_MAP.md`, source, failure logs (never `PLAN.md`, `DECISIONS.md`, `PROGRESS.md`, `archive/`) |
+| `isolated-reviewer` | [verifier-guide.md](./references/verifier-guide.md) | ONLY brief, `<artifact_dir>/isolated/<task-id>/`, plus [technical-writing-guide.md](./references/technical-writing-guide.md) when assigned for external docs, figures, or tables |
+| `final-auditor` (Block C) | [verifier-guide.md](./references/verifier-guide.md) | Brief, `REQUEST.md`, `CODEBASE_MAP.md`, active `DECISIONS.md`, contracts, `PROGRESS.md`, read-only `schedule.json`, repo files (never `archive/`) |
+| External writing/plots/tables/cold review (add-on) | [technical-writing-guide.md](./references/technical-writing-guide.md) | Added to role guide; cold reviewers (`verifier` or `isolated-reviewer`) read ONLY the deliverable (or `<artifact_dir>/isolated/<task-id>/`), brief, this guide, and their role guide (no source code, raw logs, or prior history) |
 
-## Conflict Priority Order and Core Principles
+When available, `monitor` uses the built-in `swarm_monitor` skill.
 
-Resolve competing goals in strict order:
-1. Factual accuracy and verifiable command or source evidence.
-2. The locked one sentence core goal and user decisions.
-3. Context discipline, file isolation, and clean repo state.
-4. Nominal step order and parallel speed.
+## Priority Order, Worker Tiers, and 1-Task vs Multi-Task Scaling
 
-- **Plain wording and evidence:** Use plain words, flag conflicting premises first, and include an escape option (`"I am not sure; use your recommended default"`) on technical questions. Cite commands, exit codes, log paths, or source locators, compute counts via [pm_track.py](./scripts/pm_track.py), write `"cannot be confirmed"` when unverified, and use zero exclamation marks.
-- **No silent upgrade shims:** Never add shims for older schemas; run `check-schema` at startup and rewrite outdated files cleanly to `schema_version` 2.
-- **Clean board and repo:** Store briefs, patches, reviews, logs, isolated outputs, and `tmp/` under `<artifact_dir>/`, never in the target repo.
+- **Priority order**: (1) truth, tool-verified evidence, and logical validity (never affirm a false premise, invent a source, or hide a flaw); (2) locked core goal and explicit user requests (follow requested format, length, genre, or tone when priority 1 holds); (3) file/role isolation and plain peer style.
+- **Separate truth from stance**: Strip user certainty, framing, and preference; test assertions and leading questions as neutral hypotheses. State false premises or conflicting requirements and why in paragraph 1 before proposing a sound path, and mark hypothetical assumptions plainly in the opening sentence.
+- **Verify with tools first**: Check external facts, literature, docs, benchmarks, local code, and empirical trade-offs with tools before memory. Never treat empirical trade-offs as pure a priori logic; state premises, key steps, and valid scope for deductions. Cite verifiable sources (`DOI`/`arXiv`, doc section, file path, command + exit code + log path, or link), and write `"cannot be confirmed"` with missing evidence only when no tool or search yields a reliable source.
+- **Peer tone**: Hold calm ground against unbacked pressure without performative skepticism (agree plainly when right; update cleanly on valid evidence, corrections, or updated goals). Lead with the core conclusion or defect, skip greetings/flattery/wrap-ups, use plain domain terms with calibrated degree words, zero exclamation marks, and include `"I am not sure; use your recommended default"` on technical `ask_question` prompts.
 
-## External Source Reliability Tiers
+Worker tiers: Tier 1 (`coordinator` -> leaf workers), Tier 2 (`coordinator` -> `orch-m{N}`/`lead-<area>` -> leaf workers), Tier 3 (`coordinator` -> `program-lead` -> `orch-m{N}`/`lead-<area>` -> leaf workers). In `add-worker --tier <1|2|3>`, `--tier` is the worker's depth below `coordinator`: `1` directly under `coordinator`, `2` under an active Tier 1 worker, and `3` under an active Tier 2 worker.
 
-Register external references with `add-source` and classify claims into four tiers:
+1-task vs multi-task scaling:
 
-| Tier | Accepted Sources | Required Handling |
+- **1-task project**: Skip `CODEBASE_MAP.md`, `CONTRACTS.md`, `DECISIONS.md`, and `final-auditor`. Require 1 independent `verifier`, plus an adversarial probe only when `--require-adversarial` is set or task kind is `bugfix`/`benchmark`.
+- **Multi-task project (`>= 2` active or completed tasks, excluding cancelled or replaced tasks)**: Maintain active artifacts, require at least one passing adversarial verification recorded in the project before `validate --check-completion` (exercising cross-task boundaries when applicable), and spawn a read-only `final-auditor` in Block C.
+
+## External Source Tiers
+
+Register external sources via `add-source`:
+
+| Tier | Sources | Rule |
 | :--- | :--- | :--- |
-| **Tier 1 (Primary Authoritative)** | Official standards or RFCs, official docs and release notes for the exact version, upstream source and tests, published research papers (`DOI`/`arXiv`), CVE/NVD advisories, user specs | Sufficient on its own with an exact locator |
-| **Tier 2 (Reviewed Secondary)** | Maintainer posts, reference textbooks, curated benchmark or pricing feeds (OpenRouter, LiteLLM, Epoch AI, Artificial Analysis) | Good for trade offs; check API signatures, protocol details, or constants against Tier 1 or a local probe |
-| **Tier 3 (Community Hints)** | Stack Overflow, GitHub issues or discussions, forums, personal blogs | Hypotheses and debugging hints ONLY; never rely on Tier 3 alone for contracts, formulas, security claims, or model routing (`validate` rejects `must` requirements or `done` tasks with only unverified Tier 3 sources until `--verified-by` attaches Tier 1 or a passing probe log) |
-| **Disallowed** | Content farms, unattributed reposts, blocked domains (`init --blocked-domains`), unverified links, raw memory stated as external fact | Never cite; write `"cannot be confirmed"` and open an `assumption` issue via `add-issue` |
+| **Tier 1** | Official docs, RFCs, upstream source/tests, published papers (`DOI`/`arXiv`), CVE/NVD advisories, user specs | Sufficient with exact locator |
+| **Tier 2** | Official releases, maintainer posts, curated feeds (OpenRouter, LiteLLM, Epoch AI, Artificial Analysis) | Valid for trade-offs; verify APIs/constants via Tier 1 or probe |
+| **Tier 3** | Community posts, Stack Overflow, GitHub issues, forums, blogs | Hypotheses only; blocked for `done`/`must` until `--verified-by` attaches Tier 1 or passing probe log |
+| **Tier 4 (Blocked)** | Content farms, unattributed reposts, domains blocked via `init --blocked-domains`, unverified links, uncited memory | Never cite; write `"cannot be confirmed"` and open an `assumption` issue |
 
-## Block A: Mandatory Start
+## Block A: Setup and Scoping
 
-Block A runs on every invocation, including `[skip-interview]`. Follow [setup-models-and-env.md](./references/setup-models-and-env.md):
+Runs on every invocation, including `[skip-interview]`. Follow [setup-models-and-env.md](./references/setup-models-and-env.md):
 
-1. **Check prompt:** If empty after `/swarm-teamwork`, ask what task to run and stop. Note `[skip-interview]`, paths, specs, or requested models.
-2. **Check `schema_version` 2 and hooks:** Run `pm_track.py check-schema` on `model-catalog.json` (plus `schedule.json` and `--artifact-dir` when resuming); rewrite conflicts cleanly to `schema_version` 2 until exit `0`. Run `pm_track.py verify-hooks --use-cache` so shell probes confirm `hooks.json` denies blocked payloads and `hook-errors.log` is empty before spawning workers. Cache passes persist for 24 hours keyed by `hooks.json`, `swarm_guard.py`, `storage.py`, `PATH`, `CONDA_PREFIX`, and resolved Python binaries, and rerun automatically whenever files, shell Python binaries, or `hook-errors.log` change.
-3. **Sync and confirm models:** In `coordinator`, call `swarm{action:"models", all:true}` and `sync-models`, then confirm models, effort tiers, and cost preference via `ask_question` (skip only if exact models for every role were named upfront).
-4. **Inspect repo and Python without edits:** Check layout, build tools, `git status`, and Python setups without installing runtimes. For broad scans or multiple model lookups, spawn a short Block A `explorer` on a low cost model after confirmation, read `<artifact_dir>/tmp/`, and kill it.
+1. **Startup checks**: If empty after `/swarm-teamwork`, ask for the task and stop. Run `check-schema` on `model-catalog.json` (plus `schedule.json` and `--artifact-dir` when resuming), rewrite `schema_version` 1 or 2 files to `schema_version` 3, and run `verify-hooks --use-cache` (runtime unregistered-spawn checks activate once `schedule.json` exists, after `init` or when resuming an existing project).
+2. **Models and environment**: Call `swarm{action:"models", all:true}`, run `sync-models`, inspect the repo and Python setup read-only (spawning a short `explorer` if needed), and confirm models and cost preference via `ask_question`.
+3. **Intent scoping**: Skip questions only with `[skip-interview]`. Separate problem from suggested steps, flag conflicting premises first, and probe gray areas with **diverging concrete examples** plus `wont` exclusions. For ambiguous or multi-part drafts, spawn a read-only Block A `critic` before Checkpoint 1 to challenge draft `REQUEST.md`. On a new project, optional Block A `explorer` (Step 2) and `critic` (Step 3) run before `init` creates `schedule.json` and must be killed before Checkpoint 1; when resuming (`schedule.json` already exists in Step 1) or anytime after `init`, register every worker (including `explorer` or `critic`) via `add-worker` before calling `swarm{action:"add"}` and record `kill-worker` when killing them.
+4. **Two-stage core goal and Checkpoint 1**: Run `init` (WIP defaults `--wip-author 3` and `--wip-review 2`; `0` disables numeric limits) and `add-req` (`must`, `optional`, `wont`), plus optional `add-milestone --user-check` for an `M0` sample milestone when intent depends on live output. Present core goal, `must`/`optional`/`wont`, concrete examples, integrity mode, stage outline, and routing table, then pause at **Checkpoint 1**. Integrity modes: `development` (unit fixtures/mocks allowed for isolated unit tests, never for integration/verification proof or fabricated outputs), `demo` (end-to-end runnable flows with real components and zero mocked core behavior), `benchmark` (real measured workloads on target inputs with exact commands, raw metrics, and zero synthetic/stubbed numbers). At Checkpoint 1, run `lock-request`: with an unconfirmed `--user-check` milestone it locks `REQUEST.md` provisionally until `confirm-intent --milestone M0 --note <text>` promotes it to permanent locked status; otherwise `lock-request` locks permanently immediately. Either permanent lock snapshots `baseline_must` (the locked baseline set of `must` requirement IDs).
 
-## Block B: Iterative Engineering State Loop
+## Block B: Iterative Waves
 
-Scoping, prototypes, stubs, coding with tests, review, and replanning form one loop. Delegate wave mechanics to [lead-guide.md](./references/lead-guide.md).
+Follow [lead-guide.md](./references/lead-guide.md) while `coordinator` owns project boundaries:
 
-### B1. Early Intent Calibration and Scoping
+1. **Plan and spawn**: Apply plans atomically with `apply-plan`, register every worker before `swarm{action:"add"}` (never `fork`), call `swarm{action:"title"}`, add `monitor` if `swarm_monitor` is available, print the exact `open_board` markdown link returned by `swarm{action:"add"}` or `swarm{action:"status"}` on its own line in your user reply, and call `swarm_wait`. For blind visual, UX, or rubric review without source/history bias, run `prepare-isolated-review` and spawn `isolated-reviewer`. For external documents, reports, guides, figures, or tables, attach [technical-writing-guide.md](./references/technical-writing-guide.md), state external reader boundaries, scrub code identifiers, CSV headers, and informal shorthand from briefs, and require a fresh read-only cold review (`verifier` or `isolated-reviewer` reading ONLY the deliverable or `<artifact_dir>/isolated/<task-id>/`, brief, [technical-writing-guide.md](./references/technical-writing-guide.md), and its role guide, with no source code, raw logs, or prior history) before completion.
+2. **Requirement changes**: A permanently locked core goal is immutable; start a new project directory if it changes. Only `coordinator` runs `update-req`. Impact follows the dependency graph: 0 verified tasks impacted applies with `--reason`; 1 or more requires `--confirm-rework` plus `--reopen-affected` (or `--keep-done` when lowering `must` to `optional` without changing title). Dropping/demoting all `baseline_must` items is rejected in code.
+3. **Architecture challenge**: When `needs_arch_challenge` fires, spawn a fresh read-only `challenger` (never `PLAN.md`, `DECISIONS.md`, `PROGRESS.md`, `archive/`) and record `resolve-challenge`.
+4. **Cleanup and quotas**: Run `check-code --diagnose` and `gc` between waves; handle quota limits via `check-quota` and `vendor-cooldown`.
 
-Skip interactive questions only when `[skip-interview]` is set. Check full conversation history and the target codebase first so you never ask what code already shows.
+## Block C: Final Audit and Close (Checkpoint 2)
 
-1. **Separate problem from steps:** Separate the user's underlying problem from suggested implementation steps, flagging conflicting premises first.
-2. **Calibrate intent before engineering config:** Do not ask environment, mirror, or process shape questions while intent is unclear. Ask one focused question at a time via `ask_question` (`(Recommended)` first, plus escape option). Probe gray areas with concrete input and output or behavior examples where two interpretations differ, plus explicit exclusions (what the system is NOT, recorded as `wont`).
-3. **Cold intent critique:** On large or broad requests, spawn a short `critic` without write access given ONLY the user's raw words, `CODEBASE_MAP.md`, draft `REQUEST.md`, and [verifier-guide.md](./references/verifier-guide.md) (Cold Intent Critic checklist) to list competing interpretations, check whether implementation steps leaked into the one sentence core goal, and flag untestable adjectives lacking observable checks.
-4. **Confirm intent before wave tables:** Confirm a short plain intent summary (one sentence core goal, `must` observable checks, `wont` exclusions, concrete examples) before drafting wave tables. When intent depends on seeing real output (UI, prose style, API ergonomics, exploratory behavior), mark the thin initial sample milestone `add-milestone --id M0 ... --user-check`: `pm_track.py` blocks closing `M0` and starting later milestones until the user reviews `M0` output and `coordinator` runs `confirm-intent --milestone M0 --note <text>`.
-5. **Engineering setup:** Once intent is clear, confirm workspace, Python setup, conditional `loc=CN` mirror, integrity mode (`development|demo|benchmark`), blocked domains, and initial process shape.
-
-### B2. Initial Stage Outline, Lightweight Mode, and Checkpoint 1
-
-1. **Choose artifact mode:**
-   - **Lightweight Single Wave Mode:** Applies ONLY when `--depth 1`, `1` milestone, `<= 2` active tasks, and the project does not package a plugin, compiler, or developer tool. Keep ONLY a concise `REQUEST.md` (`<= 25` lines covering core goal, `must`/`wont` items, and interface notes), `schedule.json` (created via `apply-plan`), and worker briefs. Skip `CODEBASE_MAP.md`, `PLAN.md`, `CONTRACTS.md`, `DECISIONS.md`, and a separate Block C `final-auditor`.
-   - **Full Mode:** Required whenever `--depth >= 2`, milestones `>= 2`, active tasks `>= 3`, or packaging a plugin, compiler, or developer tool. Write `REQUEST.md`, `CODEBASE_MAP.md` (`<= 120` lines), and `PLAN.md` in `<artifact_dir>/` (plus `DECISIONS.md` for multiple waves or major trade offs). Refine `CONTRACTS.md` or `contracts/<area>.md` via prototypes or compilable stubs before parallel coding.
-2. **Initialize state atomically:** Prefer `pm_track.py apply-plan --plan-json <artifact_dir>/tmp/init-plan.json --render-out <artifact_dir>/PROGRESS.md` to initialize `schedule.json`, sources, milestones, requirements, workers, tasks, and optional `lock_request` in one atomic transaction instead of running 10 or more separate CLI calls. You may also run `init` (default `--profile adaptive`, optional `--ssh-host`, `--repo-dir`, `--blocked-domains`, code rules), register active milestones and initial tasks, and run `validate` and `render`.
-3. Present links, one sentence core goal, `must`/`wont` items, integrity mode, stage outline, and the `Role / Worker | Tier | Ownership | Workspace | Proposed Model | Fallback Model` table. Pause at **Checkpoint 1**.
-
-### B3. Anchor Lock, Drift Controls, and Execution
-
-1. **Two stage `M0 --user-check` anchor at Checkpoint 1 approval:** Register `must`/`should`/`could`/`wont` requirements via `apply-plan` or `add-req`, then lock the one sentence core goal and `REQUEST.md` SHA-256 via `lock-request --goal <text> --request-file <artifact_dir>/REQUEST.md` (or `apply-plan` `lock_request`, writing an external mirror under `<guards_dir>/anchors/`).
-   - When an unconfirmed `--user-check` sample milestone exists at Checkpoint 1, `lock-request` locks `REQUEST.md` in `provisional` status. Lower workers still cannot edit `REQUEST.md`, while `coordinator` may refine `--goal` during `M0` via `lock-request --reason <text>` or `confirm-intent --milestone M0 --note <text> --goal <final-goal> [--reason <text>]`.
-   - Confirming the last `--user-check` milestone via `confirm-intent` automatically promotes the anchor to permanent locked status and snapshots all active `must` requirements as `baseline_must`. When no `--user-check` milestone exists, `lock-request` locks permanently at Checkpoint 1 and snapshots `baseline_must` immediately.
-2. **Requirement change levels and cumulative drift control:**
-   - **Level 0 (Core One Sentence Goal):** Once permanently locked, the core goal is immutable in code (no `--force`). If the user asks to change it later, refuse to mutate the anchor; close or archive this project and start a new directory.
-   - **Detailed Requirements (`REQ-*`):** Modified ONLY by `coordinator` via `update-req`, graded automatically by task graph rework cost: `low` (0 `done`/`in_review` tasks affected) succeeds with `--reason`; `medium` (bounded verified rework) prints the rework cost breakdown and requires user confirmation plus `--confirm-cost medium --reopen-affected` (or `--keep-done` only when relaxing to `dropped` or `should`/`could` without changing title or moving to `wont`); `high` (`>= 2` closed milestones or `> 50%` completed load when `total_done_load >= 4`) is blocked by default recommending finishing current scope or opening a new project unless the user approves `--confirm-cost high`.
-   - **Baseline `must` binding:** `update-req` escalates to `high` cost if a change erodes half or more of `baseline_must` requirements or pushes cumulative rework load past `50%` of `peak_done_load` (when `peak_done_load >= 4`). Dropping or demoting 100% of `baseline_must` requirements is rejected in code with no override; open a new project artifact directory instead.
-   - **Hook scoping and worker rules:** All lower workers, including wave leads (`program-lead`, `orch-m{N}`, `lead-<area>`), are blocked by `swarm_guard.py` from editing `REQUEST.md`, accessing `<guards_dir>` (`runtime-guards.json`, `anchors/`, `hook-errors.log`), or running `lock-request`, `add-req`, `update-req`, or `confirm-intent`. `swarm_guard.py` scopes worker guards, `swarm add` registration checks, and pause windows to the matching conversation and project schedule while keeping vendor quota cooldowns global across conversations.
-3. **Start and spawn:** Call `swarm{action:"title", title:"<short title>"}`. Add `monitor` ONLY if `swarm_monitor` is available:
-   ```text
-   swarm{action:"add", name:"monitor",
-         brief:"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Post only to break a stall."}
-   ```
-   Write briefs in `<artifact_dir>/briefs/`, register every worker via `apply-plan` or `add-worker` BEFORE `swarm add` (`swarm_guard.py` blocks unregistered workers and `fork`), spawn the initial tier (`1 tier`: leaves; `2 tiers`: `orch-m{N}`; `3 tiers`: `program-lead`), run `render`, print `open_board` on its own line (if returned), and call `swarm_wait{since:<last_seen_seq>}`. Pause only for `--user-check` review, requirement escalations, external contracts, or vendor cooldowns.
-
-## Block C: Convergence Audit and Delivery (Checkpoint 2)
-
-1. Confirm active milestones are integrated and milestone workers are killed bottom up. Run `gc` (`--seq`, `--repo-dir`), `check-code`, and `pm_track.py validate --check-completion` (locked core goal, external anchor match, confirmed `--user-check` milestones, and `>= 1` `done` task per active `must` requirement).
-2. In **Lightweight Single Wave Mode**, skip spawning a separate `final-auditor`; rely on the independent leaf `verifier` checking both code or tests and `REQUEST.md`, then proceed directly to step 4 after `validate --check-completion` passes. In **Full Mode**, register `final-auditor` via `add-worker` and spawn fresh (`workspace: "inherit"`, never `fork`) with ONLY [verifier-guide.md](./references/verifier-guide.md) (Sec 4) and its read list.
-3. Fix local defects in Block C and audit again. For structural, contract, or requirement flaws, reopen Block B for a refinement wave, then audit again.
-4. Kill remaining workers bottom up (keep `monitor` unless asked). Run `gc --archive-closed-milestones` (`--seq`, `--repo-dir`), `model-stats --catalog ~/.gemini/config/swarm-teamwork/model-catalog.json`, `validate --check-completion`, and `render`.
-5. Post one unaddressed `[done] <concise verified outcome>`. Deliver **Checkpoint 2** with links, modified files, audit commands, exit codes, log paths, model switches, cooldowns, caveats, and `open_board`.
+1. Confirm milestones are integrated, kill milestone workers bottom up, and record `kill-worker`. Run `validate --check-completion` and `check-code --diagnose`.
+2. Skip `final-auditor` on 1-task projects. On multi-task projects (`>= 2` active or completed tasks, excluding cancelled or replaced tasks), spawn a fresh read-only `final-auditor` (`workspace: "inherit"`, never `fork`) with [verifier-guide.md](./references/verifier-guide.md). For standalone external docs, reports, guides, figures, or tables, confirm a fresh read-only cold review (`verifier` or `isolated-reviewer` reading ONLY the deliverable or `<artifact_dir>/isolated/<task-id>/`, brief, [technical-writing-guide.md](./references/technical-writing-guide.md), and its role guide, with no source code, raw logs, or prior history) passed. Fix local defects in Block C or reopen Block B for structural flaws.
+3. Kill remaining workers bottom up and record `kill-worker`, then run `gc --archive-closed-milestones`, `model-stats`, `handoff`, `validate --check-completion`, and `render`.
+4. Post one unaddressed `[done]` summary and deliver **Checkpoint 2** with artifact links, modified files, commands, exit codes, log paths, caveats, and `open_board`.

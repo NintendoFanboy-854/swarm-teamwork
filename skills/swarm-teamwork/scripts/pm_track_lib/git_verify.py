@@ -18,10 +18,10 @@ from typing import Any
 
 from .code_checks import resolve_code_check_config, run_code_structure_check
 from .storage import (
-    _remove_worker_isolated_sessions, append_replan_log, atomic_write_text, file_lock,
-    get_progress_renderer, is_milestone_dropped, is_task_inactive, load_schedule, normalize_path,
-    path_matches_scope, record_seq_snapshot, run_git_cmd, sanitize_filename_part, save_schedule,
-    sync_runtime_guards, utc_now,
+    VALID_PROBE_KINDS, _remove_worker_isolated_sessions, append_replan_log, atomic_write_text,
+    emit_jit_hints, file_lock, get_progress_renderer, is_milestone_dropped, is_task_inactive,
+    load_schedule, normalize_path, path_matches_scope, record_seq_snapshot, run_git_cmd,
+    sanitize_filename_part, save_schedule, sync_runtime_guards, utc_now,
 )
 from .validation import check_anchor_mirror, check_task_done_requirements, evaluate_metrics, parse_metrics_input
 
@@ -30,6 +30,37 @@ _GIT_C_ESCAPES: dict[int, int] = {
     ord("a"): 0x07, ord("b"): 0x08, ord("t"): 0x09, ord("n"): 0x0A,
     ord("v"): 0x0B, ord("f"): 0x0C, ord("r"): 0x0D, ord('"'): 0x22, ord("\\"): 0x5C,
 }
+_VACUOUS_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bran\s+0\s+tests?\b", re.IGNORECASE),
+    re.compile(r"\bcollected\s+0\s+items?\b", re.IGNORECASE),
+    re.compile(r"\b0\s+passed\b", re.IGNORECASE),
+    re.compile(r"\bno\s+tests?\s+ran\b", re.IGNORECASE),
+    re.compile(r"\b0\s+test\s+cases?\b", re.IGNORECASE),
+)
+_POSITIVE_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bran\s+[1-9]\d*\s+tests?\b", re.IGNORECASE),
+    re.compile(r"\b[1-9]\d*\s+passed\b", re.IGNORECASE),
+    re.compile(r"\b[1-9]\d*\s+test\s+cases?\s+(?:passed|executed|ran)\b", re.IGNORECASE),
+    re.compile(r"\bpassed\s*[:=]\s*[1-9]\d*\b", re.IGNORECASE),
+)
+
+
+def detect_vacuous_probe_output(log_text: str) -> str | None:
+    """Return matched vacuous zero-test pattern if no positive executed test count overrides it."""
+    if not log_text:
+        return None
+    matched_vacuous: str | None = None
+    for pat in _VACUOUS_PROBE_PATTERNS:
+        m = pat.search(log_text)
+        if m is not None:
+            matched_vacuous = m.group(0)
+            break
+    if matched_vacuous is None:
+        return None
+    for pos_pat in _POSITIVE_PROBE_PATTERNS:
+        if pos_pat.search(log_text) is not None:
+            return None
+    return matched_vacuous
 
 
 def _err(msg: str) -> int:
@@ -274,9 +305,11 @@ def _check_merge_queue_base(
 def _apply_optional_verify_fields(
     record: dict[str, Any], *, tested_base: str | None = None, timed_out: bool = False,
     file_passed: bool | None = None, code_check_passed: bool | None = None,
-    metric_passed: bool | None = None, parsed_metrics: dict[str, float] | None = None, repro_fail: bool = False,
+    metric_passed: bool | None = None, parsed_metrics: dict[str, float] | None = None,
+    repro_fail: bool = False, adversarial: bool = False, probe_kind: str | None = None,
+    vacuous_probe_rejected: bool = False,
 ) -> None:
-    """Attach optional check flags and git base metadata to a verification record."""
+    """Attach optional check flags, adversarial metadata, and git base to a verification record."""
     if tested_base:
         record["tested_base_commit"] = tested_base
     if timed_out:
@@ -286,9 +319,16 @@ def _apply_optional_verify_fields(
     if code_check_passed is not None:
         record["code_check_passed"] = code_check_passed
     if metric_passed is not None:
-        record["metric_check_passed"], record["metrics"] = metric_passed, parsed_metrics
+        record["metric_check_passed"] = metric_passed
+        record["metrics"] = parsed_metrics
     if repro_fail:
         record["repro_fail"] = True
+    if adversarial:
+        record["adversarial"] = True
+    if probe_kind:
+        record["probe_kind"] = probe_kind
+    if vacuous_probe_rejected:
+        record["vacuous_probe_rejected"] = True
 
 
 def _resolve_repo_and_ssh(
@@ -486,9 +526,13 @@ def _run_optional_checks(
         ignore_paths = [state_path, state_path.parent / f"{state_path.name}.lock"]
         if log_dir is not None:
             ignore_paths.append(log_dir)
+        code_rules = data.get("code_rules") if isinstance(data.get("code_rules"), dict) else {}
+        repo_base = code_rules.get("repo_baseline") if isinstance(code_rules.get("repo_baseline"), dict) else {}
+        known_dups = repo_base.get("duplicate_hashes") if isinstance(repo_base.get("duplicate_hashes"), list) else None
         code_check_passed, c_report, _, _ = run_code_structure_check(
             eff_repo, max_source_lines=max_src, max_test_lines=max_tst,
-            layer_order=layer_order, baseline=baseline, ssh_host=eff_ssh, ignore_paths=ignore_paths,
+            layer_order=layer_order, baseline=baseline, ssh_host=eff_ssh,
+            ignore_paths=ignore_paths, known_duplicate_hashes=known_dups,
         )
         reports.append(c_report)
 
@@ -499,6 +543,7 @@ def _build_verify_log_record(
     *, verify_log_raw: str, task: dict[str, Any], data: dict[str, Any], state_path: Path,
     label: str, cmd_override: str | None, check_files: bool, check_code: bool,
     args: argparse.Namespace, cwd: str | None, log_dir: Path | None,
+    adversarial: bool = False, probe_kind: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Validate an existing verification log file and build a verification record."""
     verify_log_path = Path(verify_log_raw)
@@ -538,8 +583,25 @@ def _build_verify_log_record(
         metric_passed, _, m_report = evaluate_metrics(parsed_metrics, data.get("metrics", {}))
         reports.append(m_report)
 
-    exit_code = 1 if (file_passed is False or code_check_passed is False or metric_passed is False) else 0
-    cmd_text = str(cmd_override).strip() if cmd_override and str(cmd_override).strip() else f"[verified-log] {verify_log_path.name}"
+    vacuous_rejected = False
+    if adversarial:
+        vac_match = detect_vacuous_probe_output(raw_bytes.decode("utf-8", errors="replace"))
+        if vac_match is not None:
+            vacuous_rejected = True
+            reports.append(
+                f"Adversarial probe cannot pass with zero executed cases (matched '{vac_match}')."
+            )
+
+    exit_code = (
+        1
+        if (file_passed is False or code_check_passed is False or metric_passed is False or vacuous_rejected)
+        else 0
+    )
+    cmd_text = (
+        str(cmd_override).strip()
+        if cmd_override and str(cmd_override).strip()
+        else f"[verified-log] {verify_log_path.name}"
+    )
     record: dict[str, Any] = {
         "label": label, "cmd": cmd_text, "exit_code": int(exit_code),
         "log_path": verify_log_path.as_posix(), "log_sha256": hashlib.sha256(raw_bytes).hexdigest(),
@@ -550,6 +612,8 @@ def _build_verify_log_record(
         file_passed=file_passed, code_check_passed=code_check_passed,
         metric_passed=metric_passed, parsed_metrics=parsed_metrics,
         repro_fail=bool(getattr(args, "repro_fail", False)),
+        adversarial=adversarial, probe_kind=probe_kind,
+        vacuous_probe_rejected=vacuous_rejected,
     )
     _attach_verify_metadata(record, data, task)
     return record, ("\n".join(r for r in reports if r) or None), None
@@ -597,6 +661,17 @@ def _run_shell_with_timeout(cmd_arg: str, cwd: str | None, timeout_val: float) -
         return combined + note.encode("utf-8"), 124, True
 
 
+def _trigger_reopen_challenge_if_needed(
+    data: dict[str, Any], task: dict[str, Any], task_id: str, detail: str, reason: str
+) -> bool:
+    """Set needs_arch_challenge when a previously reopened task fails verification or review."""
+    if int(task.get("reopen_count", 0)) < 1:
+        return False
+    task["needs_arch_challenge"] = True
+    append_replan_log(data, "arch-challenge-triggered", task_id, detail, reason)
+    return True
+
+
 def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
     timeout_val = float(getattr(args, "timeout", 300.0))
     if timeout_val < 0:
@@ -608,6 +683,12 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
     check_code_flag = bool(getattr(args, "check_code", False))
     metrics_arg = getattr(args, "metrics", None)
     repro_fail_flag = bool(getattr(args, "repro_fail", False))
+    raw_probe_kind = getattr(args, "probe_kind", None)
+    probe_kind = str(raw_probe_kind).strip().lower() if raw_probe_kind and str(raw_probe_kind).strip() else None
+    if probe_kind is not None and probe_kind not in VALID_PROBE_KINDS:
+        return _err(f"Invalid --probe-kind '{probe_kind}'.")
+    adversarial_flag = bool(getattr(args, "adversarial", False)) or (probe_kind is not None)
+
     if not cmd_arg and not verify_log_arg and not check_files_flag and not check_code_flag and not metrics_arg:
         return _err("run-verify requires at least one of --cmd, --verify-log, --check-files, --check-code, or --metrics.")
 
@@ -637,11 +718,20 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
                 verify_log_raw=str(verify_log_arg), task=task, data=data, state_path=state_path,
                 label=args.label, cmd_override=cmd_arg, check_files=check_files_flag,
                 check_code=check_code_flag, args=args, cwd=cwd, log_dir=log_dir,
+                adversarial=adversarial_flag, probe_kind=probe_kind,
             )
             if err_msg is not None or record is None:
                 return _err(err_msg or "Verification log check failed.")
             task.setdefault("verifications", []).append(record)
             task["updated_at"] = record["timestamp"]
+            if int(record.get("exit_code", 0)) != 0 and not repro_fail_flag:
+                _trigger_reopen_challenge_if_needed(
+                    data,
+                    task,
+                    args.task,
+                    f"reopen_count={task.get('reopen_count', 0)}; verify_exit={record['exit_code']}",
+                    "reopened task failed verification",
+                )
             save_schedule(state_path, data)
         if check_report and record.get("exit_code", 0) != 0:
             print(check_report, file=sys.stderr)
@@ -666,7 +756,24 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
     if parsed_metrics is not None:
         metric_passed, _, m_report = evaluate_metrics(parsed_metrics, data_snapshot.get("metrics", {}))
         reports.append(m_report)
-    if (file_passed is False or code_check_passed is False or metric_passed is False) and exit_code == 0:
+
+    vacuous_rejected = False
+    vacuous_msg: str | None = None
+    if adversarial_flag:
+        vac_match = detect_vacuous_probe_output(raw_output.decode("utf-8", errors="replace"))
+        if vac_match is not None:
+            vacuous_rejected = True
+            vacuous_msg = (
+                f"Adversarial probe cannot pass with zero executed cases (matched '{vac_match}')."
+            )
+            reports.append(vacuous_msg)
+
+    if (
+        file_passed is False
+        or code_check_passed is False
+        or metric_passed is False
+        or vacuous_rejected
+    ) and exit_code == 0:
         exit_code = 1
     if reports:
         raw_output += (("\n" if cmd_arg else "") + "\n".join(reports) + "\n").encode("utf-8")
@@ -675,7 +782,15 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         log_file = _allocate_verify_log_file(log_dir, args.task, args.label)
     log_file.write_bytes(raw_output)
 
-    tags = [t for t, f in (("--check-files", check_files_flag), ("--check-code", check_code_flag), ("--metrics", parsed_metrics is not None)) if f]
+    tags = [
+        t
+        for t, f in (
+            ("--check-files", check_files_flag),
+            ("--check-code", check_code_flag),
+            ("--metrics", parsed_metrics is not None),
+        )
+        if f
+    ]
     now = utc_now()
     record = {
         "label": args.label, "cmd": cmd_arg if cmd_arg else f"[pm_track {' '.join(tags)}]",
@@ -687,6 +802,8 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         record, tested_base=_detect_tested_base(args, data_snapshot, cwd=cwd),
         timed_out=timed_out, file_passed=file_passed, code_check_passed=code_check_passed,
         metric_passed=metric_passed, parsed_metrics=parsed_metrics, repro_fail=repro_fail_flag,
+        adversarial=adversarial_flag, probe_kind=probe_kind,
+        vacuous_probe_rejected=vacuous_rejected,
     )
 
     with file_lock(state_path):
@@ -697,8 +814,18 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         _attach_verify_metadata(record, data, task)
         task.setdefault("verifications", []).append(record)
         task["updated_at"] = now
+        if int(exit_code) != 0 and not repro_fail_flag:
+            _trigger_reopen_challenge_if_needed(
+                data,
+                task,
+                args.task,
+                f"reopen_count={task.get('reopen_count', 0)}; verify_exit={exit_code}",
+                "reopened task failed verification",
+            )
         save_schedule(state_path, data)
 
+    if vacuous_msg:
+        print(f"Error: {vacuous_msg}", file=sys.stderr)
     print(json.dumps({"task": args.task, **record}, indent=2))
     return int(exit_code)
 
@@ -731,12 +858,32 @@ def cmd_record_review(args: argparse.Namespace, state_path: Path) -> int:
         task["rejection_rounds"] = int(task.get("rejection_rounds", 0)) + 1 if args.result == "fail" else 0
         task["updated_at"] = now
         rej = int(task["rejection_rounds"])
+        if args.result == "fail":
+            if rej >= 2:
+                task["needs_arch_challenge"] = True
+                append_replan_log(
+                    data,
+                    "arch-challenge-triggered",
+                    args.task,
+                    f"rejection_rounds={rej}",
+                    "consecutive review rejections reached 2",
+                )
+            else:
+                _trigger_reopen_challenge_if_needed(
+                    data,
+                    task,
+                    args.task,
+                    f"reopen_count={task.get('reopen_count', 0)}; review_round={round_num}",
+                    "reopened task failed review",
+                )
+        needs_challenge = bool(task.get("needs_arch_challenge", False))
         save_schedule(state_path, data)
 
     loop_breaker = rej >= 3
     print(json.dumps({
         "task": args.task, "reviewer": reviewer, "result": args.result, "round": int(round_num),
         "consecutive_rejection_rounds": rej, "loop_breaker_triggered": loop_breaker,
+        "needs_arch_challenge": needs_challenge,
     }, indent=2))
     if loop_breaker:
         print(
@@ -744,6 +891,7 @@ def cmd_record_review(args: argparse.Namespace, state_path: Path) -> int:
             "Stop the author-reviewer loop and diagnose root cause before retrying.",
             file=sys.stderr,
         )
+    emit_jit_hints(data, context="record-review", stream=sys.stderr)
     return 0
 
 
@@ -812,6 +960,14 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
     if skip_file_check and not skip_reason:
         return _err("--skip-file-check requires a non-empty --reason.")
 
+    probe_log_arg = getattr(args, "probe_log", None)
+    raw_probe_kind = getattr(args, "probe_kind", None)
+    probe_kind = str(raw_probe_kind).strip().lower() if raw_probe_kind and str(raw_probe_kind).strip() else None
+    if probe_kind is not None and not probe_log_arg:
+        return _err("--probe-kind requires --probe-log on complete-task.")
+    if probe_kind is not None and probe_kind not in VALID_PROBE_KINDS:
+        return _err(f"Invalid --probe-kind '{probe_kind}'.")
+
     worker_killed, worker_kill_skipped_reason = False, None
 
     with file_lock(state_path):
@@ -829,6 +985,13 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
         task = tasks[args.id]
         if is_task_inactive(task):
             return _err(f"Cannot complete inactive task '{args.id}' (status '{task.get('status')}').")
+
+        if task.get("needs_arch_challenge") is True:
+            return _err(
+                f"Task '{args.id}' requires an architecture challenge review before completion. "
+                f"Spawn a fresh read-only challenger and run 'pm_track.py resolve-challenge --task {args.id} "
+                "--challenger <worker> --decision <replan|continue> --reason <text>'."
+            )
 
         owner_name = str(task.get("owner_worker", "")).strip()
         if reviewer == owner_name:
@@ -849,6 +1012,19 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
             and not _has_relevant_file_check_pass(task)
         )
         eff_check_files = check_files_flag or auto_check_files
+
+        if probe_log_arg:
+            p_record, p_report, p_err = _build_verify_log_record(
+                verify_log_raw=str(probe_log_arg), task=task, data=data, state_path=state_path,
+                label="adversarial-probe", cmd_override=f"[probe-log] {Path(str(probe_log_arg)).name}",
+                check_files=False, check_code=False, args=args, cwd=None, log_dir=None,
+                adversarial=True, probe_kind=probe_kind,
+            )
+            if p_err is not None or p_record is None:
+                return _err(p_err or "Adversarial probe log check failed.")
+            if p_record.get("exit_code", 0) != 0:
+                return _err(p_report or "Adversarial probe cannot pass with zero executed cases.")
+            task.setdefault("verifications", []).append(p_record)
 
         if verify_log_arg:
             v_record, check_report, err_msg = _build_verify_log_record(
@@ -883,7 +1059,7 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
                     latest_pass["code_check_passed"] = True
 
         metrics_arg = getattr(args, "metrics", None)
-        if metrics_arg and not verify_log_arg:
+        if metrics_arg and not verify_log_arg and not probe_log_arg:
             try:
                 parsed_metrics = parse_metrics_input(str(metrics_arg))
             except ValueError as exc:
@@ -960,4 +1136,5 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
         "worker_killed": worker_killed, "worker_kill_skipped_reason": worker_kill_skipped_reason,
         "seq": args.seq, "rendered_to": Path(args.render_out).as_posix() if args.render_out else None,
     }, indent=2))
+    emit_jit_hints(data, context="complete-task", stream=sys.stderr)
     return 0

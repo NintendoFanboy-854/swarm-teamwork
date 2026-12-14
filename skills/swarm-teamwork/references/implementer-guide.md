@@ -1,46 +1,35 @@
-# Implementer Guide
+# Implementer Guide (v0.8.0)
 
-Read this guide for `implementer`, `fixer`, or `test-author` roles. Read ONLY your task brief, `CODEBASE_MAP.md`, and `CONTRACTS.md` or `contracts/<area>.md` (never `DECISIONS.md`, prior audits, or `archive/`).
+Read for `implementer`, `fixer`, or `test-author`. Stay within your task and explicit read/write boundaries.
 
-## 1. Evidence, External Sources, and Direct Reporting
+## 1. Read Allowlist, Ownership, and Evidence
 
-- Cite exact commands, exit codes, and log paths, and run math or data checks in code.
-- Treat Stack Overflow, GitHub issues or discussions, forum posts, and personal blogs (Tier 3) as hypotheses only. Verify any external API signature, flag, or numerical constant against Tier 1 official docs or source code or a local executable probe test before writing code or citing it.
-- Write `"cannot be confirmed"` when valid evidence is missing, and use plain wording with zero exclamation marks.
+- **Read allowlist**: Read ONLY your brief (`<artifact_dir>/briefs/<task-id>.md`, or `<artifact_dir>/briefs/<worker-name>.md` or `<artifact_dir>/briefs/<task-id>-fixer.md` for `fixer`), the active task's current review (`<artifact_dir>/reviews/<task-id>-r<round>.md`), `CODEBASE_MAP.md`, `CONTRACTS.md` (or `contracts/<area>.md`), repo files, plus [technical-writing-guide.md](./technical-writing-guide.md) when attached. Never read `DECISIONS.md`, other tasks' or prior-wave reviews, or `archive/`.
+- **Ownership**: Edit ONLY repo paths matching `files` in your brief and `<artifact_dir>/{patches,logs,tmp/<your-worker-name>}/`. Never edit contracts, shared tracking files, or files outside `files`. Never spawn workers or run mutating tracker commands.
+- **Integrity and stance**: `implementer`/`fixer` never edit acceptance tests outside `files`; `test-author` edits only assigned test paths. Follow your brief's integrity mode with zero fabricated outputs or weakened assertions: `development` (unit fixtures/mocks allowed for isolated unit tests, never for real integration/verification proof), `demo` (end-to-end runnable flows with real components and zero mocked core behavior), `benchmark` (real measured workloads on target inputs with exact commands, raw metrics, and zero synthetic/stubbed numbers). Follow priority order: (1) truth, tool-verified evidence, and logical validity before (2) brief requirements and (3) file/role isolation and plain peer style. Verify claims and community hints with tools, official docs, RFCs, upstream source/tests, published papers, or probes; never treat empirical trade-offs as pure a priori logic. Update cleanly on valid review evidence, or hold calm ground with repro logs when a critique rests on a false premise. State blockers plainly without flattery or exclamation marks, match degree words to observed evidence, cite commands, exit codes, and log paths, and write `"cannot be confirmed"` with missing evidence when unverified. Follow [technical-writing-guide.md](./technical-writing-guide.md) whenever attached for external docs, reports, figures, or tables.
 
-## 2. Scope, Hook Guards, and Mechanical `[blocked]` Triggers
+## 2. Subtractive Coding Discipline
 
-- Edit ONLY files matching `files` in `<artifact_dir>/briefs/<task-id>.md` (paths, directory prefixes, or globs). Never alter contracts, assumptions, protected docs (`schedule.json`, `PROGRESS.md`, `CONTRACTS.md`, `CODEBASE_MAP.md`, `DECISIONS.md`, `PLAN.md`, `REQUEST.md`, `HANDOFF.md`), or other files.
-- `swarm_guard.py` enforces leaf author boundaries via `PreToolUse` hooks scoped to the matching conversation and project schedule: it blocks `invoke_subagent`, `define_subagent`, `manage_subagents`, `run_workflow`, `swarm` (`add`, `kill`, `model`, `title`), mutating `pm_track.py` shell calls, `<guards_dir>` (`runtime-guards.json`, `anchors/`, `hook-errors.log`) access, reads of `DECISIONS.md` and `archive/`, writes to `REQUEST.md`, and writes outside assigned scopes and `<artifact_dir>/{patches,logs,tmp/<your-worker-name>}/`.
-- When `repo_dir` is bound, `complete-task` automatically runs Git file scope checks (`--check-files`), so `run_command` edits must also stay inside `files`.
-- `implementer` and `fixer` tasks never edit acceptance tests outside `files`; `test-author` edits only brief test paths and needs independent review.
-- Follow `REQUEST.md` integrity mode (`development`, `demo`, `benchmark`): no fabricated output, mocks, weakened assertions, or stubs.
+- Follow `CODEBASE_MAP.md` boundaries and declared import layers.
+- Delete dead code, unused helpers, commented-out blocks, and stray temp/bytecode files (run Python with `-B`).
+- Reuse shared helpers instead of copying code (`check-code` blocks new cross-file duplicate blocks and flags unreferenced symbols and conflict markers).
 
-Stop immediately and post `[blocked]` with raw logs to `@<lead>` ONLY on three mechanical triggers:
-1. A file, symbol, dependency, or signature in the brief or contract is missing or conflicts with the repo.
-2. Compilation or type checking requires editing a file outside assigned `files`.
-3. Two consecutive repair attempts under the brief's approach still fail compilation or baseline tests.
+## 3. When to Stop and Post `[blocked]`
 
-Never invent silent contract workarounds.
+Stop immediately and post `[blocked]` with raw log paths to `@<lead>` instead of patching around broken designs when:
 
-## 3. Code Structure and Clean Tree
+1. A brief assumption, interface signature, symbol, or dependency conflicts with the repo.
+2. Fixing compilation, types, or tests requires editing files outside `files`.
+3. A missing dependency or two consecutive failed repairs block progress under the brief's approach.
 
-- Match `CODEBASE_MAP.md` module boundaries, reuse shared helpers, follow bottom up import layers, and stay within repo line limits.
-- Leave zero dead code, commented out blocks, duplicate helpers, `.orig`/`.rej` files, or stray temporary or cache files (run Python with `-B`). Keep scratch files under `<artifact_dir>/tmp/<your-worker-name>/`.
-- Before committing, check `git status --short` and `git diff --name-only <base-ref>` against `files`, and remove stray files.
+## 4. Binary Patch Export and Board Receipt
 
-## 4. Portable Binary Patch Handoff
+Killing a `share`/`branch` workspace deletes it permanently. Export against the brief's `<base-ref>` SHA:
 
-Export portable files because `kill` deletes `share` and `branch` workspaces permanently:
-
-1. Run unit checks (for `--kind bugfix`, save the failing reproduction log first) and write output and exit codes to `<artifact_dir>/logs/<task-id>-unit.log`.
-2. In `share` or `branch`, commit locally and export `<artifact_dir>/patches/<task-id>.patch` via `git diff --binary <base-ref>..HEAD` (or `git format-patch --binary`).
-3. In `inherit` mode, verify allowlisted edits only and save `<artifact_dir>/logs/<task-id>-unit.log`.
-4. **Remote SSH:** Keep `<artifact_dir>` local while editing in a remote `git worktree`, copy `--binary` patches and logs back locally, and remove the remote worktree on merge.
-
-## 5. Short Board Reply Template
-
-Keep replies to 2 to 5 lines (`@mention`, `[done]` or `[blocked]`, paths, exit codes), then call `swarm_wait`:
+1. Run unit checks (for `bugfix`, save a failing repro log first) into `<artifact_dir>/logs/<task-id>-unit.log` with exit codes.
+2. Confirm `git status --short` and `git diff --name-only <base-ref>` stay inside `files` with zero stray files.
+3. In `share`/`branch`, commit locally and export `<artifact_dir>/patches/<task-id>.patch` via `git diff --binary <base-ref>..HEAD` (for remote SSH workspaces, copy patch and logs back locally).
+4. Post a 2 to 5 line receipt (`@mention`, `[done]`/`[blocked]`, artifact paths, exit codes; never list edited files in prose), then call `swarm_wait`:
 
 ```text
 @ver-auth [done] T-04
@@ -51,5 +40,5 @@ Checks: unit exit 0
 ```text
 @orch-m1 [blocked] T-04
 Artifacts: <artifact_dir>/logs/T-04-unit.log
-Checks: build exit 1 (missing symbol outside assigned files)
+Checks: build exit 1 (interface mismatch outside assigned files)
 ```

@@ -66,6 +66,8 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         (art / "briefs").mkdir(parents=True, exist_ok=True)
         (art / "reviews").mkdir(parents=True, exist_ok=True)
         (art / "briefs" / "T-01.md").write_text("Review rubric", encoding="utf-8")
+        (art / "briefs" / "crit-blind.md").write_text("Isolated reviewer rubric", encoding="utf-8")
+        (art / "briefs" / "other-worker.md").write_text("Other brief", encoding="utf-8")
 
         deliverables = self.root / "deliverables"
         deliverables.mkdir()
@@ -102,11 +104,21 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         self.assertIn("item_01.png", manifest_text)
         self.assertIn("item_02.csv", manifest_text)
 
+        tech_writing_guide = (SCRIPT_DIR.parent / "references" / "technical-writing-guide.md").resolve()
         self.assertTrue(verifier_guide.exists())
+        self.assertTrue(tech_writing_guide.exists())
         state_after_iso = self.load_state()
         self.assertIn("T-01", state_after_iso.get("isolated_reviews", {}))
         self.assertIn(
             verifier_guide.as_posix(),
+            state_after_iso["isolated_sessions"]["conv-blind-1"]["allowed_read_paths"],
+        )
+        self.assertIn(
+            tech_writing_guide.as_posix(),
+            state_after_iso["isolated_sessions"]["conv-blind-1"]["allowed_read_paths"],
+        )
+        self.assertIn(
+            (art / "briefs" / "crit-blind.md").resolve().as_posix(),
             state_after_iso["isolated_sessions"]["conv-blind-1"]["allowed_read_paths"],
         )
 
@@ -242,12 +254,28 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         )
         self.assertEqual(
             run_guard(
+                make_pre_tool_event("read_file", {"Path": str(art / "briefs" / "crit-blind.md")}, "conv-blind-1")
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event("read_file", {"Path": str(art / "briefs" / "other-worker.md")}, "conv-blind-1")
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            run_guard(
                 make_pre_tool_event("list_dir", {"DirectoryPath": str(art / "isolated" / "T-01")}, "conv-blind-1")
             )["decision"],
             "allow",
         )
         self.assertEqual(
             run_guard(make_pre_tool_event("read_file", {"Path": str(verifier_guide)}, "conv-blind-1"))["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(make_pre_tool_event("read_file", {"Path": str(tech_writing_guide)}, "conv-blind-1"))["decision"],
             "allow",
         )
         self.assertEqual(
@@ -348,6 +376,10 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             verifier_guide.as_posix(),
             self.load_state()["isolated_sessions"]["conv-iso2"]["allowed_read_paths"],
         )
+        self.assertIn(
+            tech_writing_guide.as_posix(),
+            self.load_state()["isolated_sessions"]["conv-iso2"]["allowed_read_paths"],
+        )
         self.assertEqual(self.run_cli("kill-worker", "--name", "crit-iso2")[0], 0)
         self.assertNotIn("conv-iso2", self.load_state().get("isolated_sessions", {}))
 
@@ -394,8 +426,14 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             self.assertEqual(c_stage1, 0, e_stage1)
             self.assertFalse(json.loads(out_stage1)["registered_session"])
             staged_map = self.load_state().get("isolated_reviews", {})
+            tech_writing_guide = (SCRIPT_DIR.parent / "references" / "technical-writing-guide.md").resolve()
             self.assertIn("T-01", staged_map)
             self.assertIn(verifier_guide.as_posix(), staged_map["T-01"]["allowed_read_paths"])
+            self.assertIn(tech_writing_guide.as_posix(), staged_map["T-01"]["allowed_read_paths"])
+            self.assertIn(
+                (art / "briefs" / "crit-staged.md").resolve().as_posix(),
+                staged_map["T-01"]["allowed_read_paths"],
+            )
 
             # Documented sequence: add-worker --isolated-review binds staged T-01 automatically
             c_add1, _, e_add1 = self.run_cli(
@@ -408,6 +446,11 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             sess1 = self.load_state()["isolated_sessions"]["conv-staged-1"]
             self.assertIn((art / "isolated" / "T-01").resolve().as_posix(), sess1["allowed_read_paths"])
             self.assertIn(verifier_guide.as_posix(), sess1["allowed_read_paths"])
+            self.assertIn(tech_writing_guide.as_posix(), sess1["allowed_read_paths"])
+            self.assertIn(
+                (art / "briefs" / "crit-staged.md").resolve().as_posix(),
+                sess1["allowed_read_paths"],
+            )
             self.assertIn((art / "reviews").resolve().as_posix(), sess1["allowed_write_paths"])
             self.assertIn((art / "tmp" / "crit-staged").resolve().as_posix(), sess1["allowed_write_paths"])
 
@@ -426,6 +469,10 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             sess2 = self.load_state()["isolated_sessions"]["conv-owned-2"]
             self.assertIn((art / "isolated" / "T-02").resolve().as_posix(), sess2["allowed_read_paths"])
             self.assertIn(verifier_guide.as_posix(), sess2["allowed_read_paths"])
+            self.assertIn(
+                (art / "briefs" / "crit-owned.md").resolve().as_posix(),
+                sess2["allowed_read_paths"],
+            )
 
             # 4. Existing isolated_sessions[conv_id] preserved and merged instead of overwritten with []
             c_pre, _, e_pre = self.run_cli(
@@ -446,16 +493,17 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             self.assertIn(verifier_guide.as_posix(), sess3["allowed_read_paths"])
             self.assertIn((art / "reviews").resolve().as_posix(), sess3["allowed_write_paths"])
 
-    def test_init_default_adaptive_profile(self) -> None:
-        # Omitting --profile defaults to "adaptive" and stores optional code_rules
+    def test_init_default_code_rules_and_rejects_profile(self) -> None:
+        # Omitting optional code-rule flags stores schema_version 3 without profile
         code, _, err = self.run_cli(
-            "init", "--project", "AdaptiveApp", "--depth", "1",
+            "init", "--project", "RulesApp", "--depth", "1",
             "--max-source-lines", "800", "--max-test-lines", "1600",
             "--layer-order", "storage,service,cli",
         )
         self.assertEqual(code, 0, err)
         state = self.load_state()
-        self.assertEqual(state["profile"], "adaptive")
+        self.assertEqual(state["schema_version"], 3)
+        self.assertNotIn("profile", state)
         self.assertEqual(
             state["code_rules"],
             {
@@ -465,12 +513,11 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             },
         )
 
-        # Explicit --profile overrides the default
-        code_explicit, _, err_explicit = self.run_cli(
+        # Obsolete --profile flag is rejected
+        code_bad, _, _ = self.run_cli(
             "init", "--project", "CustomApp", "--depth", "1", "--profile", "Interface Stubs First",
         )
-        self.assertEqual(code_explicit, 0, err_explicit)
-        self.assertEqual(self.load_state()["profile"], "Interface Stubs First")
+        self.assertNotEqual(code_bad, 0)
 
     def test_check_code_line_limits_and_baseline(self) -> None:
         code_init, _, err_init = self.run_cli("init", "--project", "LineCheckApp", "--depth", "1")
@@ -484,37 +531,46 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         oversized_src.write_text("\n".join(f"x_{i} = {i}" for i in range(25)) + "\n", encoding="utf-8")
         test_file.write_text("\n".join(f"t_{i} = {i}" for i in range(35)) + "\n", encoding="utf-8")
 
+        rep1 = self.root / "rep_fail.json"
         # Source file over limit fails with repair hint while test file passes higher test limit
         code_fail, out_fail, err_fail = self.run_cli(
             "check-code", "--repo-dir", str(repo),
             "--max-source-lines", "20", "--max-test-lines", "40",
+            "--report-out", str(rep1),
         )
         self.assertEqual(code_fail, 1)
-        res_fail = json.loads(out_fail)
+        self.assertLessEqual(len(out_fail.splitlines()), 25)
+        self.assertIn("[check-code] FAILED", out_fail)
+        res_fail = json.loads(rep1.read_text(encoding="utf-8"))
         self.assertFalse(res_fail["passed"])
         self.assertEqual(len(res_fail["violations"]), 1)
         self.assertIn("[line-limit] src/large.py: 25 lines exceeds source limit 20.", res_fail["violations"][0])
         self.assertIn("Split cohesive units into smaller modules.", res_fail["violations"][0])
         self.assertIn("src/large.py", err_fail)
 
+        rep2 = self.root / "rep_test_fail.json"
         # Lowering --max-test-lines enforces separate limit on test files
         code_test_fail, out_test_fail, _ = self.run_cli(
             "check-code", "--repo-dir", str(repo),
             "--max-source-lines", "30", "--max-test-lines", "30",
+            "--report-out", str(rep2),
         )
         self.assertEqual(code_test_fail, 1)
-        res_test_fail = json.loads(out_test_fail)
+        self.assertLessEqual(len(out_test_fail.splitlines()), 25)
+        res_test_fail = json.loads(rep2.read_text(encoding="utf-8"))
         self.assertEqual(len(res_test_fail["violations"]), 1)
         self.assertIn("tests/test_large.py: 35 lines exceeds test limit 30.", res_test_fail["violations"][0])
 
+        rep3 = self.root / "rep_save.json"
         # --save-baseline and --save-rules exempt the pre-existing file at its current count
         code_save, out_save, err_save = self.run_cli(
             "check-code", "--repo-dir", str(repo),
             "--max-source-lines", "20", "--max-test-lines", "40",
-            "--save-baseline", "--save-rules",
+            "--save-baseline", "--save-rules", "--report-out", str(rep3),
         )
         self.assertEqual(code_save, 0, err_save)
-        res_save = json.loads(out_save)
+        self.assertLessEqual(len(out_save.splitlines()), 25)
+        res_save = json.loads(rep3.read_text(encoding="utf-8"))
         self.assertTrue(res_save["passed"])
         self.assertTrue(res_save["baseline_saved"])
         self.assertTrue(res_save["rules_saved"])
@@ -522,16 +578,24 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         self.assertEqual(state["code_baseline"].get("src/large.py"), 25)
         self.assertNotIn("tests/test_large.py", state["code_baseline"])
 
+        rep4 = self.root / "rep_recheck.json"
         # Re-running with saved rules and baseline passes
-        code_recheck, out_recheck, err_recheck = self.run_cli("check-code", "--repo-dir", str(repo))
+        code_recheck, out_recheck, err_recheck = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--report-out", str(rep4)
+        )
         self.assertEqual(code_recheck, 0, err_recheck)
-        self.assertTrue(json.loads(out_recheck)["passed"])
+        self.assertIn("[check-code] PASSED", out_recheck)
+        self.assertTrue(json.loads(rep4.read_text(encoding="utf-8"))["passed"])
 
+        rep5 = self.root / "rep_grow.json"
         # Growing the exempted file by 1 line fails again
         oversized_src.write_text(oversized_src.read_text(encoding="utf-8") + "x_extra = 25\n", encoding="utf-8")
-        code_grow, out_grow, _ = self.run_cli("check-code", "--repo-dir", str(repo))
+        code_grow, out_grow, _ = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--report-out", str(rep5)
+        )
         self.assertEqual(code_grow, 1)
-        res_grow = json.loads(out_grow)
+        self.assertLessEqual(len(out_grow.splitlines()), 25)
+        res_grow = json.loads(rep5.read_text(encoding="utf-8"))
         self.assertFalse(res_grow["passed"])
         self.assertTrue(
             any("src/large.py: 26 lines exceeds source limit 25." in v for v in res_grow["violations"])
@@ -561,11 +625,14 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         (repo / "rust" / "lower" / "mod.rs").write_text("pub fn low() {}\n", encoding="utf-8")
         (repo / "rust" / "upper" / "mod.rs").write_text("use crate::lower::low;\n", encoding="utf-8")
 
+        rep_ok = self.root / "layers_ok.json"
         code_ok, out_ok, err_ok = self.run_cli(
             "check-code", "--repo-dir", str(repo), "--layer-order", "lower,upper",
+            "--report-out", str(rep_ok),
         )
         self.assertEqual(code_ok, 0, err_ok)
-        res_ok = json.loads(out_ok)
+        self.assertLessEqual(len(out_ok.splitlines()), 25)
+        res_ok = json.loads(rep_ok.read_text(encoding="utf-8"))
         self.assertTrue(res_ok["passed"])
         self.assertEqual(res_ok["violations"], [])
 
@@ -575,11 +642,14 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         (repo / "web" / "lower" / "l.ts").write_text("import { y } from '../upper/x';\n", encoding="utf-8")
         (repo / "rust" / "lower" / "mod.rs").write_text("use crate::upper::x;\n", encoding="utf-8")
 
+        rep_bad = self.root / "layers_bad.json"
         code_bad, out_bad, _ = self.run_cli(
             "check-code", "--repo-dir", str(repo), "--layer-order", "lower,upper",
+            "--report-out", str(rep_bad),
         )
         self.assertEqual(code_bad, 1)
-        res_bad = json.loads(out_bad)
+        self.assertLessEqual(len(out_bad.splitlines()), 25)
+        res_bad = json.loads(rep_bad.read_text(encoding="utf-8"))
         self.assertFalse(res_bad["passed"])
         viols = res_bad["violations"]
         for expected_file in (
@@ -642,12 +712,12 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         )
         pm_track.sync_runtime_guards(self.state_file, self.load_state())
 
-        # Verify runtime-guards.json uses schema_version 2 and syncs worker_guards cleanly
+        # Verify runtime-guards.json uses schema_version 3 and syncs worker_guards cleanly
         guards_file = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"])
         self.assertEqual(guards_file.resolve().parent, self.root.resolve())
         self.assertTrue(guards_file.exists())
         guards_payload = json.loads(guards_file.read_text(encoding="utf-8"))
-        self.assertEqual(guards_payload["schema_version"], 2)
+        self.assertEqual(guards_payload["schema_version"], 3)
         state_key = self.state_file.resolve().as_posix()
         self.assertIn(state_key, guards_payload["schedules"])
         wg = guards_payload["schedules"][state_key]["worker_guards"]
@@ -676,9 +746,13 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             spath.write_text("temp\n", encoding="utf-8")
 
         # Standalone check-code detects all stray file classes
-        c_stray, out_stray, _ = self.run_cli("check-code", "--repo-dir", str(repo))
+        rep_stray = self.root / "stray_report.json"
+        c_stray, out_stray, _ = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--report-out", str(rep_stray)
+        )
         self.assertEqual(c_stray, 1)
-        viols = json.loads(out_stray)["violations"]
+        self.assertLessEqual(len(out_stray.splitlines()), 25)
+        viols = json.loads(rep_stray.read_text(encoding="utf-8"))["violations"]
         for expected_stray in (
             "src/__pycache__",
             "orphan.pyc",
@@ -840,7 +914,7 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         # Case 3: empty schedules object in guards file
         empty_sched_guards = idle_dir / "empty-sched-guards.json"
         empty_sched_guards.write_text(
-            json.dumps({"schema_version": 2, "schedules": {}}), encoding="utf-8"
+            json.dumps({"schema_version": 3, "schedules": {}}), encoding="utf-8"
         )
         env_empty = dict(env_missing, SWARM_TEAMWORK_GUARDS_FILE=str(empty_sched_guards))
         p3 = subprocess.run(
@@ -1077,7 +1151,7 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             "python -B pm_track.py add-task --id T-02 --milestone M1 --title x",
             "python -B pm_track.py cancel-task --id T-01 --reason cut",
             "python -B pm_track.py record-review --task T-01 --reviewer ver-a --result pass",
-            "python -B pm_track.py add-issue --id I-01 --kind issue --severity low --title x --owner impl-a",
+            "python -B pm_track.py add-issue --id I-01 --kind issue --blocking --title x --owner impl-a",
             "python -B pm_track.py close-issue --id I-01 --resolution fixed",
             "python -B pm_track.py kill-worker --name ver-a",
             "python -B pm_track.py gc --artifact-dir art",

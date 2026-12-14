@@ -1,59 +1,38 @@
-"""Requirement anchor, cost-tiered requirement changes, intent checks, and tiered external sources."""
+"""Request anchor, causal requirement impact analysis, intent checks, and external sources."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import sys
 from typing import Any
-from urllib.parse import urlparse
 
 from .storage import (
-    COMPLEXITY_LOAD_WEIGHTS, SCHEMA_VERSION, VALID_COST_TIERS, VALID_REQ_KINDS,
-    VALID_REQ_STATUSES, VALID_SOURCE_TIERS, append_replan_log, atomic_write_text,
-    file_lock, get_anchor_mirror_path, is_milestone_closed, is_milestone_dropped,
-    is_task_inactive, load_schedule, parse_csv_list, save_schedule,
-    sync_runtime_guards, utc_now,
+    SCHEMA_VERSION,
+    VALID_REQ_KINDS,
+    VALID_REQ_STATUSES,
+    VALID_SOURCE_TIERS,
+    append_replan_log,
+    atomic_write_text,
+    compute_file_sha256,
+    extract_url_host,
+    file_lock,
+    get_anchor_mirror_path,
+    host_matches_blocked,
+    is_milestone_closed,
+    is_milestone_dropped,
+    is_task_inactive,
+    load_schedule,
+    parse_csv_list,
+    save_schedule,
+    sync_runtime_guards,
+    utc_now,
 )
-
 
 def _err(msg: str) -> int:
     print(f"Error: {msg}", file=sys.stderr)
     return 1
-
-
-def compute_file_sha256(path: Path) -> str:
-    """Compute SHA-256 hex digest of file bytes."""
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def extract_url_host(locator: str) -> str:
-    """Extract lowercase hostname from an http:// or https:// URL, else empty string."""
-    cleaned = str(locator or "").strip()
-    if not cleaned:
-        return ""
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in ("http", "https"):
-        return ""
-    return (parsed.hostname or "").strip().lower().rstrip(".")
-
-
-def host_matches_blocked(host: str, blocked_domains: list[str]) -> str | None:
-    """Return matching blocked domain if host equals it or is a subdomain, else None."""
-    clean_host = str(host or "").strip().lower().rstrip(".")
-    if not clean_host or not isinstance(blocked_domains, list):
-        return None
-    for raw_dom in blocked_domains:
-        dom = str(raw_dom or "").strip().lower().lstrip(".").rstrip(".")
-        if dom and (clean_host == dom or clean_host.endswith("." + dom)):
-            return dom
-    return None
 
 
 def parse_blocked_domains(raw: str | None) -> list[str]:
@@ -116,11 +95,16 @@ def snapshot_active_must_baseline(data: dict[str, Any]) -> dict[str, str]:
 
 
 def default_request_anchor() -> dict[str, Any]:
+    """Return a default unlocked request_anchor dictionary."""
     return {
-        "locked": False, "provisional": False, "core_goal": "",
-        "request_file": None, "request_sha256": None,
-        "baseline_must": {}, "cumulative_rework_load": 0, "peak_done_load": 0,
-        "locked_at": None, "updated_at": None,
+        "locked": False,
+        "provisional": False,
+        "core_goal": "",
+        "request_file": None,
+        "request_sha256": None,
+        "baseline_must": {},
+        "locked_at": None,
+        "updated_at": None,
     }
 
 
@@ -177,7 +161,8 @@ def validate_req_and_source_links(
     data: dict[str, Any], req_ids: list[str], source_ids: list[str]
 ) -> str | None:
     """Validate requirement and source IDs for task or issue registration."""
-    reqs, sources = data.get("requirements", {}), data.get("sources", {})
+    reqs = data.get("requirements", {})
+    sources = data.get("sources", {})
     for rid in req_ids:
         if rid not in reqs:
             return f"Requirement '{rid}' does not exist."
@@ -207,12 +192,20 @@ def find_req_and_source_warnings(data: dict[str, Any]) -> list[str]:
             continue
         t_reqs = task.get("reqs")
         if has_reqs and (not isinstance(t_reqs, list) or not t_reqs):
-            warnings.append(f"[requirements] Task '{tid}' is not linked to any requirement ID (--reqs).")
+            warnings.append(
+                f"[requirements] Task '{tid}' is not linked to any requirement ID (--reqs)."
+            )
         if is_benchmark and task.get("status") == "done":
             raw_srcs = task.get("sources")
-            t_srcs = [s for s in raw_srcs if isinstance(s, str) and s in sources] if isinstance(raw_srcs, list) else []
+            t_srcs = (
+                [s for s in raw_srcs if isinstance(s, str) and s in sources]
+                if isinstance(raw_srcs, list)
+                else []
+            )
             if t_srcs and not any(sources[s].get("tier") == 1 for s in t_srcs):
-                warnings.append(f"[sources] Done task '{tid}' in benchmark mode has no Tier 1 primary source.")
+                warnings.append(
+                    f"[sources] Done task '{tid}' in benchmark mode has no Tier 1 primary source."
+                )
     return warnings
 
 
@@ -231,22 +224,31 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
         now = utc_now()
 
         if not bool(anchor.get("locked", False)):
-            req_file_posix, req_sha = anchor.get("request_file"), anchor.get("request_sha256")
+            req_file_posix = anchor.get("request_file")
+            req_sha = anchor.get("request_sha256")
             if raw_req_file and str(raw_req_file).strip():
                 req_path = Path(str(raw_req_file).strip())
                 if not req_path.is_file():
                     return _err(f"Request file not found: {raw_req_file}")
-                req_file_posix, req_sha = req_path.resolve().as_posix(), compute_file_sha256(req_path)
+                req_file_posix = req_path.resolve().as_posix()
+                req_sha = compute_file_sha256(req_path)
             provisional = has_unconfirmed_user_check(data)
             baseline_must = {} if provisional else snapshot_active_must_baseline(data)
             data["request_anchor"] = {
-                "locked": True, "provisional": provisional, "core_goal": goal,
-                "request_file": req_file_posix, "request_sha256": req_sha,
-                "baseline_must": baseline_must, "cumulative_rework_load": 0,
-                "peak_done_load": 0, "locked_at": now, "updated_at": now,
+                "locked": True,
+                "provisional": provisional,
+                "core_goal": goal,
+                "request_file": req_file_posix,
+                "request_sha256": req_sha,
+                "baseline_must": baseline_must,
+                "locked_at": now,
+                "updated_at": now,
             }
             append_replan_log(
-                data, "lock-request", "request_anchor", f"locked core goal: {goal}",
+                data,
+                "lock-request",
+                "request_anchor",
+                f"locked core goal: {goal}",
                 reason or "initial request anchor lock",
             )
             save_schedule(state_path, data)
@@ -282,7 +284,9 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             if finalized:
                 anchor["provisional"] = False
                 anchor["baseline_must"] = snapshot_active_must_baseline(data)
-            detail = f"provisional core goal -> {goal}" + ("; finalized" if finalized else "")
+            detail = f"provisional core goal -> {goal}"
+            if finalized:
+                detail += "; finalized"
             append_replan_log(data, "revise-provisional-goal", "request_anchor", detail, reason)
             save_schedule(state_path, data)
             write_anchor_mirror(state_path, anchor)
@@ -302,11 +306,10 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                 "without changing the core goal, pass both --refresh-hash and a non-empty --reason."
             )
 
-        target_raw = (
-            str(raw_req_file).strip()
-            if raw_req_file and str(raw_req_file).strip()
-            else str(anchor.get("request_file") or "").strip()
-        )
+        if raw_req_file and str(raw_req_file).strip():
+            target_raw = str(raw_req_file).strip()
+        else:
+            target_raw = str(anchor.get("request_file") or "").strip()
         if not target_raw:
             return _err("No request file path configured. Pass --request-file <path>.")
         req_path = Path(target_raw)
@@ -317,9 +320,16 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
         anchor["request_file"] = req_path.resolve().as_posix()
         anchor["request_sha256"] = req_sha
         anchor["updated_at"] = now
-        append_replan_log(data, "refresh-request-hash", "request_anchor", f"request_sha256 -> {req_sha[:12]}", reason)
+        append_replan_log(
+            data,
+            "refresh-request-hash",
+            "request_anchor",
+            f"request_sha256 -> {req_sha[:12]}",
+            reason,
+        )
         save_schedule(state_path, data)
         write_anchor_mirror(state_path, anchor)
+
     print(f"Refreshed request file SHA-256 ({req_sha[:12]}).")
     return 0
 
@@ -346,7 +356,9 @@ def cmd_add_req(args: argparse.Namespace, state_path: Path) -> int:
             return _err(f"Requirement '{req_id}' already exists.")
         anchor = data.setdefault("request_anchor", default_request_anchor())
         if bool(anchor.get("locked", False)) and not reason:
-            return _err("--reason is required when adding a requirement after request anchor lock.")
+            return _err(
+                "--reason is required when adding a requirement after request anchor lock."
+            )
         sources = data.get("sources", {})
         for sid in src_ids:
             if sid not in sources:
@@ -356,29 +368,45 @@ def cmd_add_req(args: argparse.Namespace, state_path: Path) -> int:
         if file_err is not None:
             return _err(file_err)
         reqs[req_id] = {
-            "id": req_id, "kind": kind, "title": title, "status": "active",
-            "sources": src_ids, "created_at": now, "updated_at": now,
+            "id": req_id,
+            "kind": kind,
+            "title": title,
+            "status": "active",
+            "sources": src_ids,
+            "created_at": now,
+            "updated_at": now,
         }
-        append_replan_log(data, "add-req", req_id, f"kind={kind}; title={title}", reason or "initial requirement registration")
+        append_replan_log(
+            data,
+            "add-req",
+            req_id,
+            f"kind={kind}; title={title}",
+            reason or "initial requirement registration",
+        )
         save_schedule(state_path, data)
         if raw_req_file and str(raw_req_file).strip() and bool(anchor.get("locked", False)):
             write_anchor_mirror(state_path, anchor)
+
     print(f"Added requirement '{req_id}' ({kind}).")
     return 0
 
 
-def compute_req_change_cost(
+def compute_req_impact(
     data: dict[str, Any],
     req_id: str,
-    new_kind: str | None = None,
     new_status: str | None = None,
+    new_kind: str | None = None,
     title_changed: bool = False,
 ) -> dict[str, Any]:
-    """Compute affected tasks, closed milestones, rework load, and cost tier for a requirement."""
+    """Compute exact 0/1 DAG reachability impact for a requirement change."""
     tasks: dict[str, Any] = data.get("tasks", {})
     milestones: dict[str, Any] = data.get("milestones", {})
-    reqs: dict[str, Any] = data.get("requirements", {}) if isinstance(data.get("requirements"), dict) else {}
-    anchor: dict[str, Any] = data.get("request_anchor", {}) if isinstance(data.get("request_anchor"), dict) else {}
+    reqs: dict[str, Any] = (
+        data.get("requirements", {}) if isinstance(data.get("requirements"), dict) else {}
+    )
+    anchor: dict[str, Any] = (
+        data.get("request_anchor", {}) if isinstance(data.get("request_anchor"), dict) else {}
+    )
 
     direct_set: set[str] = set()
     dependents: dict[str, list[str]] = {}
@@ -400,82 +428,79 @@ def compute_req_change_cost(
                 impacted_set.add(nxt)
                 stack.append(nxt)
 
-    affected_done_or_review = sorted(tid for tid in impacted_set if tasks[tid].get("status") in ("done", "in_review"))
-    affected_in_progress = sorted(tid for tid in impacted_set if tasks[tid].get("status") == "in_progress")
-    affected_closed_milestones = sorted(
+    impacted_tasks = sorted(impacted_set)
+    verified_tasks = sorted(
+        tid for tid in impacted_set if tasks[tid].get("status") in ("done", "in_review")
+    )
+    unverified_tasks = sorted(
+        tid
+        for tid in impacted_set
+        if tasks[tid].get("status") in ("todo", "in_progress", "blocked")
+    )
+    closed_milestones = sorted(
         {
             str(tasks[tid].get("milestone"))
-            for tid in affected_done_or_review
+            for tid in verified_tasks
             if str(tasks[tid].get("milestone") or "") in milestones
             and is_milestone_closed(milestones[str(tasks[tid].get("milestone"))])
         }
     )
 
-    def _weight(task_obj: dict[str, Any]) -> int:
-        return COMPLEXITY_LOAD_WEIGHTS.get(str(task_obj.get("complexity") or "coupled").strip().lower(), 2)
+    req_rec = reqs.get(req_id) if isinstance(reqs.get(req_id), dict) else {}
+    old_kind = str(req_rec.get("kind") or "must")
+    old_status = str(req_rec.get("status") or "active")
+    eff_kind = str(new_kind) if new_kind is not None else old_kind
+    eff_status = str(new_status) if new_status is not None else old_status
 
-    rework_load = sum(_weight(tasks[tid]) for tid in affected_done_or_review)
-    total_done_load = sum(_weight(t) for t in tasks.values() if isinstance(t, dict) and t.get("status") == "done")
-    peak_done_load = max(int(anchor.get("peak_done_load", 0)), total_done_load)
-    cumulative_rework_load = int(anchor.get("cumulative_rework_load", 0))
-
-    if len(affected_done_or_review) == 0 and len(affected_closed_milestones) == 0:
-        cost_tier = "low"
-    elif len(affected_closed_milestones) >= 2 or (total_done_load >= 4 and rework_load > 0.5 * total_done_load):
-        cost_tier = "high"
-    else:
-        cost_tier = "medium"
+    is_relaxing = (
+        (not title_changed)
+        and (eff_kind != "wont")
+        and (
+            (eff_status == "dropped")
+            or (
+                eff_kind == "optional"
+                and old_kind in ("must", "optional")
+                and eff_status == old_status
+            )
+        )
+    )
 
     baseline_must_total = 0
     baseline_must_remaining = 0
     if bool(anchor.get("locked", False)) and not bool(anchor.get("provisional", False)):
-        req_rec = reqs.get(req_id) if isinstance(reqs.get(req_id), dict) else {}
-        old_kind = str(req_rec.get("kind") or "must")
-        old_status = str(req_rec.get("status") or "active")
-        eff_kind = str(new_kind) if new_kind is not None else old_kind
-        eff_status = str(new_status) if new_status is not None else old_status
-
-        baseline_must = anchor.get("baseline_must") if isinstance(anchor.get("baseline_must"), dict) else {}
+        baseline_must = (
+            anchor.get("baseline_must") if isinstance(anchor.get("baseline_must"), dict) else {}
+        )
         baseline_must_total = len(baseline_must)
         for bid in baseline_must:
             if bid == req_id:
-                b_status, b_kind = eff_status, eff_kind
+                b_status = eff_status
+                b_kind = eff_kind
             else:
                 brec = reqs.get(bid)
                 b_status = str(brec.get("status") or "") if isinstance(brec, dict) else ""
                 b_kind = str(brec.get("kind") or "") if isinstance(brec, dict) else ""
             if b_status == "active" and b_kind == "must":
                 baseline_must_remaining += 1
-        baseline_eroded_ratio = (
-            (baseline_must_total - baseline_must_remaining) / baseline_must_total
-            if baseline_must_total > 0
-            else 0.0
-        )
-        if (
-            baseline_must_total > 0
-            and baseline_eroded_ratio >= 0.5
-            and req_id in baseline_must
-            and (eff_kind != old_kind or eff_status != old_status or title_changed)
-        ) or (
-            peak_done_load >= 4
-            and (cumulative_rework_load + rework_load) > 0.5 * peak_done_load
-            and rework_load > 0
-        ):
-            cost_tier = "high"
 
     return {
-        "req_id": req_id, "cost_tier": cost_tier, "direct_tasks": sorted(direct_set),
-        "impacted_tasks": sorted(impacted_set), "affected_done_or_review": affected_done_or_review,
-        "affected_in_progress": affected_in_progress, "affected_closed_milestones": affected_closed_milestones,
-        "rework_load": rework_load, "total_done_load": total_done_load,
-        "baseline_must_total": baseline_must_total, "baseline_must_remaining": baseline_must_remaining,
-        "cumulative_rework_load": cumulative_rework_load, "peak_done_load": peak_done_load,
+        "req_id": req_id,
+        "direct_tasks": sorted(direct_set),
+        "impacted_tasks": impacted_tasks,
+        "verified_tasks": verified_tasks,
+        "unverified_tasks": unverified_tasks,
+        "closed_milestones": closed_milestones,
+        "requires_confirm_rework": len(verified_tasks) > 0,
+        "is_relaxing": is_relaxing,
+        "baseline_must_total": baseline_must_total,
+        "baseline_must_remaining": baseline_must_remaining,
     }
 
 
 def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
-    """Update a requirement with deterministic cost-tier gating and atomic task/milestone reopen."""
-    req_id, reason = str(args.id or "").strip(), str(args.reason or "").strip()
+    """Update a requirement using exact causal DAG impact and optional task reopen."""
+    req_id = str(args.id or "").strip()
+    reason = str(args.reason or "").strip()
     if not req_id:
         return _err("--id must be non-empty.")
     if not reason:
@@ -489,9 +514,7 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
     if args.status is not None and args.status not in VALID_REQ_STATUSES:
         return _err(f"Invalid --status '{args.status}'.")
 
-    confirm_cost = getattr(args, "confirm_cost", None)
-    if confirm_cost is not None and confirm_cost not in VALID_COST_TIERS:
-        return _err(f"Invalid --confirm-cost '{confirm_cost}'.")
+    confirm_rework = bool(getattr(args, "confirm_rework", False))
     reopen_affected = bool(getattr(args, "reopen_affected", False))
     keep_done = bool(getattr(args, "keep_done", False))
     dry_run = bool(getattr(args, "dry_run", False))
@@ -506,89 +529,85 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
             return _err(f"Requirement '{req_id}' not found.")
         req = reqs[req_id]
 
-        new_sources = (
-            parse_csv_list(args.sources, normalize_paths=False)
-            if args.sources is not None
-            else list(req.get("sources", []))
-        )
+        if args.sources is not None:
+            new_sources = parse_csv_list(args.sources, normalize_paths=False)
+        else:
+            new_sources = list(req.get("sources", []))
         sources = data.get("sources", {})
         for sid in new_sources:
             if sid not in sources:
                 return _err(f"Source '{sid}' does not exist.")
 
-        new_title = str(args.title).strip() if args.title is not None else str(req.get("title", ""))
+        new_title = (
+            str(args.title).strip() if args.title is not None else str(req.get("title", ""))
+        )
         title_changed = args.title is not None and new_title != str(req.get("title", ""))
         new_kind = str(args.kind) if args.kind is not None else str(req.get("kind", "must"))
-        new_status = str(args.status) if args.status is not None else str(req.get("status", "active"))
+        new_status = (
+            str(args.status) if args.status is not None else str(req.get("status", "active"))
+        )
 
-        cost = compute_req_change_cost(
-            data, req_id, new_kind=new_kind, new_status=new_status, title_changed=title_changed
+        impact = compute_req_impact(
+            data,
+            req_id,
+            new_status=new_status,
+            new_kind=new_kind,
+            title_changed=title_changed,
         )
         if dry_run:
-            print(json.dumps(cost, indent=2))
+            print(json.dumps(impact, indent=2))
             return 0
 
         anchor = data.setdefault("request_anchor", default_request_anchor())
         if (
             bool(anchor.get("locked", False))
             and not bool(anchor.get("provisional", False))
-            and cost["baseline_must_total"] > 0
-            and cost["baseline_must_remaining"] == 0
+            and impact["baseline_must_total"] > 0
+            and impact["baseline_must_remaining"] == 0
         ):
             return _err(
                 "Cannot drop or demote all baseline 'must' requirements locked with the project anchor. "
                 "Open a new project artifact directory if the project direction changed."
             )
 
-        cost_tier = cost["cost_tier"]
-        if cost_tier == "medium" and confirm_cost not in ("medium", "high"):
-            print(json.dumps(cost, indent=2))
-            return _err(
-                f"Requirement change on '{req_id}' has medium rework cost "
-                f"(affected tasks: {', '.join(cost['affected_done_or_review']) or 'none'}). "
-                "Confirm the rework cost with the user first, then re-run with --confirm-cost medium."
-            )
-        if cost_tier == "high" and confirm_cost != "high":
-            print(json.dumps(cost, indent=2))
-            return _err(
-                f"Requirement change on '{req_id}' has high rework cost "
-                f"(rework_load={cost['rework_load']}/{cost['total_done_load']}, "
-                f"closed_milestones={len(cost['affected_closed_milestones'])}). "
-                "Recommend finishing current scope or opening a new project directory instead, "
-                "or re-run with --confirm-cost high after explicit user approval."
-            )
-
-        affected_done_or_review: list[str] = cost["affected_done_or_review"]
-        if cost_tier in ("medium", "high") and affected_done_or_review:
-            if not reopen_affected and not keep_done:
+        verified_tasks: list[str] = impact["verified_tasks"]
+        closed_milestones: list[str] = impact["closed_milestones"]
+        if verified_tasks:
+            verified_str = ", ".join(verified_tasks)
+            closed_str = ", ".join(closed_milestones) if closed_milestones else "none"
+            if not confirm_rework:
+                print(json.dumps(impact, indent=2))
                 return _err(
-                    f"Requirement change on '{req_id}' affects done or in_review task(s): "
-                    f"{', '.join(affected_done_or_review)}. Pass --reopen-affected or --keep-done."
+                    f"Requirement change on '{req_id}' impacts verified task(s) [{verified_str}] "
+                    f"and closed milestone(s) [{closed_str}]. "
+                    "Re-run with --confirm-rework and either --reopen-affected or --keep-done."
                 )
-            if keep_done:
-                is_relaxing = (
-                    (not title_changed)
-                    and (new_kind != "wont")
-                    and (new_status == "dropped" or new_kind in ("should", "could"))
+            if not reopen_affected and not keep_done:
+                print(json.dumps(impact, indent=2))
+                return _err(
+                    f"Requirement change on '{req_id}' impacts verified task(s) [{verified_str}] "
+                    f"and closed milestone(s) [{closed_str}]. "
+                    "Pass --reopen-affected or --keep-done together with --confirm-rework."
                 )
-                if not is_relaxing:
-                    return _err(
-                        "--keep-done is allowed only when relaxing a requirement "
-                        "(setting --status dropped or --kind should/could without changing --title or moving to wont). "
-                        "Pass --reopen-affected instead."
-                    )
+            if keep_done and not impact["is_relaxing"]:
+                return _err(
+                    "--keep-done is allowed only when relaxing a requirement "
+                    "(lowering must to optional or setting --status dropped without changing --title or moving to wont). "
+                    "Pass --reopen-affected instead."
+                )
 
         now = utc_now()
         file_err = _refresh_request_anchor_file(data, raw_req_file, now)
         if file_err is not None:
             return _err(file_err)
 
-        tasks, milestones = data.get("tasks", {}), data.get("milestones", {})
+        tasks = data.get("tasks", {})
+        milestones = data.get("milestones", {})
         reopened_tasks: list[str] = []
         reopened_milestones: list[str] = []
 
-        if reopen_affected:
-            for tid_reset in affected_done_or_review:
+        if reopen_affected and verified_tasks:
+            for tid_reset in verified_tasks:
                 t_obj = tasks[tid_reset]
                 t_obj["status"] = "todo"
                 prev_model = t_obj.pop("completed_model", None)
@@ -597,15 +616,21 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
                 t_obj["reopen_count"] = int(t_obj.get("reopen_count", 0)) + 1
                 t_obj["reopened_at_verify_count"] = len(t_obj.get("verifications", []))
                 t_obj["reopened_at_review_count"] = len(t_obj.get("reviews", []))
-                t_obj["reopened_at"], t_obj["reopened_reason"], t_obj["updated_at"] = now, reason, now
+                t_obj["reopened_at"] = now
+                t_obj["reopened_reason"] = reason
+                t_obj["updated_at"] = now
                 reopened_tasks.append(tid_reset)
-            for mid_reset in cost["affected_closed_milestones"]:
+            for mid_reset in closed_milestones:
                 ms_obj = milestones[mid_reset]
-                ms_obj["status"], ms_obj["active"] = "active", True
-                ms_obj["reopened_at"], ms_obj["reopened_reason"] = now, reason
+                ms_obj["status"] = "active"
+                ms_obj["active"] = True
+                ms_obj["reopened_at"] = now
+                ms_obj["reopened_reason"] = reason
                 reopened_milestones.append(mid_reset)
 
-        if (new_kind == "wont" or new_status == "dropped") and (reopen_affected or keep_done or not affected_done_or_review):
+        if (new_kind == "wont" or new_status == "dropped") and (
+            reopen_affected or keep_done or not verified_tasks
+        ):
             for task_obj in tasks.values():
                 if not isinstance(task_obj, dict) or is_task_inactive(task_obj):
                     continue
@@ -614,7 +639,7 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
                     task_obj["reqs"] = [r for r in t_reqs if r != req_id]
                     task_obj["updated_at"] = now
 
-        changes: list[str] = [f"cost_tier={cost_tier}"]
+        changes: list[str] = [f"verified_impact={len(verified_tasks)}"]
         if new_title != req.get("title"):
             changes.append(f"title -> {new_title}")
             req["title"] = new_title
@@ -633,23 +658,21 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
         if reopened_milestones:
             changes.append(f"reopened milestones: {', '.join(reopened_milestones)}")
 
-        anchor["peak_done_load"] = max(int(anchor.get("peak_done_load", 0)), int(cost["total_done_load"]))
-        if reopen_affected and int(cost["rework_load"]) > 0:
-            anchor["cumulative_rework_load"] = int(anchor.get("cumulative_rework_load", 0)) + int(cost["rework_load"])
-
         detail = "; ".join(changes)
         append_replan_log(data, "update-req", req_id, detail, reason)
         save_schedule(state_path, data)
         if bool(anchor.get("locked", False)):
             write_anchor_mirror(state_path, anchor)
         sync_runtime_guards(state_path, data)
+
     print(f"Updated requirement '{req_id}' ({detail}).")
     return 0
 
 
 def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
     """Record user confirmation on a --user-check sample milestone."""
-    mid, note = str(args.milestone or "").strip(), str(args.note or "").strip()
+    mid = str(args.milestone or "").strip()
+    note = str(args.note or "").strip()
     if not mid:
         return _err("--milestone must be non-empty.")
     if not note:
@@ -670,7 +693,9 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
             return _err(f"Milestone '{mid}' not found.")
         ms = milestones[mid]
         if ms.get("needs_user_check") is not True:
-            return _err(f"Milestone '{mid}' is not marked with --user-check and does not require intent confirmation.")
+            return _err(
+                f"Milestone '{mid}' is not marked with --user-check and does not require intent confirmation."
+            )
         now = utc_now()
         anchor = data.setdefault("request_anchor", default_request_anchor())
         is_locked = bool(anchor.get("locked", False))
@@ -688,8 +713,12 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
         file_err = _refresh_request_anchor_file(data, raw_req_file, now)
         if file_err is not None:
             return _err(file_err)
-        ms["intent_confirmed"], ms["intent_confirmed_at"], ms["intent_note"] = True, now, note
-        detail = "intent_confirmed=True" + (f"; core_goal -> {new_goal}" if new_goal else "")
+        ms["intent_confirmed"] = True
+        ms["intent_confirmed_at"] = now
+        ms["intent_note"] = note
+        detail = "intent_confirmed=True"
+        if new_goal:
+            detail += f"; core_goal -> {new_goal}"
         append_replan_log(data, "confirm-intent", mid, detail, reason or note)
 
         promoted = False
@@ -699,13 +728,16 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
             anchor["updated_at"] = now
             promoted = True
             append_replan_log(
-                data, "finalize-request-anchor", "request_anchor",
+                data,
+                "finalize-request-anchor",
+                "request_anchor",
                 f"provisional -> False; baseline_must={len(anchor['baseline_must'])}",
                 reason or note,
             )
         save_schedule(state_path, data)
         if is_locked and (promoted or bool(new_goal) or (raw_req_file and str(raw_req_file).strip())):
             write_anchor_mirror(state_path, anchor)
+
     suffix = " (request anchor finalized)" if promoted else ""
     print(f"Confirmed user intent for milestone '{mid}'{suffix}.")
     return 0
@@ -734,12 +766,16 @@ def cmd_add_source(args: argparse.Namespace, state_path: Path) -> int:
         host = extract_url_host(locator)
         blocked = host_matches_blocked(host, data.get("blocked_domains", []))
         if blocked is not None:
-            return _err(f"Source '{src_id}' locator host '{host}' matches blocked domain '{blocked}'.")
+            return _err(
+                f"Source '{src_id}' locator host '{host}' matches blocked domain '{blocked}'."
+            )
 
         sources = data.setdefault("sources", {})
         if verified_by is not None:
             ref_src = sources.get(verified_by)
-            is_tier1_ref = isinstance(ref_src, dict) and ref_src.get("tier") == 1 and verified_by != src_id
+            is_tier1_ref = (
+                isinstance(ref_src, dict) and ref_src.get("tier") == 1 and verified_by != src_id
+            )
             log_file = _resolve_existing_file(verified_by, state_path.parent)
             is_nonempty_log = log_file is not None and log_file.stat().st_size > 0
             if not is_tier1_ref and not is_nonempty_log:
@@ -751,10 +787,22 @@ def cmd_add_source(args: argparse.Namespace, state_path: Path) -> int:
         verified = bool(verified_by) if int(tier) == 3 else True
         now = utc_now()
         sources[src_id] = {
-            "id": src_id, "tier": int(tier), "locator": locator, "title": title,
-            "verified": verified, "verified_by": verified_by, "updated_at": now,
+            "id": src_id,
+            "tier": int(tier),
+            "locator": locator,
+            "title": title,
+            "verified": verified,
+            "verified_by": verified_by,
+            "updated_at": now,
         }
-        append_replan_log(data, "add-source", src_id, f"tier={int(tier)}; verified={verified}; locator={locator}", "source registration")
+        append_replan_log(
+            data,
+            "add-source",
+            src_id,
+            f"tier={int(tier)}; verified={verified}; locator={locator}",
+            "source registration",
+        )
         save_schedule(state_path, data)
+
     print(f"Registered source '{src_id}' (tier {int(tier)}, verified={verified}).")
     return 0

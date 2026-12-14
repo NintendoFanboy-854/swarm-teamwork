@@ -265,7 +265,7 @@ class TestPMTrackV070(PMTrackTestBase):
             self.run_cli(
                 "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Approach A",
                 "--owner-worker", "spike-a", "--files", "src/solver.py",
-                "--complexity", "hard", "--kind", "spike", "--competitive-group", "grp-solver",
+                "--kind", "spike", "--competitive-group", "grp-solver",
             )[0],
             0,
         )
@@ -273,7 +273,7 @@ class TestPMTrackV070(PMTrackTestBase):
             self.run_cli(
                 "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Approach B",
                 "--owner-worker", "spike-b", "--files", "src/solver.py",
-                "--complexity", "hard", "--kind", "spike", "--competitive-group", "grp-solver",
+                "--kind", "spike", "--competitive-group", "grp-solver",
             )[0],
             0,
         )
@@ -283,7 +283,7 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertEqual(
             self.run_cli(
                 "update-task", "--id", "T-02", "--files", "src/solver.py,src/helper.py",
-                "--complexity", "coupled", "--kind", "spike", "--competitive-group", "grp-solver",
+                "--kind", "spike", "--competitive-group", "grp-solver",
             )[0],
             0,
         )
@@ -369,7 +369,7 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertNotEqual(rc_blk, 0)
         self.assertIn("--repro-fail", err_blk)
 
-        # Record failing reproduction run, then passing run -> completion succeeds
+        # Record failing reproduction run, then passing adversarial run -> completion succeeds
         rc_rep, out_rep, _ = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", fail_cmd,
             "--log-dir", str(self.log_dir), "--repro-fail",
@@ -380,6 +380,7 @@ class TestPMTrackV070(PMTrackTestBase):
             self.run_cli(
                 "run-verify", "--task", "T-01", "--cmd", pass_cmd,
                 "--log-dir", str(self.log_dir), "--metrics", "fps=65,mem_mb=450",
+                "--adversarial", "--probe-kind", "boundary",
             )[0],
             0,
         )
@@ -395,9 +396,12 @@ class TestPMTrackV070(PMTrackTestBase):
         )
         self.assertEqual(rc_done, 0, err_done)
 
-        # T-02 uses --repro-checked escape hatch
+        # T-02 uses --repro-checked escape hatch together with adversarial proof
         self.assertEqual(
-            self.run_cli("run-verify", "--task", "T-02", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))[0],
+            self.run_cli(
+                "run-verify", "--task", "T-02", "--cmd", pass_cmd, "--log-dir", str(self.log_dir),
+                "--adversarial", "--probe-kind", "boundary",
+            )[0],
             0,
         )
         rc_t2, _, err_t2 = self.run_cli(
@@ -421,11 +425,10 @@ class TestPMTrackV070(PMTrackTestBase):
         self.run_cli(
             "add-worker", "--name", "impl-s", "--parent", "coordinator", "--tier", "1",
             "--role", "implementer", "--model", "small-fast", "--workspace", "share",
-            "--recall-tier", "shallow",
         )
         self.run_cli(
             "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Root blocker",
-            "--owner-worker", "impl-s", "--files", "a.py", "--complexity", "hard",
+            "--owner-worker", "impl-s", "--files", "a.py",
         )
         self.run_cli(
             "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Leaf 1",
@@ -438,7 +441,7 @@ class TestPMTrackV070(PMTrackTestBase):
         self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")
         self.assertEqual(
             self.run_cli(
-                "add-issue", "--id", "DE-01", "--kind", "dead_end", "--severity", "medium",
+                "add-issue", "--id", "DE-01", "--kind", "dead_end",
                 "--title", "Do not use naive O(n^2) sweep", "--owner", "impl-s", "--scope", "solver",
             )[0],
             0,
@@ -491,12 +494,11 @@ class TestPMTrackV070(PMTrackTestBase):
             "planning_and_precision": "unknown",
             "agentic_coding": "unknown",
             "critique_discipline": "unknown",
-            "long_context_recall": "unknown",
         }
         catalog_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "models": {
                         "locked-model": {
                             "vendor": "openai",
@@ -591,14 +593,16 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertEqual(saved["Gemini 4 Carbon-high"]["vendor"], "google")
         self.assertEqual(saved["Gemini 4 Carbon-high"]["context_window"], 1000000)
         self.assertTrue(saved["Gemini 4 Carbon-high"]["supports_vision"])
-        self.assertEqual(saved["Gemini 4 Carbon-high"]["cost_tier"], "standard")
+        self.assertNotIn("cost_tier", saved["Gemini 4 Carbon-high"])
+        self.assertIn("$2.00/$10.00", saved["Gemini 4 Carbon-high"]["pricing_note"])
         self.assertEqual(saved["Gemini 4 Carbon-high"]["dimensions"]["agentic_coding"], "unknown")
         # Verified dimension preserved on stale update
         self.assertEqual(saved["Claude Sonnet 5.5"]["dimensions"]["critique_discipline"], "strong")
         self.assertEqual(saved["Claude Sonnet 5.5"]["dimensions"]["agentic_coding"], "unknown")
         # LiteLLM fallback matched deepseek-reasoner-medium
         self.assertEqual(saved["deepseek-reasoner-medium"]["vendor"], "deepseek")
-        self.assertEqual(saved["deepseek-reasoner-medium"]["cost_tier"], "economy")
+        self.assertNotIn("cost_tier", saved["deepseek-reasoner-medium"])
+        self.assertIn("$0.50/$2.00", saved["deepseek-reasoner-medium"]["pricing_note"])
         self.assertFalse(saved["deepseek-reasoner-medium"]["supports_vision"])
 
         # Offline mode works without network
@@ -615,7 +619,7 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertEqual(off_models["gpt-5-high"]["sync_source"], "offline")
         self.assertEqual(off_models["orchestrator-v2"]["vendor"], "composite")
 
-    def test_dimensions_vision_rotation_low_quota_model_stats_and_render(self) -> None:
+    def test_dimensions_vision_reuse_low_quota_model_stats_and_render(self) -> None:
         self.init_default(depth=2, wip_author=3, wip_review=2)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
 
@@ -623,7 +627,7 @@ class TestPMTrackV070(PMTrackTestBase):
         catalog_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "models": {
                         "no-vision-weak": {
                             "vendor": "openai",
@@ -632,7 +636,6 @@ class TestPMTrackV070(PMTrackTestBase):
                                 "planning_and_precision": "weak",
                                 "agentic_coding": "standard",
                                 "critique_discipline": "weak",
-                                "long_context_recall": "shallow",
                             },
                         },
                         "deep-strong": {
@@ -643,10 +646,7 @@ class TestPMTrackV070(PMTrackTestBase):
                                 "planning_and_precision": "strong",
                                 "agentic_coding": "strong",
                                 "critique_discipline": "strong",
-                                "long_context_recall": "deep",
                             },
-                            "context_load_capacity": 20,
-                            "context_seq_capacity": 200,
                         },
                     },
                 },
@@ -657,10 +657,9 @@ class TestPMTrackV070(PMTrackTestBase):
         loaded_cat = pm_track_lib.load_local_catalog_models(catalog_path, strict=True)
         strong_dims = pm_track_lib.resolve_model_dimensions("deep-strong", loaded_cat)
         self.assertEqual(strong_dims["planning_and_precision"], "strong")
+        self.assertEqual(strong_dims["agentic_coding"], "strong")
         self.assertEqual(strong_dims["critique_discipline"], "strong")
-        self.assertEqual(strong_dims["long_context_recall"], "deep")
         self.assertTrue(strong_dims["supports_vision"])
-        self.assertEqual(strong_dims["context_load_capacity"], 20)
 
         # Visual isolated review rejects supports_vision=False model
         art_dir = self.root / "iso_art"
@@ -669,7 +668,7 @@ class TestPMTrackV070(PMTrackTestBase):
         img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
         self.run_cli(
             "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Plot",
-            "--owner-worker", "impl-1", "--files", "plot.py", "--complexity", "hard",
+            "--owner-worker", "impl-1", "--files", "plot.py",
         )
         self.assertEqual(
             self.run_cli(
@@ -686,7 +685,7 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertNotEqual(rc_vis, 0)
         self.assertIn("supports_vision", err_vis)
 
-        # Role warnings for weak verifier and weak/shallow wave lead
+        # Role warnings for weak verifier and weak wave lead
         rc_v, _, err_v = self.run_cli(
             "add-worker", "--name", "ver-weak", "--parent", "coordinator", "--tier", "1",
             "--role", "verifier", "--model", "no-vision-weak", "--workspace", "inherit",
@@ -703,9 +702,9 @@ class TestPMTrackV070(PMTrackTestBase):
         )
         self.assertEqual(rc_l, 0)
         self.assertIn("WARNING:", err_l)
-        self.assertIn("shallow recall", err_l)
+        self.assertIn("planning_and_precision", err_l)
 
-        # Switch model updates recall_tier
+        # Switch model updates model without writing obsolete recall_tier
         self.assertEqual(
             self.run_cli(
                 "switch-model", "--name", "lead-weak", "--model", "deep-strong",
@@ -713,9 +712,10 @@ class TestPMTrackV070(PMTrackTestBase):
             )[0],
             0,
         )
-        self.assertEqual(self.load_state()["workers"]["lead-weak"]["recall_tier"], "deep")
+        self.assertEqual(self.load_state()["workers"]["lead-weak"]["model"], "deep-strong")
+        self.assertNotIn("recall_tier", self.load_state()["workers"]["lead-weak"])
 
-        # Worker rotation threshold + monitor exemption + low-quota fan-out warning
+        # Worker reuse warning + monitor exemption + low-quota fan-out warning
         self.run_cli(
             "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
             "--role", "implementer", "--model", "no-vision-weak", "--workspace", "share",
@@ -728,7 +728,7 @@ class TestPMTrackV070(PMTrackTestBase):
         )
         self.run_cli(
             "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Second task",
-            "--owner-worker", "impl-1", "--files", "mod2.py", "--complexity", "routine",
+            "--owner-worker", "impl-1", "--files", "mod2.py",
         )
         self.run_cli(
             "check-quota", "--models-json",
@@ -737,20 +737,20 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertEqual(self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")[0], 0)
         rc_q, _, err_q = self.run_cli("set-task-status", "--id", "T-02", "--status", "in_progress")
         self.assertEqual(rc_q, 0)
-        self.assertIn("below 20%", err_q)
+        self.assertIn("below concurrent reserve", err_q)
+        self.assertIn("12% < 3 slots * 5% = 15%", err_q)
 
-        # Validate warns on impl-1 (load 4/3 on shallow recall) but stays exit 0 and exempts monitor
-        self.run_cli("set-seq", "--seq", "40")
+        # Validate warns on impl-1 reuse (tasks_handled=2) but stays exit 0 and exempts monitor
         rc_val, _, err_val = self.run_cli("validate")
         self.assertEqual(rc_val, 0)
-        self.assertIn("Active worker 'impl-1'", err_val)
+        self.assertIn("[worker-reuse] Active worker 'impl-1'", err_val)
         self.assertNotIn("Active worker 'monitor'", err_val)
 
-        # Extended model-stats (first vs reused, by_complexity, scope_violations, escaped_regressions)
+        # Extended model-stats (first vs reused, scope_violations, escaped_regressions; no by_complexity)
         self.run_cli("record-review", "--task", "T-02", "--reviewer", "ver-weak", "--result", "fail")
         pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
         self.run_cli("run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))
-        self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-weak")
+        self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-weak", "--seq", "40")
         self.run_cli(
             "set-task-status", "--id", "T-01", "--status", "in_progress",
             "--reopen", "--reason", "escaped bug",
@@ -768,18 +768,17 @@ class TestPMTrackV070(PMTrackTestBase):
         rc_ms, out_ms, err_ms = self.run_cli("model-stats", "--catalog", str(catalog_path))
         self.assertEqual(rc_ms, 0, err_ms)
         ms_entry = json.loads(out_ms)["models"]["no-vision-weak"]
-        self.assertEqual(ms_entry["by_complexity"]["hard"]["tasks_total"], 1)
-        self.assertEqual(ms_entry["by_complexity"]["routine"]["tasks_total"], 1)
+        self.assertNotIn("by_complexity", ms_entry)
         self.assertEqual(ms_entry["escaped_regressions"], 1)
         self.assertEqual(ms_entry["scope_violations"], 1)
         self.assertEqual(ms_entry["first_task_runs"], 1)
         self.assertEqual(ms_entry["reused_task_runs"], 1)
         self.assertEqual(ms_entry["reused_task_rejections"], 1)
 
-        # Render physical PROGRESS.md without PERT tables
+        # Render physical PROGRESS.md with observable worker reuse columns
         self.run_cli("set-metric", "--name", "fps", "--op", "min", "--target", "60", "--unit", "fps")
         self.run_cli(
-            "add-issue", "--id", "DE-1", "--kind", "dead_end", "--severity", "low",
+            "add-issue", "--id", "DE-1", "--kind", "dead_end",
             "--title", "Avoid bad cache", "--owner", "impl-1", "--scope", "cache",
         )
         rc_r, _, err_r = self.run_cli("render", "--out", str(self.progress_file))
@@ -787,12 +786,12 @@ class TestPMTrackV070(PMTrackTestBase):
         md = self.progress_file.read_text(encoding="utf-8")
         self.assertIn("Highest-blocking bottleneck tasks:", md)
         self.assertIn(
-            "| Task | Milestone | Complexity | Kind | Status | Owner | Blocks | Depth | Last Verify (s) | Rejections | Dependencies |",
+            "| Task | Milestone | Kind | Status | Owner | Blocks | Depth | Last Verify (s) | Rejections | Dependencies |",
             md,
         )
-        self.assertIn("Handled / Load", md)
-        self.assertIn("Seq Span", md)
-        self.assertIn("`ROTATE`", md)
+        self.assertIn("Tasks Handled", md)
+        self.assertIn("Reused After Rejection", md)
+        self.assertIn("Transcript (KB)", md)
         self.assertIn("### Disproved Dead Ends", md)
         self.assertIn("### Metric Baselines", md)
         self.assertNotIn("Critical Path Duration (PERT)", md)
@@ -800,28 +799,28 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertNotIn("\u2014", md)
 
     def test_public_exports_and_37_cli_subcommands(self) -> None:
-        required_v2 = {
+        required_v3 = {
             "SCHEMA_VERSION",
-            "VALID_COMPLEXITIES",
-            "VALID_COST_TIERS",
             "VALID_TASK_KINDS",
+            "VALID_PROBE_KINDS",
             "VALID_METRIC_OPS",
-            "VALID_RECALL_TIERS",
             "VALID_REQ_KINDS",
             "VALID_REQ_STATUSES",
             "VALID_SOURCE_TIERS",
             "VALID_DIMENSION_TIERS",
-            "RECALL_ROTATION_BUDGETS",
-            "COMPLEXITY_LOAD_WEIGHTS",
             "resolve_model_dimensions",
-            "compute_worker_staleness",
+            "compute_worker_reuse_facts",
+            "find_worker_reuse_warnings",
             "compute_dag_blocking",
             "compute_file_sha256",
-            "compute_req_change_cost",
+            "compute_req_impact",
+            "detect_vacuous_probe_output",
+            "emit_jit_hints",
             "extract_url_host",
             "host_matches_blocked",
             "get_anchor_mirror_path",
             "write_anchor_mirror",
+            "analyze_code_structure",
             "run_code_structure_check",
             "cmd_check_code",
             "cmd_check_schema",
@@ -837,6 +836,7 @@ class TestPMTrackV070(PMTrackTestBase):
             "cmd_apply_plan",
             "cmd_cancel_task",
             "cmd_record_review",
+            "cmd_resolve_challenge",
             "cmd_add_issue",
             "cmd_close_issue",
             "cmd_set_metric",
@@ -844,8 +844,11 @@ class TestPMTrackV070(PMTrackTestBase):
             "cmd_sync_models",
         }
         exported = set(pm_track_lib.__all__)
-        self.assertEqual(pm_track_lib.SCHEMA_VERSION, 2)
-        self.assertTrue(required_v2.issubset(exported), f"Missing exports: {required_v2 - exported}")
+        self.assertEqual(pm_track_lib.SCHEMA_VERSION, 3)
+        self.assertEqual(pm_track_lib.VALID_REQ_KINDS, ("must", "optional", "wont"))
+        self.assertEqual(pm_track_lib.VALID_MILESTONE_STATUSES, ("planned", "active", "closed", "dropped"))
+        self.assertIn("fault", pm_track_lib.VALID_PROBE_KINDS)
+        self.assertTrue(required_v3.issubset(exported), f"Missing exports: {required_v3 - exported}")
         for removed_name in (
             "compute_pert",
             "compute_cpm",
@@ -857,6 +860,17 @@ class TestPMTrackV070(PMTrackTestBase):
             "cmd_close_raid",
             "resolve_worker_model",
             "commands",
+            "VALID_COMPLEXITIES",
+            "VALID_COST_TIERS",
+            "VALID_ISSUE_SEVERITIES",
+            "VALID_WAVES",
+            "VALID_RECALL_TIERS",
+            "RECALL_ROTATION_BUDGETS",
+            "COMPLEXITY_LOAD_WEIGHTS",
+            "compute_worker_staleness",
+            "compute_req_change_cost",
+            "cmd_set_profile",
+            "cmd_set_seq",
         ):
             self.assertNotIn(removed_name, exported)
             self.assertFalse(hasattr(pm_track_lib, removed_name))
@@ -867,33 +881,33 @@ class TestPMTrackV070(PMTrackTestBase):
         ]
         self.assertEqual(len(subparsers_actions), 1)
         subcommands = set(subparsers_actions[0].choices.keys())
-        expected_38 = {
+        expected_37 = {
             "init", "apply-plan", "check-schema", "verify-hooks", "lock-request", "add-req",
             "update-req", "confirm-intent", "add-source", "add-milestone",
             "activate-milestone", "close-milestone", "drop-milestone",
-            "add-task", "update-task", "cancel-task", "set-profile",
-            "set-task-status", "run-verify", "record-review", "complete-task",
+            "add-task", "update-task", "cancel-task",
+            "set-task-status", "run-verify", "record-review", "resolve-challenge", "complete-task",
             "add-worker", "switch-model", "kill-worker", "vendor-cooldown",
             "check-quota", "prepare-isolated-review", "add-issue",
-            "close-issue", "set-metric", "set-seq", "check-code", "validate",
+            "close-issue", "set-metric", "check-code", "validate",
             "render", "handoff", "gc", "model-stats", "sync-models",
         }
-        self.assertEqual(len(subcommands), 38)
-        self.assertEqual(subcommands, expected_38)
+        self.assertEqual(len(subcommands), 37)
+        self.assertEqual(subcommands, expected_37)
 
-    def test_check_schema_v2_valid_and_v1_conflict_detection(self) -> None:
-        # 1. Valid schema_version 2 schedule, catalog, and clean artifact dir pass with exit 0
+    def test_check_schema_v3_valid_and_v1_v2_conflict_detection(self) -> None:
+        # 1. Valid schema_version 3 schedule, catalog, and clean artifact dir pass with exit 0
         self.init_default(depth=1)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
         self.run_cli(
             "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Build",
             "--owner-worker", "impl-1", "--files", "src/app.py",
         )
-        v2_catalog = self.root / "v2-catalog.json"
-        v2_catalog.write_text(
+        v3_catalog = self.root / "v3-catalog.json"
+        v3_catalog.write_text(
             json.dumps(
                 {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "models": {
                         "model-a": {
                             "vendor": "openai",
@@ -902,7 +916,6 @@ class TestPMTrackV070(PMTrackTestBase):
                                 "planning_and_precision": "strong",
                                 "agentic_coding": "strong",
                                 "critique_discipline": "standard",
-                                "long_context_recall": "deep",
                             },
                         }
                     },
@@ -921,18 +934,18 @@ class TestPMTrackV070(PMTrackTestBase):
         )
 
         rc_ok, out_ok, err_ok = self.run_cli(
-            "check-schema", "--catalog", str(v2_catalog), "--artifact-dir", str(clean_art)
+            "check-schema", "--catalog", str(v3_catalog), "--artifact-dir", str(clean_art)
         )
         self.assertEqual(rc_ok, 0, err_ok)
-        self.assertIn("schema_version 2 check passed", out_ok)
+        self.assertIn("schema_version 3 check passed", out_ok)
 
-        # 2. check-schema --catalog <v2-catalog.json> works cleanly when no schedule.json exists in cwd
+        # 2. check-schema --catalog <v3-catalog.json> works cleanly when no schedule.json exists in cwd
         empty_cwd = self.root / "no_sched_cwd"
         empty_cwd.mkdir()
         proc_cat_only = subprocess.run(
             [
                 sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
-                "check-schema", "--catalog", str(v2_catalog),
+                "check-schema", "--catalog", str(v3_catalog),
             ],
             cwd=str(empty_cwd),
             capture_output=True,
@@ -940,7 +953,7 @@ class TestPMTrackV070(PMTrackTestBase):
             check=False,
         )
         self.assertEqual(proc_cat_only.returncode, 0, proc_cat_only.stderr)
-        self.assertIn("schema_version 2 check passed", proc_cat_only.stdout)
+        self.assertIn("schema_version 3 check passed", proc_cat_only.stdout)
 
         # 3. Conflicting v1 schedule.json reports every obsolete key
         v1_sched = self.root / "v1_schedule.json"
@@ -993,6 +1006,7 @@ class TestPMTrackV070(PMTrackTestBase):
         self.assertEqual(proc_s1.returncode, 1)
         for token in (
             "schema_version is 1",
+            "'profile'",
             "'raid'",
             "'burnup_history'",
             "'hygiene_rules'",
@@ -1000,11 +1014,73 @@ class TestPMTrackV070(PMTrackTestBase):
             "tasks.T-01.signoffs",
             "after_signoff_count",
             "workers.impl-1.context_tier",
-            "Target schema_version 2 structure:",
+            "Target schema_version 3 structure:",
         ):
             self.assertIn(token, proc_s1.stderr)
 
-        # 4. Conflicting v1 model-catalog.json reports legacy fields and _legacy bucket
+        # 4. Conflicting v2 schedule.json reports obsolete v2 keys cleanly
+        v2_sched = self.root / "v2_schedule.json"
+        v2_sched.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "project": "V2App",
+                    "profile": "adaptive",
+                    "depth": 1,
+                    "wip_limits": {"author": 3, "review": 2},
+                    "integrity_mode": "development",
+                    "last_milestone_seq": 0,
+                    "milestones": {},
+                    "issues": {},
+                    "metrics": {},
+                    "completion_history": [],
+                    "replan_log": [],
+                    "vendor_cooldowns": {},
+                    "request_anchor": {
+                        "locked": False,
+                        "cumulative_rework_load": 2,
+                        "peak_done_load": 6,
+                    },
+                    "requirements": {},
+                    "sources": {},
+                    "tasks": {
+                        "T-01": {
+                            "id": "T-01",
+                            "complexity": "hard",
+                        }
+                    },
+                    "workers": {
+                        "impl-1": {
+                            "name": "impl-1",
+                            "recall_tier": "deep",
+                        }
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        proc_s2 = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
+                "check-schema", "-f", str(v2_sched),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_s2.returncode, 1)
+        for token in (
+            "schema_version is 2",
+            "'profile'",
+            "request_anchor.cumulative_rework_load",
+            "request_anchor.peak_done_load",
+            "tasks.T-01.complexity",
+            "workers.impl-1.recall_tier",
+        ):
+            self.assertIn(token, proc_s2.stderr)
+
+        # 5. Conflicting v1 and v2 model-catalog.json report legacy fields cleanly
         v1_cat = self.root / "v1_catalog.json"
         v1_cat.write_text(
             json.dumps(
@@ -1037,7 +1113,47 @@ class TestPMTrackV070(PMTrackTestBase):
         ):
             self.assertIn(token, err_c1)
 
-        # 5. Stale artifact-dir reports *-playbook.md refs and old PROGRESS.md headings
+        v2_cat = self.root / "v2_catalog.json"
+        v2_cat.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "models": {
+                        "v2-model": {
+                            "vendor": "openai",
+                            "supports_vision": True,
+                            "recall_tier": "deep",
+                            "dimensions": {
+                                "planning_and_precision": "strong",
+                                "agentic_coding": "strong",
+                                "critique_discipline": "standard",
+                                "context_durability": "deep",
+                            },
+                            "local_stats": {
+                                "by_complexity": {"hard": {"tasks_total": 1}},
+                                "by_project": {
+                                    "ProjA": {"by_complexity": {"hard": {"tasks_total": 1}}}
+                                },
+                            },
+                        }
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        rc_c2, _, err_c2 = self.run_cli("check-schema", "--no-schedule", "--catalog", str(v2_cat))
+        self.assertEqual(rc_c2, 1)
+        for token in (
+            "schema_version is 2",
+            "recall_tier",
+            "dimensions.context_durability",
+            "local_stats.by_complexity",
+            "by_project.ProjA.by_complexity",
+        ):
+            self.assertIn(token, err_c2)
+
+        # 6. Stale artifact-dir reports *-playbook.md refs and old PROGRESS.md headings
         stale_art = self.root / "stale_art"
         (stale_art / "briefs").mkdir(parents=True)
         (stale_art / "briefs" / "T-01.md").write_text(
@@ -1061,49 +1177,141 @@ class TestPMTrackV070(PMTrackTestBase):
         ):
             self.assertIn(token, err_a1)
 
-    def test_strict_schema_v2_rejection_on_v1_schedule_and_catalog(self) -> None:
-        # Reject v1 schedule.json on validate, render, and add-task with hint to check-schema
-        self.state_file.write_text(
-            json.dumps({"schema_version": 1, "project": "Legacy", "milestones": {}, "tasks": {}}),
-            encoding="utf-8",
-        )
-        for argv in (
-            ("validate",),
-            ("render", "--out", str(self.progress_file)),
-            (
-                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Blocked",
-                "--owner-worker", "impl-1", "--files", "a.py",
-            ),
-        ):
-            rc, _, err = self.run_cli(*argv)
-            self.assertEqual(rc, 1, f"Expected exit 1 for {argv}")
-            self.assertIn("check-schema", err)
-
-        # Reject v1 model-catalog.json on sync-models and model-stats --catalog
-        self.init_default(depth=1)
-        v1_cat = self.root / "v1_reject_catalog.json"
-        v1_cat.write_text(
+        # 7. Obsolete v0.8.0 enum and field names flagged by check-schema and strict catalog load
+        obsolete_sched = self.root / "obsolete_enums_schedule.json"
+        obsolete_sched.write_text(
             json.dumps(
                 {
-                    "schema_version": 1,
+                    "schema_version": 3,
+                    "project": "ObsEnum",
+                    "depth": 1,
+                    "wip_limits": {"author": 3, "review": 2},
+                    "integrity_mode": "development",
+                    "last_milestone_seq": 0,
+                    "milestones": {
+                        "M1": {"id": "M1", "title": "Old", "active": False, "status": "completed"}
+                    },
+                    "tasks": {
+                        "T-01": {"id": "T-01", "milestone": "M1", "wave": "active"}
+                    },
+                    "workers": {},
+                    "issues": {
+                        "I-01": {"id": "I-01", "kind": "risk", "severity": "high", "title": "Legacy"}
+                    },
+                    "metrics": {},
+                    "completion_history": [],
+                    "replan_log": [],
+                    "vendor_cooldowns": {},
+                    "request_anchor": {"locked": False},
+                    "requirements": {
+                        "REQ-1": {"id": "REQ-1", "kind": "should", "title": "Old should", "status": "active"},
+                        "REQ-2": {"id": "REQ-2", "kind": "could", "title": "Old could", "status": "active"},
+                    },
+                    "sources": {},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        obsolete_cat = self.root / "obsolete_cost_tier_catalog.json"
+        obsolete_cat.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
                     "models": {
-                        "old-model": {"vendor": "openai", "capability_tier": "standard"}
+                        "m-cost": {
+                            "vendor": "openai",
+                            "supports_vision": True,
+                            "cost_tier": "standard",
+                            "dimensions": {
+                                "planning_and_precision": "standard",
+                                "agentic_coding": "standard",
+                                "critique_discipline": "standard",
+                            },
+                        }
                     },
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
-        rc_sm, _, err_sm = self.run_cli(
-            "sync-models", "--models-json", json.dumps(["gpt-5"]),
-            "--catalog", str(v1_cat), "--offline",
+        proc_obs = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
+                "check-schema", "-f", str(obsolete_sched), "--catalog", str(obsolete_cat),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        self.assertEqual(rc_sm, 1)
-        self.assertIn("check-schema", err_sm)
+        self.assertEqual(proc_obs.returncode, 1)
+        for token in (
+            "milestones.M1.status is 'completed'",
+            "tasks.T-01.wave",
+            "issues.I-01.severity",
+            "requirements.REQ-1.kind is 'should'",
+            "requirements.REQ-2.kind is 'could'",
+            "models.m-cost.cost_tier",
+        ):
+            self.assertIn(token, proc_obs.stderr)
+        with self.assertRaises(ValueError):
+            pm_track_lib.load_local_catalog_models(obsolete_cat, strict=True)
 
-        rc_ms, _, err_ms = self.run_cli("model-stats", "--catalog", str(v1_cat))
-        self.assertEqual(rc_ms, 1)
-        self.assertIn("check-schema", err_ms)
+    def test_strict_schema_v3_rejection_on_v1_and_v2_schedule_and_catalog(self) -> None:
+        # Reject both v1 and v2 schedule.json on load_schedule, validate, render, and add-task
+        for bad_ver in (1, 2):
+            self.state_file.write_text(
+                json.dumps({"schema_version": bad_ver, "project": "Legacy", "milestones": {}, "tasks": {}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                pm_track.load_schedule(self.state_file)
+            for argv in (
+                ("validate",),
+                ("render", "--out", str(self.progress_file)),
+                (
+                    "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Blocked",
+                    "--owner-worker", "impl-1", "--files", "a.py",
+                ),
+            ):
+                rc, _, err = self.run_cli(*argv)
+                self.assertEqual(rc, 1, f"Expected exit 1 for v{bad_ver} {argv}")
+                self.assertIn("check-schema", err)
+
+        # Reject both v1 and v2 model-catalog.json on sync-models and model-stats --catalog
+        self.init_default(depth=1)
+        for bad_ver in (1, 2):
+            bad_cat = self.root / f"v{bad_ver}_reject_catalog.json"
+            bad_cat.write_text(
+                json.dumps(
+                    {
+                        "schema_version": bad_ver,
+                        "models": {
+                            "old-model": {
+                                "vendor": "openai",
+                                "supports_vision": True,
+                                "dimensions": {
+                                    "planning_and_precision": "standard",
+                                    "agentic_coding": "standard",
+                                    "critique_discipline": "standard",
+                                },
+                            }
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            rc_sm, _, err_sm = self.run_cli(
+                "sync-models", "--models-json", json.dumps(["gpt-5"]),
+                "--catalog", str(bad_cat), "--offline",
+            )
+            self.assertEqual(rc_sm, 1)
+            self.assertIn("check-schema", err_sm)
+
+            rc_ms, _, err_ms = self.run_cli("model-stats", "--catalog", str(bad_cat))
+            self.assertEqual(rc_ms, 1)
+            self.assertIn("check-schema", err_ms)
 
 
 if __name__ == "__main__":

@@ -18,33 +18,28 @@ if _SCRIPT_DIR not in sys.path:
 
 from pm_track_lib import (  # noqa: E402
     CLOSED_MILESTONE_STATUSES,
-    COMPLEXITY_LOAD_WEIGHTS,
     DROPPED_MILESTONE_STATUSES,
     EPSILON,
     GC_CORE_FILES,
     INACTIVE_TASK_STATUSES,
     MODEL_STAT_KEYS,
-    RECALL_ROTATION_BUDGETS,
     RESERVED_WORKER_NAMES,
     SCHEMA_VERSION,
     UPGRADEABLE_VARIANT_EVIDENCE,
-    VALID_COMPLEXITIES,
-    VALID_COST_TIERS,
     VALID_DIMENSION_TIERS,
     VALID_INTEGRITY_MODES,
     VALID_ISSUE_KINDS,
-    VALID_ISSUE_SEVERITIES,
     VALID_METRIC_OPS,
     VALID_MILESTONE_STATUSES,
-    VALID_RECALL_TIERS,
+    VALID_PROBE_KINDS,
     VALID_REQ_KINDS,
     VALID_REQ_STATUSES,
     VALID_SOURCE_TIERS,
     VALID_TASK_KINDS,
     VALID_TASK_STATUSES,
-    VALID_WAVES,
     VALID_WORKSPACES,
     WORKER_NAME_RE,
+    analyze_code_structure,
     append_replan_log,
     atomic_write_text,
     build_worker_tree_lines,
@@ -78,10 +73,9 @@ from pm_track_lib import (  # noqa: E402
     cmd_prepare_isolated_review,
     cmd_record_review,
     cmd_render,
+    cmd_resolve_challenge,
     cmd_run_verify,
     cmd_set_metric,
-    cmd_set_profile,
-    cmd_set_seq,
     cmd_set_task_status,
     cmd_switch_model,
     cmd_sync_models,
@@ -94,15 +88,18 @@ from pm_track_lib import (  # noqa: E402
     compute_dag_blocking,
     compute_file_sha256,
     compute_model_stats,
-    compute_req_change_cost,
-    compute_worker_staleness,
+    compute_req_impact,
+    compute_worker_reuse_facts,
     detect_cycles_kahn,
+    detect_vacuous_probe_output,
+    emit_jit_hints,
     empty_model_stat_entry,
     escape_md_cell,
     escape_mermaid_label,
     evaluate_metrics,
     extract_url_host,
     file_lock,
+    find_worker_reuse_warnings,
     format_md_code,
     get_anchor_mirror_path,
     get_guards_path,
@@ -166,14 +163,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", parents=[file_parent], help="Initialize schedule.json.")
     p_init.add_argument("--project", required=True, help="Project name.")
-    p_init.add_argument(
-        "--profile",
-        default="adaptive",
-        help="Selected process profile (default: adaptive).",
-    )
     p_init.add_argument("--depth", type=int, choices=(1, 2, 3), required=True, help="Hierarchy depth (1, 2, or 3).")
-    p_init.add_argument("--wip-author", type=int, default=3, help="Max concurrent in_progress tasks (default: 3).")
-    p_init.add_argument("--wip-review", type=int, default=2, help="Max concurrent in_review tasks (default: 2).")
+    p_init.add_argument("--wip-author", type=int, default=3, help="Max concurrent in_progress tasks (default: 3; 0 disables).")
+    p_init.add_argument("--wip-review", type=int, default=2, help="Max concurrent in_review tasks (default: 2; 0 disables).")
     p_init.add_argument(
         "--integrity-mode",
         choices=VALID_INTEGRITY_MODES,
@@ -231,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_areq = sub.add_parser("add-req", parents=[file_parent], help="Register a structured requirement.")
     p_areq.add_argument("--id", required=True, help="Requirement ID (for example REQ-01).")
-    p_areq.add_argument("--kind", choices=VALID_REQ_KINDS, required=True, help="Requirement priority (must, should, could, wont).")
+    p_areq.add_argument("--kind", choices=VALID_REQ_KINDS, required=True, help="Requirement priority (must, optional, or wont).")
     p_areq.add_argument("--title", required=True, help="Requirement description.")
     p_areq.add_argument("--sources", default="", help="Optional comma-separated external source IDs.")
     p_areq.add_argument("--reason", default=None, help="Reason (required after request anchor is locked).")
@@ -241,19 +233,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_ureq = sub.add_parser(
         "update-req",
         parents=[file_parent],
-        help="Update a requirement with cost-tier checks and optional affected task reopen.",
+        help="Update a requirement with causal DAG impact checks and optional affected task reopen.",
     )
     p_ureq.add_argument("--id", required=True, help="Requirement ID.")
     p_ureq.add_argument("--title", default=None, help="Updated requirement title.")
-    p_ureq.add_argument("--kind", choices=VALID_REQ_KINDS, default=None, help="Updated requirement priority.")
+    p_ureq.add_argument("--kind", choices=VALID_REQ_KINDS, default=None, help="Updated requirement priority (must, optional, or wont).")
     p_ureq.add_argument("--status", choices=VALID_REQ_STATUSES, default=None, help="Updated status (active or dropped).")
     p_ureq.add_argument("--sources", default=None, help="Comma-separated source IDs (replaces existing list).")
     p_ureq.add_argument("--reason", required=True, help="Non-empty reason for the requirement change.")
-    p_ureq.add_argument("--confirm-cost", choices=VALID_COST_TIERS, default=None, help="Confirmed rework cost tier.")
+    p_ureq.add_argument("--confirm-rework", action="store_true", help="Confirm rework on impacted verified tasks.")
     p_ureq.add_argument("--reopen-affected", action="store_true", help="Reset affected done/in_review tasks and closed milestones.")
     p_ureq.add_argument("--keep-done", action="store_true", help="Keep done tasks when relaxing a requirement.")
     p_ureq.add_argument("--request-file", default=None, help="Optional path to REQUEST.md to refresh hash.")
-    p_ureq.add_argument("--dry-run", action="store_true", help="Print JSON cost breakdown without modifying state.")
+    p_ureq.add_argument("--dry-run", action="store_true", help="Print JSON impact breakdown without modifying state.")
     p_ureq.set_defaults(handler=cmd_update_req)
 
     p_ci = sub.add_parser(
@@ -279,7 +271,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sch = sub.add_parser(
         "check-schema",
         parents=[file_parent],
-        help="Check schedule.json, model-catalog.json, and artifact files for schema_version 2 conflicts.",
+        help="Check schedule.json, model-catalog.json, and artifact files for schema_version 3 conflicts.",
     )
     p_sch.add_argument(
         "--no-schedule",
@@ -340,14 +332,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ams.add_argument(
         "--reopen",
         action="store_true",
-        help="Reopen a closed, completed, or dropped milestone (requires explicit --reason).",
+        help="Reopen a closed or dropped milestone (requires explicit --reason).",
     )
     p_ams.add_argument("--reason", default=None, help="Reason for activation or reopen.")
     p_ams.set_defaults(handler=cmd_activate_milestone)
 
     p_cms = sub.add_parser("close-milestone", parents=[file_parent], help="Close a milestone.")
     p_cms.add_argument("--id", required=True, help="Milestone ID to close.")
-    p_cms.add_argument("--force", action="store_true", help="Force close even with open high-severity issues or active workers.")
+    p_cms.add_argument("--force", action="store_true", help="Force close even with open blocking issues or active workers.")
     p_cms.add_argument("--seq", type=int, default=None, help="Optional board sequence number to update completion history.")
     p_cms.set_defaults(handler=cmd_close_milestone)
 
@@ -373,25 +365,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_task.add_argument("--deps", default="", help="Comma-separated dependency task IDs.")
     p_task.add_argument(
-        "--complexity",
-        choices=VALID_COMPLEXITIES,
-        default="coupled",
-        help="Task complexity load weight (routine, coupled, or hard; default: coupled).",
-    )
-    p_task.add_argument(
         "--kind",
         choices=VALID_TASK_KINDS,
         default="feature",
-        help="Task kind (feature, bugfix, refactor, spike, or test; default: feature).",
+        help="Task kind (feature, bugfix, refactor, spike, test, or benchmark; default: feature).",
     )
     p_task.add_argument(
         "--competitive-group",
         default=None,
         help="Optional competitive spike group ID allowing parallel overlap with a single winner.",
     )
-    p_task.add_argument("--wave", choices=VALID_WAVES, default="active", help="Planning wave (active or future).")
     p_task.add_argument("--reqs", default="", help="Optional comma-separated requirement IDs linked to this task.")
     p_task.add_argument("--sources", default="", help="Optional comma-separated external source IDs linked to this task.")
+    p_task.add_argument(
+        "--require-adversarial",
+        action="store_true",
+        help="Require a fresh passing adversarial verification run before task completion.",
+    )
     p_task.set_defaults(handler=cmd_add_task)
 
     p_utask = sub.add_parser("update-task", parents=[file_parent], help="Update fields of an active non-done task.")
@@ -406,25 +396,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_utask.add_argument("--deps", default=None, help="Comma-separated dependency task IDs (replaces existing list).")
     p_utask.add_argument(
-        "--complexity",
-        choices=VALID_COMPLEXITIES,
-        default=None,
-        help="New task complexity (routine, coupled, or hard).",
-    )
-    p_utask.add_argument(
         "--kind",
         choices=VALID_TASK_KINDS,
         default=None,
-        help="New task kind (feature, bugfix, refactor, spike, or test).",
+        help="New task kind (feature, bugfix, refactor, spike, test, or benchmark).",
     )
     p_utask.add_argument(
         "--competitive-group",
         default=None,
         help="New competitive spike group ID (pass empty string to clear).",
     )
-    p_utask.add_argument("--wave", choices=VALID_WAVES, default=None, help="New planning wave.")
     p_utask.add_argument("--reqs", default=None, help="Comma-separated requirement IDs (replaces existing list).")
     p_utask.add_argument("--sources", default=None, help="Comma-separated external source IDs (replaces existing list).")
+    p_utask.add_argument(
+        "--require-adversarial",
+        action="store_true",
+        default=None,
+        help="Require a fresh passing adversarial verification run before task completion.",
+    )
     p_utask.add_argument("--reason", default="plan update", help="Reason for the update (default: plan update).")
     p_utask.set_defaults(handler=cmd_update_task)
 
@@ -449,11 +438,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove this task from downstream active tasks.",
     )
     p_ctask.set_defaults(handler=cmd_cancel_task)
-
-    p_prof = sub.add_parser("set-profile", parents=[file_parent], help="Update the project process profile.")
-    p_prof.add_argument("--profile", required=True, help="New process profile name.")
-    p_prof.add_argument("--reason", required=True, help="Reason for profile change.")
-    p_prof.set_defaults(handler=cmd_set_profile)
 
     p_status = sub.add_parser("set-task-status", parents=[file_parent], help="Update task status with schedule checks.")
     p_status.add_argument("--id", required=True, help="Task ID.")
@@ -540,6 +524,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Mark this verification run as a failing bug reproduction check.",
     )
+    p_verify.add_argument(
+        "--adversarial",
+        action="store_true",
+        help="Mark this verification run as an independent adversarial or stress check.",
+    )
+    p_verify.add_argument(
+        "--probe-kind",
+        choices=VALID_PROBE_KINDS,
+        default=None,
+        help="Optional adversarial probe category (implies --adversarial).",
+    )
     p_verify.set_defaults(handler=cmd_run_verify)
 
     p_rev = sub.add_parser("record-review", parents=[file_parent], help="Record an independent review result.")
@@ -549,6 +544,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--review-file", default=None, help="Optional path to review report.")
     p_rev.add_argument("--round", type=int, default=None, help="Optional review round number.")
     p_rev.set_defaults(handler=cmd_record_review)
+
+    p_chal = sub.add_parser(
+        "resolve-challenge",
+        parents=[file_parent],
+        help="Resolve an active architecture challenge block on a task with a registered challenger worker.",
+    )
+    p_chal.add_argument("--task", required=True, help="Task ID.")
+    p_chal.add_argument("--challenger", required=True, help="Registered worker name with role 'challenger'.")
+    p_chal.add_argument("--decision", choices=("replan", "continue"), required=True, help="Challenge decision.")
+    p_chal.add_argument("--reason", required=True, help="Non-empty rationale for the challenge decision.")
+    p_chal.add_argument("--review-file", default=None, help="Optional path to challenger review report.")
+    p_chal.set_defaults(handler=cmd_resolve_challenge)
 
     p_comp = sub.add_parser(
         "complete-task",
@@ -575,6 +582,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--render-out", default=None, help="Optional output path to render PROGRESS.md atomically.")
     p_comp.add_argument("--verify-log", default=None, help="Optional path to an existing verification log file to record atomically.")
     p_comp.add_argument("--verify-cmd", default=None, help="Optional command label recorded with --verify-log.")
+    p_comp.add_argument("--probe-log", default=None, help="Optional path to an existing adversarial or stress probe log file.")
+    p_comp.add_argument(
+        "--probe-kind",
+        choices=VALID_PROBE_KINDS,
+        default=None,
+        help="Optional adversarial probe category recorded with --probe-log.",
+    )
     p_comp.add_argument(
         "--check-files",
         action="store_true",
@@ -633,12 +647,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--artifact-dir",
         default=None,
         help="Optional artifact directory for worker guard boundaries.",
-    )
-    p_worker.add_argument(
-        "--recall-tier",
-        choices=("deep", "standard", "shallow"),
-        default=None,
-        help="Optional long-context recall tier override for rotation checks.",
     )
     p_worker.add_argument(
         "--catalog",
@@ -703,7 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_issue = sub.add_parser("add-issue", parents=[file_parent], help="Add a risk, issue, assumption, dependency, or dead-end entry.")
     p_issue.add_argument("--id", required=True, help="Issue ID.")
     p_issue.add_argument("--kind", choices=VALID_ISSUE_KINDS, required=True, help="Issue category.")
-    p_issue.add_argument("--severity", choices=VALID_ISSUE_SEVERITIES, required=True, help="Severity level.")
+    p_issue.add_argument("--blocking", action="store_true", default=False, help="Mark this issue as blocking milestone closure.")
     p_issue.add_argument("--title", required=True, help="Short description.")
     p_issue.add_argument("--owner", required=True, help="Responsible worker or coordinator.")
     p_issue.add_argument("--milestone", default=None, help="Optional milestone ID.")
@@ -728,14 +736,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_met.add_argument("--clear", action="store_true", help="Remove this metric baseline.")
     p_met.set_defaults(handler=cmd_set_metric)
 
-    p_seq = sub.add_parser("set-seq", parents=[file_parent], help="Update last_milestone_seq and record completion snapshot.")
-    p_seq.add_argument("--seq", type=int, required=True, help="Latest milestone board sequence number.")
-    p_seq.set_defaults(handler=cmd_set_seq)
-
     p_code = sub.add_parser(
         "check-code",
         parents=[file_parent],
-        help="Run static line-limit, layer-order, and stray temporary or cache file checks.",
+        help="Run static code structure checks, duplicate detection, and whole-repo diagnostics.",
     )
     p_code.add_argument("--repo-dir", default=None, help="Target repository directory to inspect.")
     p_code.add_argument("--ssh-host", default=None, help="Optional SSH host for remote code structure checks.")
@@ -743,13 +747,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-source-lines",
         type=int,
         default=None,
-        help="Max lines per source file (default: saved rule or 1000; 0 disables).",
+        help="Optional max lines per source file (default: saved rule or 0 disabled).",
     )
     p_code.add_argument(
         "--max-test-lines",
         type=int,
         default=None,
-        help="Max lines per test file (default: saved rule or 2000; 0 disables).",
+        help="Optional max lines per test file (default: saved rule or 0 disabled).",
     )
     p_code.add_argument(
         "--layer-order",
@@ -759,12 +763,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_code.add_argument(
         "--save-baseline",
         action="store_true",
-        help="Persist measured line counts for pre-existing oversized files into schedule.json.",
+        help="Persist repository file-count and line-count baseline, duplicate hashes, and oversized line counts into schedule.json.",
     )
     p_code.add_argument(
         "--save-rules",
         action="store_true",
         help="Persist max-source-lines, max-test-lines, and layer-order into schedule.json.",
+    )
+    p_code.add_argument(
+        "--allow-duplicates",
+        action="store_true",
+        help="Downgrade new cross-file duplicate blocks from violations to informational report entries.",
+    )
+    p_code.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Include import coupling, recent Git churn, and untested source directories.",
+    )
+    p_code.add_argument(
+        "--report-out",
+        default=None,
+        help="Optional path to write the full JSON check-code report to disk.",
     )
     p_code.set_defaults(handler=cmd_check_code)
 

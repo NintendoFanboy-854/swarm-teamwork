@@ -24,7 +24,7 @@ import pm_track  # noqa: E402
 from test_pm_track import PMTrackTestBase  # noqa: E402
 
 
-def _v2_catalog_entry(
+def _v3_catalog_entry(
     display_name: str,
     *,
     vendor: str = "other",
@@ -39,7 +39,6 @@ def _v2_catalog_entry(
             "planning_and_precision": "standard",
             "agentic_coding": "standard",
             "critique_discipline": "standard",
-            "long_context_recall": "standard",
         },
     }
     entry.update(extra)
@@ -49,7 +48,7 @@ def _v2_catalog_entry(
 class TestPMTrackMaint(PMTrackTestBase):
     """Tests for render, format_md_code, gc, model-stats, switch-model, cooldowns, and quota."""
 
-    def test_set_seq_and_render_progress_markdown(self) -> None:
+    def test_seq_history_and_render_progress_markdown(self) -> None:
         self.init_default(depth=2, wip_author=3, wip_review=2, integrity_mode="benchmark")
         self.run_cli("add-milestone", "--id", "M1", "--title", "Foundation", "--active")
         self.run_cli(
@@ -66,19 +65,21 @@ class TestPMTrackMaint(PMTrackTestBase):
         )
         self.run_cli(
             "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Build parser",
-            "--owner-worker", "impl-core", "--files", "src/parser.py", "--wave", "active",
+            "--owner-worker", "impl-core", "--files", "src/parser.py",
         )
         self.run_cli(
             "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Build CLI",
-            "--owner-worker", "impl-core", "--files", "src/cli.py", "--deps", "T-01", "--wave", "active",
+            "--owner-worker", "impl-core", "--files", "src/cli.py", "--deps", "T-01",
         )
         self.run_cli(
-            "add-issue", "--id", "R-01", "--kind", "dependency", "--severity", "medium",
+            "add-issue", "--id", "R-01", "--kind", "dependency",
             "--title", "Confirm CLI exit codes", "--owner", "orch-m1", "--milestone", "M1",
         )
-        self.assertEqual(self.run_cli("set-seq", "--seq", "10")[0], 0)
+        art_seq = self.root / "seq_art"
+        art_seq.mkdir()
+        self.assertEqual(self.run_cli("gc", "--artifact-dir", str(art_seq), "--seq", "10")[0], 0)
 
-        # Complete T-01
+        # Complete T-01 atomically with --seq 24
         pass_cmd = f'"{sys.executable}" -c "print(\'parser-ok\')"'
         self.assertEqual(
             self.run_cli(
@@ -89,21 +90,18 @@ class TestPMTrackMaint(PMTrackTestBase):
         )
         self.assertEqual(
             self.run_cli(
-                "record-review", "--task", "T-01", "--reviewer", "crit-core", "--result", "pass",
-                "--review-file", "reviews/T-01-r1.md",
+                "complete-task", "--id", "T-01", "--reviewer", "crit-core",
+                "--review-file", "reviews/T-01-r1.md", "--seq", "24",
             )[0],
             0,
         )
-        self.assertEqual(self.run_cli("set-task-status", "--id", "T-01", "--status", "done")[0], 0)
-        self.assertEqual(self.run_cli("set-seq", "--seq", "24")[0], 0)
         self.assertEqual(self.run_cli("validate")[0], 0)
 
         r_code, _, r_err = self.run_cli("render", "--out", str(self.progress_file))
         self.assertEqual(r_code, 0, r_err)
         md = self.progress_file.read_text(encoding="utf-8")
 
-        # Check all 7 required sections and content
-        self.assertIn("Interface Stubs First", md)
+        # Check all required sections and content
         self.assertIn("2 tier(s)", md)
         self.assertIn("`benchmark`", md)
         self.assertIn("`24`", md)
@@ -115,10 +113,11 @@ class TestPMTrackMaint(PMTrackTestBase):
         self.assertIn("xychart-beta", md)
         self.assertIn("100%", md)
         self.assertIn("0%", md)
-        self.assertIn("| Task | Milestone | Complexity | Kind | Status | Owner | Blocks | Depth | Last Verify (s) | Rejections | Dependencies |", md)
+        self.assertIn("| Task | Milestone | Kind | Status | Owner | Blocks | Depth | Last Verify (s) | Rejections | Dependencies |", md)
         self.assertIn("orch-m1", md)
         self.assertIn("impl-core", md)
         self.assertIn("R-01", md)
+        self.assertIn("| `R-01` | `dependency` | no |", md)
         self.assertIn("pass by crit-core", md)
 
         # Forbidden syntax and prose checks
@@ -155,10 +154,14 @@ class TestPMTrackMaint(PMTrackTestBase):
             0,
         )
         self.assertEqual(
-            self.run_cli("set-profile", "--profile", "Lean Iterative", "--reason", "Reduced scope")[0],
+            self.run_cli(
+                "update-task", "--id", "T-01", "--title", "Active core v2", "--reason", "Clarified scope"
+            )[0],
             0,
         )
-        self.assertEqual(self.run_cli("set-seq", "--seq", "42")[0], 0)
+        art_seq = self.root / "seq_art2"
+        art_seq.mkdir()
+        self.assertEqual(self.run_cli("gc", "--artifact-dir", str(art_seq), "--seq", "42")[0], 0)
         self.assertEqual(self.run_cli("validate")[0], 0)
 
         # Verify completion snapshot excludes inactive tasks (1 active, 0 done)
@@ -189,8 +192,8 @@ class TestPMTrackMaint(PMTrackTestBase):
         self.assertIn("`cancel-task`", sec8)
         self.assertIn("`T-02`", sec8)
         self.assertIn("Consolidated into T-01", sec8)
-        self.assertIn("`set-profile`", sec8)
-        self.assertIn("Interface Stubs First -> Lean Iterative", sec8)
+        self.assertIn("`update-task`", sec8)
+        self.assertIn("Active core -> Active core v2", sec8)
 
         # Forbidden prose/syntax checks still hold
         self.assertNotIn("gantt", md.lower())
@@ -658,11 +661,11 @@ class TestPMTrackMaint(PMTrackTestBase):
         # 3. Safe catalog merge without clobbering existing fields or inventing fake entries
         catalog_path = self.root / "model-catalog.json"
         initial_catalog = {
-            "schema_version": 2,
+            "schema_version": 3,
             "models": {
-                "model-alpha": _v2_catalog_entry("Alpha Coding", strengths=["Fast refactors"]),
-                "model-beta": _v2_catalog_entry("Beta Reasoning"),
-                "model-untouched": _v2_catalog_entry("Unused Model"),
+                "model-alpha": _v3_catalog_entry("Alpha Coding", strengths=["Fast refactors"]),
+                "model-beta": _v3_catalog_entry("Beta Reasoning"),
+                "model-untouched": _v3_catalog_entry("Unused Model"),
             },
         }
         catalog_path.write_text(json.dumps(initial_catalog, indent=2), encoding="utf-8")
@@ -817,7 +820,7 @@ class TestPMTrackMaint(PMTrackTestBase):
         sched_a = self.root / "project_a.json"
         self.state_file = sched_a
         self.assertEqual(
-            self.run_cli("init", "--project", "ProjectA", "--profile", "Focused", "--depth", "1")[0],
+            self.run_cli("init", "--project", "ProjectA", "--depth", "1")[0],
             0,
         )
         self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
@@ -868,12 +871,12 @@ class TestPMTrackMaint(PMTrackTestBase):
         self.complete_task("T-01", reviewer="crit-a")
         self.complete_task("T-02", reviewer="crit-a")
 
-        # Schema v2 catalog with prior project local_stats on model-verified + various variant_evidence states
+        # Schema v3 catalog with prior project local_stats on model-verified + various variant_evidence states
         catalog_path = self.root / "catalog.json"
         catalog_data = {
-            "schema_version": 2,
+            "schema_version": 3,
             "models": {
-                "model-verified": _v2_catalog_entry(
+                "model-verified": _v3_catalog_entry(
                     "Verified Model",
                     variant_evidence="variant_verified",
                     local_stats={
@@ -901,13 +904,13 @@ class TestPMTrackMaint(PMTrackTestBase):
                         "updated_at": "2026-01-01T00:00:00Z",
                     },
                 ),
-                "model-unverified": _v2_catalog_entry(
+                "model-unverified": _v3_catalog_entry(
                     "Unverified Model", variant_evidence="unverified"
                 ),
-                "model-inferred": _v2_catalog_entry(
+                "model-inferred": _v3_catalog_entry(
                     "Inferred Verifier", variant_evidence="inferred_from_family"
                 ),
-                "model-no-activity": _v2_catalog_entry(
+                "model-no-activity": _v3_catalog_entry(
                     "Idle Model", variant_evidence="unverified"
                 ),
             },
@@ -948,7 +951,7 @@ class TestPMTrackMaint(PMTrackTestBase):
         sched_b = self.root / "project_b.json"
         self.state_file = sched_b
         self.assertEqual(
-            self.run_cli("init", "--project", "ProjectB", "--profile", "Focused", "--depth", "1")[0],
+            self.run_cli("init", "--project", "ProjectB", "--depth", "1")[0],
             0,
         )
         self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
@@ -1185,8 +1188,8 @@ class TestPMTrackMaint(PMTrackTestBase):
         mermaid_blocks = re.findall(r"```mermaid\n(.*?)```", md, flags=re.DOTALL)
         self.assertEqual(len(mermaid_blocks), 2)
         flow_block = mermaid_blocks[0]
-        self.assertIn('T_01["T-01: Core Engine (100%, coupled, blocks 0)"]', flow_block)
-        self.assertIn('T_02["T-02: Side Docs (0%, coupled, blocks 0)"]', flow_block)
+        self.assertIn('T_01["T-01: Core Engine (100%, blocks 0)"]', flow_block)
+        self.assertIn('T_02["T-02: Side Docs (0%, blocks 0)"]', flow_block)
         for block in mermaid_blocks:
             self.assertNotIn("classDef", block)
             self.assertNotIn("style ", block)
@@ -1296,8 +1299,8 @@ class TestPMTrackMaint(PMTrackTestBase):
         catalog_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 2,
-                    "models": {"model-v2": _v2_catalog_entry("V2", variant_evidence="unverified")},
+                    "schema_version": 3,
+                    "models": {"model-v2": _v3_catalog_entry("V2", variant_evidence="unverified")},
                 },
                 indent=2,
             ),
@@ -1707,15 +1710,14 @@ class TestPMTrackMaint(PMTrackTestBase):
         self.run_cli("kill-worker", "--name", "impl-old")
         self.run_cli("kill-worker", "--name", "lead-old")
 
-        # Set seq=10, then verify decreasing seq is rejected across set-seq, close-milestone, complete-task, gc
-        self.assertEqual(self.run_cli("set-seq", "--seq", "10")[0], 0)
-        self.assertEqual(self.run_cli("set-seq", "--seq", "10")[0], 0)
-        self.assertEqual(len(self.load_state()["completion_history"]), 1)
-
-        self.assertNotEqual(self.run_cli("set-seq", "--seq", "9")[0], 0)
-        self.assertNotEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "5")[0], 0)
+        # Set seq=10 via gc, then verify decreasing seq is rejected across close-milestone and gc
         art = self.root / "art"
         art.mkdir()
+        self.assertEqual(self.run_cli("gc", "--artifact-dir", str(art), "--seq", "10")[0], 0)
+        self.assertEqual(self.run_cli("gc", "--artifact-dir", str(art), "--seq", "10")[0], 0)
+        self.assertEqual(len(self.load_state()["completion_history"]), 1)
+
+        self.assertNotEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "5")[0], 0)
         self.assertNotEqual(self.run_cli("gc", "--artifact-dir", str(art), "--seq", "8")[0], 0)
         self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "12")[0], 0)
 

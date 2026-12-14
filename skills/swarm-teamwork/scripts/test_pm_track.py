@@ -66,7 +66,7 @@ class PMTrackTestBase(unittest.TestCase):
         integrity_mode: str = "demo",
     ) -> None:
         code, _, err = self.run_cli(
-            "init", "--project", "DemoApp", "--profile", "Interface Stubs First",
+            "init", "--project", "DemoApp",
             "--depth", str(depth), "--wip-author", str(wip_author),
             "--wip-review", str(wip_review), "--integrity-mode", integrity_mode,
         )
@@ -98,14 +98,14 @@ class TestPMTrackCore(PMTrackTestBase):
 
     def test_init_and_file_flag_positions(self) -> None:
         code, _, err = self.run_cli(
-            "init", "--project", "Alpha", "--profile", "Focused", "--depth", "1",
+            "init", "--project", "Alpha", "--depth", "1",
             file_after=True,
         )
         self.assertEqual(code, 0, err)
         data = self.load_state()
-        self.assertEqual(data["schema_version"], 2)
+        self.assertEqual(data["schema_version"], 3)
         self.assertEqual(data["project"], "Alpha")
-        self.assertEqual(data["profile"], "Focused")
+        self.assertNotIn("profile", data)
         self.assertEqual(data["depth"], 1)
         self.assertEqual(data["wip_limits"], {"author": 3, "review": 2})
         self.assertEqual(data["integrity_mode"], "development")
@@ -127,7 +127,7 @@ class TestPMTrackCore(PMTrackTestBase):
                 str(SCRIPT_DIR / "pm_track.py"),
                 "-f",
                 str(self.state_file),
-                "init", "--project", "SubprocTest", "--profile", "Focused", "--depth", "1",
+                "init", "--project", "SubprocTest", "--depth", "1",
             ],
             capture_output=True,
             text=True,
@@ -145,8 +145,7 @@ class TestPMTrackCore(PMTrackTestBase):
         self.assertEqual(
             self.run_cli(
                 "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Contracts",
-                "--owner-worker", "impl-a", "--files", "src/contracts.py", "--complexity", "routine",
-                "--wave", "active",
+                "--owner-worker", "impl-a", "--files", "src/contracts.py",
             )[0],
             0,
         )
@@ -154,7 +153,6 @@ class TestPMTrackCore(PMTrackTestBase):
             self.run_cli(
                 "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Engine",
                 "--owner-worker", "impl-a", "--files", "src/engine.py", "--deps", "T-01",
-                "--complexity", "hard", "--wave", "active",
             )[0],
             0,
         )
@@ -162,7 +160,6 @@ class TestPMTrackCore(PMTrackTestBase):
             self.run_cli(
                 "add-task", "--id", "T-03", "--milestone", "M1", "--title", "Docs",
                 "--owner-worker", "impl-b", "--files", "docs/guide.md", "--deps", "T-01",
-                "--complexity", "routine", "--wave", "active",
             )[0],
             0,
         )
@@ -170,7 +167,6 @@ class TestPMTrackCore(PMTrackTestBase):
             self.run_cli(
                 "add-task", "--id", "T-04", "--milestone", "M1", "--title", "Integration",
                 "--owner-worker", "impl-b", "--files", "src/main.py", "--deps", "T-02,T-03",
-                "--complexity", "coupled", "--wave", "active",
             )[0],
             0,
         )
@@ -371,33 +367,66 @@ class TestPMTrackCore(PMTrackTestBase):
     def test_issues_and_closed_milestone_validation(self) -> None:
         self.init_default(depth=1)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Release", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "NonBlocking", "--active")
         self.run_cli(
             "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
             "--role", "implementer", "--model", "model-a", "--workspace", "share", "--milestone", "M1",
         )
-        self.run_cli(
-            "add-issue", "--id", "R-01", "--kind", "risk", "--severity", "high",
-            "--title", "Unresolved race condition", "--owner", "coordinator", "--milestone", "M1",
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "R-01", "--kind", "risk", "--blocking",
+                "--title", "Unresolved race condition", "--owner", "coordinator", "--milestone", "M1",
+            )[0],
+            0,
         )
-        self.run_cli(
-            "add-issue", "--id", "R-02", "--kind", "assumption", "--severity", "low",
-            "--title", "Minor doc wording", "--owner", "coordinator", "--milestone", "M1",
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "R-02", "--kind", "assumption",
+                "--title", "Minor doc wording", "--owner", "coordinator", "--milestone", "M1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "R-03", "--kind", "risk",
+                "--title", "Non-blocking note", "--owner", "coordinator", "--milestone", "M2",
+            )[0],
+            0,
         )
 
-        # Closing without --force must fail due to open high issue and active worker
+        st_issues = self.load_state()["issues"]
+        self.assertTrue(st_issues["R-01"]["blocking"])
+        self.assertFalse(st_issues["R-02"]["blocking"])
+        self.assertNotIn("severity", st_issues["R-01"])
+
+        # Render shows Blocking column with yes / no
+        self.assertEqual(self.run_cli("render", "--out", str(self.progress_file))[0], 0)
+        md = self.progress_file.read_text(encoding="utf-8")
+        self.assertIn("| ID | Kind | Blocking | Milestone | Scope | Owner | Status | Title | Resolution |", md)
+        self.assertIn("| `R-01` | `risk` | yes | `M1` |", md)
+        self.assertIn("| `R-02` | `assumption` | no | `M1` |", md)
+
+        # Default non-blocking issue R-03 does not block close-milestone M2
+        c_nb, _, e_nb = self.run_cli("close-milestone", "--id", "M2", "--seq", "1")
+        self.assertEqual(c_nb, 0, e_nb)
+
+        # Closing M1 without --force must fail due to open blocking issue and active worker
         c_code, _, c_err = self.run_cli("close-milestone", "--id", "M1")
         self.assertNotEqual(c_code, 0)
+        self.assertIn("open blocking issue", c_err)
         self.assertIn("R-01", c_err)
+        self.assertNotIn("R-02", c_err)
         self.assertIn("impl-1", c_err)
 
         # Force close so validate catches both invariant violations
         self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--force")[0], 0)
         v_code, _, v_err = self.run_cli("validate")
         self.assertNotEqual(v_code, 0)
+        self.assertIn("open blocking issue", v_err)
         self.assertIn("R-01", v_err)
         self.assertIn("impl-1", v_err)
 
-        # Close high issue and kill worker -> validate passes (low issue R-02 allowed)
+        # Close blocking issue and kill worker -> validate passes (non-blocking issue R-02 allowed)
         self.assertEqual(
             self.run_cli("close-issue", "--id", "R-01", "--resolution", "Fixed lock order")[0],
             0,
@@ -502,7 +531,7 @@ class TestPMTrackCore(PMTrackTestBase):
         code_ok, _, err_ok = self.run_cli(
             "update-task", "--id", "T-02", "--title", "Service v2", "--milestone", "M2",
             "--owner-worker", "impl-4", "--files", "src/service.py,src/old.py", "--deps", "T-01",
-            "--complexity", "hard", "--kind", "refactor", "--wave", "future",
+            "--kind", "refactor",
             "--reason", "Re-scoped for M2",
         )
         self.assertEqual(code_ok, 0, err_ok)
@@ -512,9 +541,9 @@ class TestPMTrackCore(PMTrackTestBase):
         self.assertEqual(t2["milestone"], "M2")
         self.assertEqual(t2["owner_worker"], "impl-4")
         self.assertEqual(t2["files"], ["src/service.py", "src/old.py"])
-        self.assertEqual(t2["complexity"], "hard")
+        self.assertNotIn("complexity", t2)
+        self.assertNotIn("wave", t2)
         self.assertEqual(t2["kind"], "refactor")
-        self.assertEqual(t2["wave"], "future")
 
         # Check replan_log entry
         log_entry = data["replan_log"][-1]
@@ -703,11 +732,14 @@ class TestPMTrackCore(PMTrackTestBase):
         self.run_cli("add-milestone", "--id", "M1", "--title", "Phase 1", "--active")
         self.run_cli("add-milestone", "--id", "M2", "--title", "Phase 2")
         self.run_cli("add-milestone", "--id", "M3", "--title", "Closed", "--status", "closed")
-        self.run_cli("add-milestone", "--id", "M4", "--title", "Completed", "--status", "completed")
+        self.assertNotEqual(
+            self.run_cli("add-milestone", "--id", "M4", "--title", "Completed", "--status", "completed")[0],
+            0,
+        )
         self.run_cli("add-milestone", "--id", "M5", "--title", "Dropped", "--status", "dropped")
 
-        # Reject activating closed, completed, or dropped milestones
-        for bad_ms in ("M3", "M4", "M5"):
+        # Reject activating closed or dropped milestones
+        for bad_ms in ("M3", "M5"):
             self.assertNotEqual(self.run_cli("activate-milestone", "--id", bad_ms)[0], 0)
 
         # Activate M2 with --deactivate-others
@@ -719,7 +751,7 @@ class TestPMTrackCore(PMTrackTestBase):
         self.assertTrue(data["milestones"]["M2"]["active"])
         self.assertEqual(data["milestones"]["M2"]["status"], "active")
         self.assertFalse(data["milestones"]["M1"]["active"])
-        self.assertNotIn(data["milestones"]["M1"]["status"], ("closed", "completed", "dropped"))
+        self.assertNotIn(data["milestones"]["M1"]["status"], ("closed", "dropped"))
         self.assertEqual(data["replan_log"][-1]["action"], "activate-milestone")
         self.assertEqual(data["replan_log"][-1]["target"], "M2")
         self.assertEqual(data["replan_log"][-1]["reason"], "Pivot to Phase 2")
@@ -784,25 +816,34 @@ class TestPMTrackCore(PMTrackTestBase):
         self.assertEqual(data["replan_log"][-1]["target"], "M2")
         self.assertEqual(self.run_cli("validate")[0], 0)
 
-    def test_set_profile_and_replan_log(self) -> None:
+    def test_obsolete_subcommands_and_flags_rejected(self) -> None:
         self.init_default(depth=1)
         self.assertEqual(self.run_cli("validate")[0], 0)
         self.assertEqual(self.run_cli("render", "--out", str(self.progress_file))[0], 0)
         self.assertIn("## 8. Plan Change Log", self.progress_file.read_text(encoding="utf-8"))
 
-        code, _, err = self.run_cli(
-            "set-profile", "--profile", "Exploratory Prototype",
-            "--reason", "Requirements changed mid-flight",
+        self.assertNotEqual(
+            self.run_cli("set-profile", "--profile", "Focused", "--reason", "removed")[0], 0
         )
-        self.assertEqual(code, 0, err)
-        data = self.load_state()
-        self.assertEqual(data["profile"], "Exploratory Prototype")
-        self.assertEqual(len(data["replan_log"]), 1)
-        entry = data["replan_log"][0]
-        self.assertEqual(entry["action"], "set-profile")
-        self.assertEqual(entry["target"], "project")
-        self.assertEqual(entry["detail"], "Interface Stubs First -> Exploratory Prototype")
-        self.assertEqual(entry["reason"], "Requirements changed mid-flight")
+        self.assertNotEqual(self.run_cli("set-seq", "--seq", "10")[0], 0)
+        self.assertNotEqual(
+            self.run_cli("init", "--project", "Bad", "--profile", "Focused", "--depth", "1")[0], 0
+        )
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Open", "--active")
+        self.assertNotEqual(
+            self.run_cli(
+                "add-task", "--id", "T-BADW", "--milestone", "M1", "--title", "WaveFlag",
+                "--owner-worker", "impl-1", "--wave", "active",
+            )[0],
+            0,
+        )
+        self.assertNotEqual(
+            self.run_cli(
+                "add-issue", "--id", "I-BADS", "--kind", "risk", "--severity", "high",
+                "--title", "OldSeverity", "--owner", "coordinator",
+            )[0],
+            0,
+        )
 
     def test_set_task_status_rejects_inactive_and_add_task_rejects_closed_or_dropped_milestone(
         self,
@@ -810,11 +851,14 @@ class TestPMTrackCore(PMTrackTestBase):
         self.init_default(depth=1)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Open", "--active")
         self.run_cli("add-milestone", "--id", "M2", "--title", "Closed", "--status", "closed")
-        self.run_cli("add-milestone", "--id", "M3", "--title", "Completed", "--status", "completed")
+        self.assertNotEqual(
+            self.run_cli("add-milestone", "--id", "M3", "--title", "Completed", "--status", "completed")[0],
+            0,
+        )
         self.run_cli("add-milestone", "--id", "M4", "--title", "Dropped", "--status", "dropped")
 
-        # add-task rejects closed, completed, and dropped milestones
-        for bad_ms in ("M2", "M3", "M4"):
+        # add-task rejects closed and dropped milestones
+        for bad_ms in ("M2", "M4"):
             code, _, err = self.run_cli(
                 "add-task", "--id", f"T-{bad_ms}", "--milestone", bad_ms, "--title", "Disallowed",
                 "--owner-worker", "impl-1", "--files", f"src/{bad_ms}.py",
@@ -883,7 +927,7 @@ class TestPMTrackCore(PMTrackTestBase):
                 str(SCRIPT_DIR / "pm_track.py"),
                 "-f",
                 str(self.state_file),
-                "init", "--project", "CwdTest", "--profile", "Focused", "--depth", "1",
+                "init", "--project", "CwdTest", "--depth", "1",
             ],
             cwd=str(other_cwd),
             capture_output=True,

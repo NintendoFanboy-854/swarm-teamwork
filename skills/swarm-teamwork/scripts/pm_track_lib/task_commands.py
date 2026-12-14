@@ -1,4 +1,4 @@
-"""Milestone, task, profile, issue, metric, sequence, validate, and render command handlers."""
+"""Milestone, task, challenge, issue, metric, validate, and render command handlers."""
 
 from __future__ import annotations
 
@@ -15,14 +15,16 @@ from .requirements import (
 )
 from .storage import (
     CLOSED_MILESTONE_STATUSES, DROPPED_MILESTONE_STATUSES, INACTIVE_TASK_STATUSES, SCHEMA_VERSION,
-    VALID_COMPLEXITIES, VALID_METRIC_OPS, VALID_TASK_KINDS, append_replan_log, atomic_write_text,
+    VALID_METRIC_OPS, VALID_TASK_KINDS, append_replan_log, atomic_write_text, emit_jit_hints,
     file_lock, get_progress_renderer, is_milestone_closed, is_milestone_dropped, is_safe_repo_relpath,
     is_task_inactive, load_local_catalog_models, load_schedule, normalize_path, parse_csv_list,
-    record_seq_snapshot, save_schedule, scopes_overlap, sync_runtime_guards, utc_now,
+    path_matches_scope, record_seq_snapshot, save_schedule, scopes_overlap, sync_runtime_guards,
+    utc_now,
 )
 from .validation import (
-    check_task_done_requirements, compute_dag_ancestors, compute_worker_staleness, detect_cycles_kahn,
-    find_competitive_inherit_warnings, find_low_quota_warnings, same_competitive_group, validate_schedule,
+    check_task_done_requirements, compute_dag_ancestors, detect_cycles_kahn,
+    find_competitive_inherit_warnings, find_low_quota_warnings, find_worker_reuse_warnings,
+    same_competitive_group, validate_schedule,
 )
 
 
@@ -100,11 +102,10 @@ def _downstream_task_ids(tasks: dict[str, Any], root_id: str) -> set[str]:
 
 
 def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
-    if args.wip_author < 1 or args.wip_review < 1:
-        return _err("--wip-author and --wip-review must be at least 1.")
+    if args.wip_author < 0 or args.wip_review < 0:
+        return _err("--wip-author and --wip-review must be non-negative (0 disables).")
     ssh_host = str(getattr(args, "ssh_host", None) or "").strip() or None
     repo_dir = str(getattr(args, "repo_dir", None) or "").strip() or None
-    profile = str(getattr(args, "profile", None) or "").strip() or "adaptive"
 
     raw_max_src, raw_max_tst, raw_layers = (
         getattr(args, "max_source_lines", None), getattr(args, "max_test_lines", None), getattr(args, "layer_order", None),
@@ -120,7 +121,7 @@ def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
 
     blocked_domains = parse_blocked_domains(getattr(args, "blocked_domains", None))
     data: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION, "project": args.project, "profile": profile,
+        "schema_version": SCHEMA_VERSION, "project": args.project,
         "depth": args.depth, "wip_limits": {"author": args.wip_author, "review": args.wip_review},
         "integrity_mode": args.integrity_mode, "last_milestone_seq": 0,
         "milestones": {}, "tasks": {}, "workers": {}, "issues": {}, "metrics": {},
@@ -181,9 +182,9 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
             )
 
         blockers = [
-            f"open high-severity issue '{iid}'"
+            f"open blocking issue '{iid}'"
             for iid, item in sorted(data.get("issues", {}).items())
-            if item.get("milestone") == args.id and item.get("status") == "open" and item.get("severity") == "high"
+            if item.get("milestone") == args.id and item.get("status") == "open" and bool(item.get("blocking"))
         ]
         blockers.extend(
             f"incomplete task '{tid}' ({t.get('status')})"
@@ -203,10 +204,11 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
     if stale_seq_warning:
         print(
             f"WARNING: last_milestone_seq is still 0 after closing milestone '{args.id}'. "
-            "Pass --seq <N> or run 'set-seq --seq <N>' to keep completion history current.",
+            "Pass --seq <N> on close-milestone, complete-task, or gc to keep completion history current.",
             file=sys.stderr,
         )
     print(f"Closed milestone '{args.id}'.")
+    emit_jit_hints(data, context="close-milestone")
     return 0
 
 
@@ -270,7 +272,7 @@ def cmd_drop_milestone(args: argparse.Namespace, state_path: Path) -> int:
             return _err(f"Milestone '{args.id}' not found.")
         ms = milestones[args.id]
         if is_milestone_closed(ms):
-            return _err(f"Cannot drop milestone '{args.id}' because it is already closed/completed (status '{ms.get('status')}').")
+            return _err(f"Cannot drop milestone '{args.id}' because it is already closed (status '{ms.get('status')}').")
         if is_milestone_dropped(ms):
             return _err(f"Milestone '{args.id}' is already dropped.")
 
@@ -348,12 +350,9 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
         if link_err is not None:
             return _err(link_err)
 
-        complexity = str(getattr(args, "complexity", None) or "coupled").strip().lower()
         kind = str(getattr(args, "kind", None) or "feature").strip().lower()
         raw_cg = getattr(args, "competitive_group", None)
         comp_group = str(raw_cg).strip() if raw_cg is not None and str(raw_cg).strip() else None
-        if complexity not in VALID_COMPLEXITIES:
-            return _err(f"Invalid --complexity '{complexity}'.")
         if kind not in VALID_TASK_KINDS:
             return _err(f"Invalid --kind '{kind}'.")
 
@@ -362,8 +361,11 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
             "id": args.id, "milestone": args.milestone, "title": args.title,
             "owner_worker": args.owner_worker, "files": files, "deps": deps,
             "reqs": reqs, "sources": sources,
-            "complexity": complexity, "kind": kind, "competitive_group": comp_group,
-            "wave": args.wave, "status": "todo",
+            "kind": kind, "competitive_group": comp_group,
+            "status": "todo",
+            "needs_arch_challenge": False,
+            "challenge_reviews": [],
+            "require_adversarial": bool(getattr(args, "require_adversarial", False)),
             "commit": None, "verifications": [], "reviews": [], "rejection_rounds": 0,
             "created_at": now, "updated_at": now,
         }
@@ -429,6 +431,12 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
 
         dropped_ms = {mid for mid, m in milestones.items() if is_milestone_dropped(m)}
         if new_status == "in_progress":
+            if task.get("needs_arch_challenge") is True:
+                return _err(
+                    f"Task '{args.id}' requires an architecture challenge review before continuing. "
+                    f"Spawn a fresh read-only challenger and run 'pm_track.py resolve-challenge --task {args.id} "
+                    "--challenger <worker> --decision <replan|continue> --reason <text>'."
+                )
             unconfirmed = find_unconfirmed_user_check_milestones(data, exclude_mid=str(task.get("milestone") or ""))
             if unconfirmed:
                 return _err(
@@ -478,13 +486,13 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
         active_count = sum(1 for t in tasks.values() if t.get("status") == "in_progress")
         if new_status == "in_progress" and current_status != "in_progress":
             wip_author = int(wip_limits.get("author", 3))
-            if active_count + 1 > wip_author:
+            if wip_author > 0 and active_count + 1 > wip_author:
                 return _err(f"Authoring WIP limit reached ({active_count}/{wip_author}). Cannot move task '{args.id}' to 'in_progress'.")
 
         if new_status == "in_review" and current_status != "in_review":
             wip_review = int(wip_limits.get("review", 2))
             review_count = sum(1 for t in tasks.values() if t.get("status") == "in_review")
-            if review_count + 1 > wip_review:
+            if wip_review > 0 and review_count + 1 > wip_review:
                 return _err(f"Review WIP limit reached ({review_count}/{wip_review}). Cannot move task '{args.id}' to 'in_review'.")
 
         skip_file_check = bool(getattr(args, "skip_file_check", False))
@@ -524,7 +532,13 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                         "Ensure each worker uses an isolated remote or linked git worktree."
                     )
             if active_count >= 1:
-                warnings_out.extend(find_low_quota_warnings(data, load_local_catalog_models()))
+                warnings_out.extend(
+                    find_low_quota_warnings(
+                        data,
+                        load_local_catalog_models(),
+                        incoming_in_progress=active_count + 1,
+                    )
+                )
 
         now = utc_now()
         task["status"] = new_status
@@ -575,6 +589,7 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
     for warn_msg in dict.fromkeys(warnings_out):
         print(f"WARNING: {warn_msg}", file=sys.stderr)
     print(f"Task '{args.id}' status set to '{new_status}'.")
+    emit_jit_hints(data, context="set-task-status")
     return 0
 
 
@@ -616,10 +631,7 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         cand_cg = (
             (str(raw_cg).strip() or None) if raw_cg is not None else task.get("competitive_group")
         )
-        new_comp = getattr(args, "complexity", None)
         new_kind = getattr(args, "kind", None)
-        if new_comp is not None and new_comp not in VALID_COMPLEXITIES:
-            return _err(f"Invalid --complexity '{new_comp}'.")
         if new_kind is not None and new_kind not in VALID_TASK_KINDS:
             return _err(f"Invalid --kind '{new_kind}'.")
 
@@ -688,11 +700,15 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         changes: list[str] = []
         for field, val in (
             ("title", args.title), ("milestone", new_milestone if args.milestone is not None else None),
-            ("owner_worker", args.owner_worker), ("complexity", new_comp), ("kind", new_kind),
+            ("owner_worker", args.owner_worker), ("kind", new_kind),
         ):
             if val is not None and val != task.get(field):
                 changes.append(f"{field}: {task.get(field)} -> {val}")
                 task[field] = val
+        req_adv = getattr(args, "require_adversarial", None)
+        if req_adv is True and not bool(task.get("require_adversarial", False)):
+            changes.append("require_adversarial: False -> True")
+            task["require_adversarial"] = True
         if raw_cg is not None and cand_cg != task.get("competitive_group"):
             changes.append(f"competitive_group: {task.get('competitive_group')} -> {cand_cg}")
             task["competitive_group"] = cand_cg
@@ -709,9 +725,6 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         if args.deps is not None and new_deps != task.get("deps", []):
             changes.append(f"deps: {task.get('deps', [])} -> {new_deps}")
             task["deps"] = new_deps
-        if args.wave is not None and args.wave != task.get("wave"):
-            changes.append(f"wave: {task.get('wave')} -> {args.wave}")
-            task["wave"] = args.wave
         if raw_reqs is not None and new_reqs != task.get("reqs", []):
             changes.append(f"reqs: {task.get('reqs', [])} -> {new_reqs}")
             task["reqs"] = new_reqs
@@ -817,23 +830,104 @@ def cmd_cancel_task(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
-def cmd_set_profile(args: argparse.Namespace, state_path: Path) -> int:
-    new_profile, reason = args.profile.strip(), args.reason.strip()
-    if not new_profile:
-        return _err("--profile must be non-empty.")
+def _scope_matches_task_files(scope_str: str, task_files: list[str]) -> bool:
+    """Return True if an issue scope string overlaps or matches any file scope in task_files."""
+    norm_scope = normalize_path(scope_str)
+    if not norm_scope or not task_files:
+        return False
+    for tf in task_files:
+        if (
+            scopes_overlap(norm_scope, tf)
+            or path_matches_scope(tf, norm_scope)
+            or path_matches_scope(norm_scope, tf)
+            or tf.startswith(f"{norm_scope}/")
+            or norm_scope.startswith(f"{tf}/")
+        ):
+            return True
+    return False
+
+
+def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
+    """Resolve an active architecture challenge block on a task with a registered challenger worker."""
+    task_id = str(getattr(args, "task", None) or "").strip()
+    challenger = str(getattr(args, "challenger", None) or "").strip()
+    decision = str(getattr(args, "decision", None) or "").strip().lower()
+    reason = str(getattr(args, "reason", None) or "").strip()
+    review_file = getattr(args, "review_file", None)
+
+    if not task_id:
+        return _err("--task must be non-empty.")
+    if not challenger:
+        return _err("--challenger must be non-empty.")
+    if decision not in ("replan", "continue"):
+        return _err("--decision must be 'replan' or 'continue'.")
     if not reason:
         return _err("--reason must be non-empty.")
+
     with file_lock(state_path):
         data = load_schedule(state_path)
-        old_profile = str(data.get("profile", ""))
-        data["profile"] = new_profile
-        append_replan_log(data, "set-profile", "project", f"{old_profile} -> {new_profile}", reason)
+        tasks = data.get("tasks", {})
+        workers = data.get("workers", {})
+        if task_id not in tasks:
+            return _err(f"Task '{task_id}' not found.")
+        task = tasks[task_id]
+        if task.get("needs_arch_challenge") is not True:
+            return _err(
+                f"Task '{task_id}' does not currently have needs_arch_challenge set."
+            )
+        worker = workers.get(challenger)
+        if not isinstance(worker, dict):
+            return _err(f"Challenger worker '{challenger}' is not registered in workers.")
+        if str(worker.get("role", "")).strip().lower() != "challenger":
+            return _err(
+                f"Worker '{challenger}' has role '{worker.get('role')}', expected 'challenger'."
+            )
+        owner_name = str(task.get("owner_worker", "")).strip()
+        if challenger == owner_name:
+            return _err(
+                f"Challenger '{challenger}' cannot be the owner_worker of task '{task_id}'."
+            )
+
+        now = utc_now()
+        challenger_model = str(worker.get("model") or "").strip() or None
+        record = {
+            "challenger": challenger,
+            "challenger_model": challenger_model,
+            "decision": decision,
+            "reason": reason,
+            "review_file": normalize_path(review_file) if review_file else None,
+            "timestamp": now,
+        }
+        task.setdefault("challenge_reviews", []).append(record)
+        task["needs_arch_challenge"] = False
+        task["updated_at"] = now
+        append_replan_log(
+            data,
+            "resolve-challenge",
+            task_id,
+            f"challenger={challenger}; decision={decision}",
+            reason,
+        )
         save_schedule(state_path, data)
-    print(f"Updated project profile: '{old_profile}' -> '{new_profile}'.")
+
+    print(
+        json.dumps(
+            {
+                "task": task_id,
+                "challenger": challenger,
+                "challenger_model": challenger_model,
+                "decision": decision,
+                "needs_arch_challenge": False,
+                "timestamp": now,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
 def cmd_add_issue(args: argparse.Namespace, state_path: Path) -> int:
+    triggered_tasks: list[str] = []
     with file_lock(state_path):
         data = load_schedule(state_path)
         issues = data.setdefault("issues", {})
@@ -847,13 +941,63 @@ def cmd_add_issue(args: argparse.Namespace, state_path: Path) -> int:
         link_err = validate_req_and_source_links(data, [], issue_srcs)
         if link_err is not None:
             return _err(link_err)
+        is_blocking = bool(getattr(args, "blocking", False))
+        now = utc_now()
         issues[args.id] = {
-            "id": args.id, "kind": args.kind, "severity": args.severity, "title": args.title,
+            "id": args.id, "kind": args.kind, "blocking": is_blocking, "title": args.title,
             "owner": args.owner, "milestone": args.milestone, "scope": scope_val, "sources": issue_srcs,
-            "status": "open", "resolution": None, "created_at": utc_now(), "closed_at": None,
+            "status": "open", "resolution": None, "created_at": now, "closed_at": None,
         }
+
+        if args.kind == "dead_end" and scope_val:
+            milestones = data.get("milestones", {})
+            dropped_ms = {
+                mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_dropped(m)
+            }
+            open_dead_ends = [
+                item
+                for item in issues.values()
+                if isinstance(item, dict)
+                and item.get("kind") == "dead_end"
+                and item.get("status") == "open"
+                and str(item.get("scope") or "").strip()
+            ]
+            for tid, task in sorted(data.get("tasks", {}).items()):
+                if (
+                    not isinstance(task, dict)
+                    or task.get("status") == "done"
+                    or is_task_inactive(task)
+                    or task.get("milestone") in dropped_ms
+                ):
+                    continue
+                t_files = _normalized_files(task)
+                if not _scope_matches_task_files(scope_val, t_files):
+                    continue
+                overlap_count = sum(
+                    1
+                    for item in open_dead_ends
+                    if _scope_matches_task_files(str(item.get("scope") or ""), t_files)
+                )
+                if overlap_count >= 2:
+                    task["needs_arch_challenge"] = True
+                    task["updated_at"] = now
+                    append_replan_log(
+                        data,
+                        "arch-challenge-triggered",
+                        tid,
+                        f"open_dead_ends={overlap_count}; scope={scope_val}",
+                        "repeated dead_end issues on overlapping task scope",
+                    )
+                    triggered_tasks.append(tid)
+
         save_schedule(state_path, data)
-    print(f"Added issue '{args.id}' ({args.kind}/{args.severity}).")
+    print(f"Added issue '{args.id}' ({args.kind}, {'blocking' if is_blocking else 'non-blocking'}).")
+    if triggered_tasks:
+        print(
+            f"WARNING: Architecture challenge triggered for task(s): {', '.join(triggered_tasks)}.",
+            file=sys.stderr,
+        )
+    emit_jit_hints(data, context="add-issue")
     return 0
 
 
@@ -904,27 +1048,15 @@ def cmd_close_issue(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
-def cmd_set_seq(args: argparse.Namespace, state_path: Path) -> int:
-    if args.seq < 0:
-        return _err("--seq must be non-negative.")
-    with file_lock(state_path):
-        data = load_schedule(state_path)
-        current_seq = int(data.get("last_milestone_seq", 0))
-        if args.seq < current_seq:
-            return _err(f"--seq {args.seq} cannot be less than current last_milestone_seq ({current_seq}).")
-        snapshot = record_seq_snapshot(data, args.seq)
-        save_schedule(state_path, data)
-    print(json.dumps(snapshot, indent=2))
-    return 0
-
-
 def cmd_validate(args: argparse.Namespace, state_path: Path) -> int:
     with file_lock(state_path):
         data = load_schedule(state_path)
+    completion_warnings: list[str] = []
     errors = validate_schedule(
         data,
         check_completion=bool(getattr(args, "check_completion", False)),
         state_path=state_path,
+        warnings=completion_warnings,
     )
     if errors:
         print(f"Validation failed with {len(errors)} error(s):", file=sys.stderr)
@@ -932,18 +1064,17 @@ def cmd_validate(args: argparse.Namespace, state_path: Path) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
     cat_arg = getattr(args, "catalog", None)
-    catalog_models = load_local_catalog_models(Path(cat_arg) if cat_arg else None, strict=bool(cat_arg))
-    for wname in sorted(data.get("workers", {})):
-        stale = compute_worker_staleness(data, wname, catalog_models)
-        if stale["should_rotate"]:
-            print(
-                f"WARNING: Active worker '{wname}' ({stale['recall_tier']}) reached rotation "
-                f"threshold ({stale['reason']}). Spawn a fresh replacement and kill '{wname}'.",
-                file=sys.stderr,
-            )
-    for warn_msg in (*find_competitive_inherit_warnings(data), *find_req_and_source_warnings(data)):
+    if cat_arg:
+        load_local_catalog_models(Path(cat_arg), strict=True)
+    for warn_msg in (
+        *find_worker_reuse_warnings(data),
+        *find_competitive_inherit_warnings(data),
+        *find_req_and_source_warnings(data),
+        *completion_warnings,
+    ):
         print(f"WARNING: {warn_msg}", file=sys.stderr)
     print("OK: All validation checks passed.")
+    emit_jit_hints(data, context="validate")
     return 0
 
 

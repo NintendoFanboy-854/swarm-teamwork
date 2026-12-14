@@ -32,6 +32,10 @@ _SHELL_WRITE_INDICATORS = (
     "sed -i", "tee ", "cp ", "mv ", "rm ",
 )
 _READ_PATH_TOOLS = {"read_file", "view_file", "list_dir"}
+_CHALLENGER_READ_TOOLS = _READ_PATH_TOOLS | {
+    "view_file_outline", "view_code_item", "grep_search", "find_by_name",
+}
+_CHALLENGER_BLOCKED_FILENAMES = {"plan.md", "decisions.md", "progress.md"}
 _WRITE_PATH_TOOLS = {
     "write_file", "edit_file", "write_to_file",
     "replace_file_content", "multi_replace_file_content",
@@ -52,13 +56,19 @@ _COORDINATOR_ONLY_REQ_TOKENS = {
 _MUTATING_PM_TRACK_TOKENS = {
     "init", "apply-plan", "add-milestone", "activate-milestone", "close-milestone",
     "drop-milestone", "add-task", "update-task", "cancel-task",
-    "set-profile", "set-task-status", "run-verify", "record-review",
+    "set-task-status", "run-verify", "record-review", "resolve-challenge",
     "complete-task", "add-worker", "switch-model", "kill-worker",
     "vendor-cooldown", "check-quota", "prepare-isolated-review", "add-issue",
-    "close-issue", "set-metric", "set-seq", "gc", "model-stats",
+    "close-issue", "set-metric", "gc", "model-stats",
     "sync-models", "lock-request", "add-req", "update-req",
     "confirm-intent", "add-source", "--save-baseline", "--save-rules",
 }
+_CHALLENGER_CMD_DOC_RE = re.compile(
+    r"(?<![a-z0-9_-])(?:plan|decisions|progress)\.md(?![a-z0-9_-])", re.IGNORECASE
+)
+_CHALLENGER_CMD_ARCHIVE_RE = re.compile(
+    r"(?:^|[\s\"'`/\\])archive(?:/|\\|$|[\s\"'`])", re.IGNORECASE
+)
 _TRANSCRIPT_WORKER_RE = re.compile(
     r"recorded on the board as #\d+ for @([a-z0-9][a-z0-9_-]{0,23})\)?:"
 )
@@ -204,7 +214,7 @@ def _entry_matches_context(
 
 
 def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[tuple[str, dict[str, Any]]]:
-    """Load schema_version 2 runtime-guards.json (schedule_key, entry) pairs whose schedule exists."""
+    """Load schema_version 2 or 3 runtime-guards.json (schedule_key, entry) pairs whose schedule exists."""
     guards_path = _get_guards_path_fast()
     try:
         if not guards_path.is_file() or guards_path.stat().st_size <= 2:
@@ -214,7 +224,7 @@ def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[tup
         return []
     ver = raw.get("schema_version") if isinstance(raw, dict) else None
     schedules = raw.get("schedules") if isinstance(raw, dict) else None
-    if isinstance(ver, bool) or ver != 2 or not isinstance(schedules, dict) or not schedules:
+    if isinstance(ver, bool) or ver not in (2, 3) or not isinstance(schedules, dict) or not schedules:
         return []
     scored: list[tuple[tuple[int, str], str, dict[str, Any]]] = []
     for sched_key, entry in schedules.items():
@@ -232,7 +242,7 @@ def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[tup
 
 
 def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
-    """Load local schema_version 2 schedule.json files under cwd or artifact_dir if present."""
+    """Load local schema_version 3 schedule.json files under cwd or artifact_dir if present."""
     loaded: list[dict[str, Any]] = []
     seen: set[str] = set()
     for base in (cwd, artifact_dir):
@@ -247,7 +257,7 @@ def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
             seen.add(key)
             parsed = json.loads(sched.read_text(encoding="utf-8"))
             ver = parsed.get("schema_version") if isinstance(parsed, dict) else None
-            if isinstance(parsed, dict) and not isinstance(ver, bool) and ver == 2:
+            if isinstance(parsed, dict) and not isinstance(ver, bool) and ver == 3:
                 loaded.append(parsed)
         except (OSError, json.JSONDecodeError):
             continue
@@ -255,7 +265,11 @@ def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
 
 
 def _extract_tool_path(tool_input: dict[str, Any]) -> str:
-    for key in ("Path", "AbsolutePath", "DirectoryPath", "TargetFile", "path", "file_path", "target_file"):
+    for key in (
+        "Path", "AbsolutePath", "DirectoryPath", "TargetFile",
+        "SearchPath", "SearchDirectory", "FilePath", "File",
+        "path", "file_path", "target_file", "search_path",
+    ):
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -505,6 +519,25 @@ def _check_isolated_review(
     return None
 
 
+def _command_targets_challenger_blocked(cmd_str: str, art_dir: str) -> str | None:
+    """Return a denial reason if a challenger command references blocked plan or archive files."""
+    if not cmd_str:
+        return None
+    if _CHALLENGER_CMD_DOC_RE.search(cmd_str):
+        return "Commands referencing PLAN.md, DECISIONS.md, or PROGRESS.md are blocked for challenger workers."
+    cmd_norm = cmd_str.replace("\\", "/")
+    if _CHALLENGER_CMD_ARCHIVE_RE.search(cmd_norm):
+        return "Commands referencing archive/ are blocked for challenger workers."
+    if art_dir:
+        try:
+            archive_posix = (Path(art_dir).resolve() / "archive").as_posix().lower()
+            if archive_posix and archive_posix in cmd_norm.lower():
+                return "Commands referencing archive/ are blocked for challenger workers."
+        except OSError:
+            pass
+    return None
+
+
 def _check_leaf_verifier(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -513,13 +546,35 @@ def _check_leaf_verifier(
     worker_guard: dict[str, Any],
     worker_name: str,
 ) -> tuple[str, str | None] | None:
-    """Enforce read and write boundaries for leaf verification roles."""
+    """Enforce read and write boundaries for leaf verification and challenger roles."""
     art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
-    if tool_name in _READ_PATH_TOOLS:
+    role = str(worker_guard.get("role") or "").strip().lower()
+    is_challenger = role == "challenger"
+
+    if is_challenger and tool_name == "run_command":
+        chal_cmd_reason = _command_targets_challenger_blocked(_extract_command_line(tool_input), art_dir)
+        if chal_cmd_reason is not None:
+            return "deny", chal_cmd_reason
+
+    read_tools = _CHALLENGER_READ_TOOLS if is_challenger else _READ_PATH_TOOLS
+    if tool_name in read_tools:
         target_path = _extract_tool_path(tool_input)
         candidate = _resolve_candidate_path(target_path, cwd)
         if candidate is not None:
+            if is_challenger and candidate.name.lower() in _CHALLENGER_BLOCKED_FILENAMES:
+                return (
+                    "deny",
+                    f"Read access to '{target_path}' is blocked for challenger '{worker_name}' to preserve independent review.",
+                )
+            if is_challenger and any(part.lower() == "archive" for part in candidate.parts):
+                return (
+                    "deny",
+                    f"Read access to archive path '{target_path}' is blocked for challenger '{worker_name}'.",
+                )
             denied_roots: list[Any] = [str(Path(art_dir) / "archive")] if art_dir else []
+            if is_challenger and art_dir:
+                base = Path(art_dir)
+                denied_roots.extend([str(base / "PLAN.md"), str(base / "DECISIONS.md"), str(base / "PROGRESS.md")])
             if isinstance(worker_guard.get("denied_read_paths"), list):
                 denied_roots.extend(worker_guard["denied_read_paths"])
             if _is_resolved_within_roots(candidate, denied_roots, cwd):

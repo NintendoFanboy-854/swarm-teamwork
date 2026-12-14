@@ -63,6 +63,23 @@ def _bundled_verifier_guide_path() -> str | None:
     return None
 
 
+def _bundled_technical_writing_guide_path() -> str | None:
+    """Return resolved POSIX path to bundled technical-writing-guide.md if present."""
+    candidate = Path(__file__).resolve().parents[2] / "references" / "technical-writing-guide.md"
+    if candidate.exists() and candidate.is_file():
+        return candidate.resolve().as_posix()
+    return None
+
+
+def _bundled_isolated_review_guides() -> list[str]:
+    """Return resolved POSIX paths to bundled guides allowed in isolated reviews."""
+    guides: list[str] = []
+    for path_str in (_bundled_verifier_guide_path(), _bundled_technical_writing_guide_path()):
+        if path_str and path_str not in guides:
+            guides.append(path_str)
+    return guides
+
+
 def _merge_unique_paths(*groups: list[str]) -> list[str]:
     """Resolve and deduplicate path lists while preserving order."""
     merged: list[str] = []
@@ -126,8 +143,6 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
     cat_arg = getattr(args, "catalog", None)
     catalog_models = load_local_catalog_models(Path(cat_arg) if cat_arg else None, strict=bool(cat_arg))
     dims = resolve_model_dimensions(args.model, catalog_models)
-    raw_tier = getattr(args, "recall_tier", None)
-    recall_tier = str(raw_tier).strip().lower() if raw_tier and str(raw_tier).strip() else dims["long_context_recall"]
     role_warnings: list[str] = []
 
     with file_lock(state_path):
@@ -238,6 +253,11 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
                             staged_reads.extend(
                                 str(p) for p in raw_sr if isinstance(p, str) and p.strip()
                             )
+                        rev_art_dir = str(rev.get("artifact_dir") or "").strip()
+                        if rev_art_dir:
+                            staged_reads.append(
+                                (Path(rev_art_dir) / "briefs" / f"{safe_worker}.md").resolve().as_posix()
+                            )
                         reviews_dir = str(rev.get("reviews_dir") or "").strip()
                         if reviews_dir:
                             staged_writes.append(reviews_dir)
@@ -260,9 +280,26 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
                     f"to visual isolated review worker '{args.name}'."
                 )
 
-            verifier_guide = _bundled_verifier_guide_path()
-            if verifier_guide:
-                resolved_read_paths = _merge_unique_paths(resolved_read_paths, [verifier_guide])
+            safe_worker = sanitize_filename_part(args.name)
+            worker_brief_paths: list[str] = []
+            if artifact_dir_str:
+                worker_brief_paths.append(
+                    (Path(artifact_dir_str) / "briefs" / f"{safe_worker}.md").resolve().as_posix()
+                )
+            elif session_task_id:
+                iso_rev = data.get("isolated_reviews", {}).get(session_task_id)
+                if isinstance(iso_rev, dict):
+                    rev_art_dir = str(iso_rev.get("artifact_dir") or "").strip()
+                    if rev_art_dir:
+                        worker_brief_paths.append(
+                            (Path(rev_art_dir) / "briefs" / f"{safe_worker}.md").resolve().as_posix()
+                        )
+            if worker_brief_paths:
+                resolved_read_paths = _merge_unique_paths(resolved_read_paths, worker_brief_paths)
+
+            bundled_guides = _bundled_isolated_review_guides()
+            if bundled_guides:
+                resolved_read_paths = _merge_unique_paths(resolved_read_paths, bundled_guides)
 
         role_low = str(args.role or "").strip().lower()
         if any(tok in role_low for tok in ("verifier", "final-auditor", "auditor", "critic", "challenger")):
@@ -271,10 +308,15 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
                     f"Model '{args.model}' has weak critique_discipline for role '{args.role}'."
                 )
         if any(tok in role_low for tok in ("lead", "orchestrator", "coordinator")):
-            if recall_tier == "shallow" or dims.get("planning_and_precision") == "weak":
+            if dims.get("planning_and_precision") == "weak":
                 role_warnings.append(
-                    f"Model '{args.model}' has shallow recall or weak planning_and_precision "
+                    f"Model '{args.model}' has weak planning_and_precision "
                     f"for wave lead role '{args.role}'."
+                )
+        if any(tok in role_low for tok in ("implementer", "fixer", "test-author", "author", "coder")):
+            if dims.get("agentic_coding") == "weak":
+                role_warnings.append(
+                    f"Model '{args.model}' has weak agentic_coding for role '{args.role}'."
                 )
         cat_entry = catalog_models.get(args.model) if isinstance(catalog_models, dict) else None
         if isinstance(cat_entry, dict) and cat_entry.get("source_tier") == 3:
@@ -288,7 +330,7 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
             "role": args.role, "model": args.model, "workspace": args.workspace,
             "milestone": args.milestone, "status": "active",
             "spawn_seq": int(data.get("last_milestone_seq", 0)),
-            "recall_tier": recall_tier, "model_history": [],
+            "model_history": [],
             "added_at": now, "killed_at": None,
         }
         if artifact_dir_str is not None:
@@ -390,7 +432,6 @@ def cmd_switch_model(args: argparse.Namespace, state_path: Path) -> int:
                 )
 
         now = utc_now()
-        dims = resolve_model_dimensions(new_model, catalog_models)
         worker.setdefault("model_history", []).append(
             {
                 "from_model": old_model,
@@ -400,7 +441,6 @@ def cmd_switch_model(args: argparse.Namespace, state_path: Path) -> int:
             }
         )
         worker["model"] = new_model
-        worker["recall_tier"] = dims["long_context_recall"]
         append_replan_log(data, "switch-model", args.name, f"{old_model} -> {new_model}", reason)
         save_schedule(state_path, data)
     print(f"Switched worker '{args.name}' model: '{old_model}' -> '{new_model}'.")
@@ -650,6 +690,7 @@ def cmd_check_quota(args: argparse.Namespace, state_path: Path) -> int:
             vendor_summary[vendor] = {"max_remaining_pct": max_pct, "resets": resets_list}
             vendor_quotas[vendor] = {
                 "max_remaining_pct": max_pct,
+                "min_pct": min_pct,
                 "resets": resets_list,
                 "updated_at": now_iso,
             }
@@ -806,10 +847,16 @@ def cmd_prepare_isolated_review(args: argparse.Namespace, state_path: Path) -> i
         allowed_read_paths = [
             isolated_dir.resolve().as_posix(),
             (artifact_dir / "briefs" / f"{safe_tid}.md").resolve().as_posix(),
+            (artifact_dir / "briefs" / f"{safe_tid}-isolated-reviewer.md").resolve().as_posix(),
         ]
-        verifier_guide = _bundled_verifier_guide_path()
-        if verifier_guide and verifier_guide not in allowed_read_paths:
-            allowed_read_paths.append(verifier_guide)
+        if worker_name:
+            safe_worker = sanitize_filename_part(worker_name)
+            worker_brief = (artifact_dir / "briefs" / f"{safe_worker}.md").resolve().as_posix()
+            if worker_brief not in allowed_read_paths:
+                allowed_read_paths.append(worker_brief)
+        for bundled_guide in _bundled_isolated_review_guides():
+            if bundled_guide not in allowed_read_paths:
+                allowed_read_paths.append(bundled_guide)
         for extra in extra_reads:
             resolved_extra = Path(extra).resolve().as_posix()
             if resolved_extra not in allowed_read_paths:

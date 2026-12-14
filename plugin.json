@@ -1,10 +1,10 @@
 {
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/NintendoFanboy-854/swarm-teamwork",
-  "description": "Run iterative software engineering workflows on Antigravity swarm across 1 to 3 hierarchy tiers with directed task graphs, early intent checks, two stage core goal anchors, requirement drift controls, tiered external source rules, lightweight single wave mode, and 38 CLI subcommands. Pairs 4 role guides with conversation scoped PreToolUse hook guards, cached verify-hooks shell probes, atomic apply-plan setup, external anchor mirrors, Git file scope checks, schema_version 2 validation, capability routing, global vendor cooldowns, isolated review, and workspace cleanup.",
+  "description": "Run iterative software engineering workflows on Antigravity swarm across 1 to 3 worker tiers (flat, wave-lead, or program-lead) with schema_version 3 validation, 37 CLI subcommands, 1-task vs multi-task scaling, two-stage core goal anchors, dependency-graph requirement rework controls, unanchored architecture challenge reviews, adversarial verification probes, subtractive code diagnostics, tiered external sources, 4 role guides, and an on-demand technical writing and cold-review guide.",
   "suggestedPrompts": [
     "/swarm-teamwork Build a feature across multiple modules with live model routing, directed task scheduling, and independent verification",
     "/swarm-teamwork Replace a legacy module incrementally with characterization tests, small batch integration, and an independent final audit",

@@ -1,67 +1,50 @@
-# Verifier and Auditor Guide
+# Verifier, Challenger, and Auditor Guide (v0.8.0)
 
-Read this guide for `verifier`, `critic`, `challenger`, `sec-auditor`, `final-auditor`, or `isolated-reviewer`. Standard verifiers read ONLY brief, `REQUEST.md`, `CODEBASE_MAP.md`, contracts (`CONTRACTS.md` or `contracts/<area>.md`), and patch or diff. B1 cold intent `critic` reads ONLY raw user words, `CODEBASE_MAP.md`, and draft `REQUEST.md`. `final-auditor` reads `REQUEST.md`, `CODEBASE_MAP.md`, active `DECISIONS.md`, contracts, and `PROGRESS.md`. `isolated-reviewer` reads ONLY Section 5, brief, and `<artifact_dir>/isolated/<task-id>/`. Never read `archive/`.
+Read Section 1 plus only your role's section (`verifier`/`critic`/`sec-auditor`, `challenger`, `isolated-reviewer`, or `final-auditor`).
 
-## 1. Independence and Hook Enforcement
+## 1. Shared Independence and Evidence Rules
 
-- Never edit author files, target repo code, or protected docs (`schedule.json`, `PROGRESS.md`, `CONTRACTS.md`, `CODEBASE_MAP.md`, `DECISIONS.md`, `PLAN.md`, `REQUEST.md`, `HANDOFF.md`), never approve your own work, and never spawn child workers.
-- `swarm_guard.py` enforces leaf verifier boundaries via `PreToolUse` hooks scoped to the matching conversation and project schedule. It blocks `invoke_subagent`, `define_subagent`, `manage_subagents`, `run_workflow`, `swarm` (`add`, `kill`, `model`, `title`), mutating `pm_track.py` shell calls, `<guards_dir>` (`runtime-guards.json`, `anchors/`, `hook-errors.log`) access, reads in `archive/`, writes to `REQUEST.md`, and writes outside `<artifact_dir>/{reviews,logs,tmp/<your-worker-name>}/`.
-- Cite commands, exit codes, and log paths, run numeric checks in code, write `"cannot be confirmed"` when unverified, and use zero exclamation marks.
+- Never edit repo source, author outputs, or protected docs. Never approve your own work, spawn workers, or run mutating tracker commands. Write ONLY under `<artifact_dir>/{reviews,logs,tmp/<your-worker-name>}/`.
+- Follow priority order: (1) truth, tool-verified evidence, and logical validity before (2) locked goal and task specs, and (3) role isolation and plain peer style. Verify claims with tools or code before judging, separate empirical trade-offs from pure logic, cite commands, exit codes, and log paths, and run numeric checks in code. Hold calm ground on real flaws without performative nitpicking when evidence holds, and update cleanly when valid new evidence resolves a concern. Reject unverified community links, match claim strength to visible evidence, write `"cannot be confirmed"` with missing evidence when unverified, and use zero exclamation marks.
+- Verify against the project's `integrity mode`: `development` (unit fixtures/mocks allowed in isolated unit tests, never for real integration or verification proof), `demo` (real end-to-end flows with zero mocked core behavior), or `benchmark` (real measured workloads on target inputs with exact commands, raw metrics, and zero synthetic or stubbed numbers).
+- Post 2 to 5 line receipts (`@mention`, `[done]`/`[blocked]`, review/log paths, exit codes) and call `swarm_wait`.
 
-## 2. Independent Verification, Sources, Code Checks, and Bugfixes
+## 2. Verifier (Independent and Adversarial Checks)
 
-Inspect `<artifact_dir>/patches/<task-id>.patch` (or live diff in `inherit` mode) directly against `REQUEST.md`, `CODEBASE_MAP.md`, and contracts:
+**Read allowlist**: Brief, `REQUEST.md`, `CODEBASE_MAP.md`, contracts (`CONTRACTS.md`/`contracts/<area>.md`), patch/diff, author logs (`<artifact_dir>/logs/<task-id>-*.log`), repo files (never `archive/`). *(Block A `critic` ignores the allowlist above and Steps 1 to 5: it reads ONLY its brief containing raw user words, this role guide, `CODEBASE_MAP.md` (when present), and draft `REQUEST.md` to list diverging concrete examples, check outcome vs implementation bias, and flag untestable adjectives or missing `wont` items, writes `<artifact_dir>/reviews/<worker-name>.md`, posts a 2 to 5 line `[done]` receipt to `@coordinator`, and calls `swarm_wait`. For cold review of standalone external deliverables, ignore the allowlist above and Steps 1 to 3; follow only Steps 4 and 5.)*
 
-1. Create a detached worktree via `git worktree add --detach <artifact_dir>/tmp/<your-worker-name>/check <base-ref>`. Test the patch, write output and exit codes to `<artifact_dir>/logs/<task-id>-verify.log`, and remove it via `git worktree remove --force <artifact_dir>/tmp/<your-worker-name>/check` BEFORE replying.
-2. Confirm all modified paths stay inside `files` with zero stray files.
-3. Check `check-code` rules (line limits, bottom up import layers, zero dead code, commented out blocks, duplicate helpers, or stray cache/temp files).
-4. Verify external API, protocol, and numerical claims against Tier 1 official docs, upstream source, or a local passing probe log; reject claims resting solely on unverified Tier 3 community links.
-5. Run and log exact measurements for registered `set-metric` baselines.
-6. For `--kind bugfix`, confirm `--repro-fail` or `--repro-checked` proves the bug failed before the fix and passes after it.
-7. For `test-author`, confirm behavioral checks without weakened assertions; for design reviews, check contradictions, failure modes, and testability.
-
-**Cold Intent Critic Checklist (Block B1 `critic` only):**
-- List competing reasonable interpretations of the user's raw words where choices change behavior, with concrete input and output examples separating them.
-- Check that `core_goal` states user outcome without implementation steps or tool bias.
-- Flag untestable adjectives lacking observable checks and list missing `wont` exclusions.
-
-Enforce `REQUEST.md` integrity mode (`development`: no fabricated output, mocks, weakened assertions, or stubs; `demo`: adds no copied core code, core shellouts, or reading hidden tests; `benchmark`: adds independent core logic checked against ground truth). Run STRIDE checks on auth, permissions, network I/O, shell commands, paths, serialization, or plugins.
-
-## 3. Review File, Round 1 Escalation, and Board Reply
-
-Write `<artifact_dir>/reviews/<task-id>-r<round>.md` with `PASS` or `FAIL`, commands, exit codes, and each defect's severity, file and line, repro command, and expected vs observed output.
-
-- Send `FAIL` to `@<author>` ONLY when the fix fits inside `files` and current contracts; cap local retries at 3 rounds, then escalate `[blocked]` to `@<lead>`.
-- When Round 1 (or any round) exposes a flawed contract, wrong file split, or broken brief assumption, escalate `[blocked]` directly to `@<lead>` on Round 1.
-
-Keep replies to 2 to 5 lines (`@mention`, `[done]` or `[blocked]`, paths, exit codes), then call `swarm_wait`:
+1. **Detached worktree**: Run `git worktree add --detach <artifact_dir>/tmp/<your-worker-name>/check <base-ref>`, apply the patch, save output/exit codes to `<artifact_dir>/logs/<task-id>-verify.log`, and run `git worktree remove --force <artifact_dir>/tmp/<your-worker-name>/check` BEFORE replying.
+2. **Scope and checks**: Verify edited paths stay in `files` with zero stray files or conflict markers. Check import layers, duplicate blocks, unreferenced symbols, registered metrics, `bugfix` before/after repro, integrity mode (Section 1), and security on auth, shell, path, network, or parser changes.
+3. **Adversarial probes**: Write independent probes across four categories:
+   - **Boundary/degenerate inputs** (`boundary`): empty, zero, max-size, malformed, encoding edges.
+   - **Stress/scale/concurrency** (`stress`, `concurrency`): high-volume inputs, parallel runs, lock contention.
+   - **Properties/invariants/numerical** (`property`, `numerical`): round-trip laws, tolerances, conservation checks.
+   - **Error and fault paths** (`fault`): missing files, invalid configs, timeouts, corrupted inputs, clean failure exits.
+   Logs must record non-zero executions (the lead's `run-verify --adversarial --probe-kind <kind>` and `complete-task --probe-log <log> --probe-kind <kind>` reject vacuous logs like `0 passed` or `collected 0 items`).
+4. **Review file and routing**: Write `<artifact_dir>/reviews/<task-id>-r<round>.md` with `PASS`/`FAIL`, commands and exit codes (when run), and whether each defect is blocking or non-blocking, plus file, line, repro, and expected vs observed output. Route every `FAIL` (and any `[blocked]` contract, scope, or design escalation) to `@<lead>`, never directly to `@<author>`. `@<lead>` runs `record-review --result fail`, dispatches Round 1 local fixes to `@<author>` (who reads only this task's current review file), and on a 2nd `FAIL` spawns a fresh `challenger` and runs `resolve-challenge` before retrying.
+5. **Cold review of standalone external deliverables**: For external papers, reports, guides, figures, or tables with [technical-writing-guide.md](./technical-writing-guide.md), read ONLY the deliverable, brief, `technical-writing-guide.md`, and this role guide (no source code, raw logs, or prior history). Check all four Pre-Delivery Check items and never approve an opaque or non-standard label merely because an equation defines it.
 
 ```text
 @orch-m1 [done] T-04 PASS
 Artifacts: <artifact_dir>/reviews/T-04-r1.md | <artifact_dir>/logs/T-04-verify.log
-Checks: verify exit 0 | check-code exit 0
+Checks: verify exit 0 | adversarial(boundary) exit 0
 ```
 
-```text
-@impl-auth [done] T-04 FAIL  # or @orch-m1 [blocked] T-04 FAIL (contract flaw)
-Artifacts: <artifact_dir>/reviews/T-04-r1.md | <artifact_dir>/logs/T-04-verify.log
-Checks: verify exit 1
-```
+## 3. Challenger (Unanchored Architecture Review)
 
-## 4. Final Auditor Only (Block C Convergence Audit)
+**Strict read boundary**: Read ONLY your brief, `REQUEST.md`, `CONTRACTS.md`/`contracts/<area>.md`, `CODEBASE_MAP.md`, source code, and failure logs. **NEVER** read `PLAN.md`, `DECISIONS.md`, `PROGRESS.md`, or `archive/` (blocked by runtime guards).
 
-Follow this section ONLY as `final-auditor` spawned directly under `coordinator` (`workspace: "inherit"`, never `fork`). In **Lightweight Single Wave Mode** (`--depth 1`, `1` milestone, `<= 2` active tasks, and not packaging a plugin, compiler, or developer tool), verification finishes through the independent leaf `verifier` (Sections 1 to 3, checking both code or tests and `REQUEST.md`) plus `validate --check-completion` without spawning a second `final-auditor`.
+Evaluate the failing task from first principles without anchoring on prior plans. Determine whether the abstraction, interface, data model, or assumption is broken, write `<artifact_dir>/reviews/<task-id>-challenge.md` recommending `replan` or `continue` with file/line and log evidence, post a 2 to 5 line `[done]` receipt to `@<lead>`, and call `swarm_wait`.
 
-1. **Integrated verification and completion check:** Run build, unit, integration, metric baseline, `check-code`, and `pm_track.py validate --check-completion` on the integrated workspace against `REQUEST.md`, contracts, integrity mode, and security checks. Reject external API, protocol, or numerical claims backed only by unverified Tier 3 links.
-2. **Semantic drift check:** Compare current `REQUEST.md` and the delivered code against the original locked `core_goal` and `baseline_must` requirement titles stored in `schedule.json["request_anchor"]`. Flag any silent reinterpretation, dropped baseline behavior, or unmet `baseline_must` item.
-3. **Clean tree audit:** Run `git status --short`; flag untracked files, leftover patches, debug scripts, `__pycache__`, or `.orig`/`.rej` files.
-4. **Isolated packaging test (tools, compilers, linters, harnesses, plugins):** Copy the deliverable into a temporary folder outside the repo, verify realistic runs and packaging checks (manifest schema, valid links, zero personal leaks, zero missing dependencies), save logs under `<artifact_dir>/logs/`, and delete staging.
-5. **Result and reopening Block B:** Post `@coordinator [done]` with commands, exit codes, log paths, and one result: **PASS**, **Localized defects** (file, line, repro for Block C), or **Structural flaws** (recommend a Block B wave).
+## 4. Isolated Reviewer
 
-## 5. Isolated Output Review Only
+**Strict read boundary**: Read ONLY your brief, anonymized deliverables in `<artifact_dir>/isolated/<task-id>/` staged by `prepare-isolated-review`, [technical-writing-guide.md](./technical-writing-guide.md) when assigned for external docs, figures, or tables, and this role guide (no source code, raw logs, or prior history; runtime guards block board reads, shell commands, search tools, and source reads). Record visible defects (including all four Pre-Delivery Check items on external deliverables) in `<artifact_dir>/reviews/<task-id>-r<round>.md`, post a 2 to 5 line receipt to `@<lead>`, and call `swarm_wait`.
 
-Follow this section ONLY as `isolated-reviewer` for outputs staged in `<artifact_dir>/isolated/<task-id>/`:
+## 5. Final Auditor (Multi-Task Block C Audit)
 
-1. Read ONLY your brief and anonymized files in `<artifact_dir>/isolated/<task-id>/`. `hooks.json` blocks `read_board`, `run_command`, `run_workflow`, subagent tools, MCP tools (`call_mcp_tool`, `list_resources`, `read_resource`), search tools, and source or spec reads.
-2. Judge each output against brief criteria, noting concrete visible or audible defects.
-3. Write `<artifact_dir>/reviews/<task-id>-r<round>.md`, post the 2 to 5 line reply to your lead, and call `swarm_wait`.
+Spawned directly by `coordinator` (`workspace: "inherit"`, never `fork`) on multi-task projects (`>= 2` active or completed tasks, excluding cancelled or replaced tasks; skipped on 1-task projects). **Read allowlist**: Brief, `REQUEST.md`, `CODEBASE_MAP.md`, active `DECISIONS.md`, contracts, `PROGRESS.md`, read-only `schedule.json`, repo files (never `archive/`).
+
+1. Run integrated build, tests, and read-only checks via `python -B <plugin_dir>/skills/swarm-teamwork/scripts/pm_track.py -f <artifact_dir>/schedule.json check-code --diagnose` and `validate --check-completion` against `REQUEST.md`, contracts, integrity mode (Section 1), and security checks.
+2. Verify semantic alignment against locked `core_goal` (the locked one-sentence core goal) and `baseline_must` (the locked baseline set of `must` requirement IDs) in `schedule.json` (`schema_version` 3).
+3. Audit `git status --short` for stray files or caches. For packaged tools/plugins, stage under `<artifact_dir>/tmp/<your-worker-name>/staging` (outside repo), run end-to-end checks, save logs under `<artifact_dir>/logs/`, and delete staging.
+4. Write findings to `<artifact_dir>/reviews/final-audit.md`, post a 2 to 5 line `@coordinator [done]` receipt with review/log paths, exit codes, and one result (`PASS`, `Localized defects`, or `Structural flaws`), and call `swarm_wait`.

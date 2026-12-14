@@ -1,0 +1,1144 @@
+#!/usr/bin/env python3
+"""Unit tests for v0.8.0 (schema_version 3) features and concurrent lock stress."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import pm_track  # noqa: E402
+from test_pm_track import PMTrackTestBase  # noqa: E402
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "initial commit")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+class TestPMTrackV080(PMTrackTestBase):
+    """Tests for v0.8.0 check-code telemetry, challenges, adversarial proofs, hints, and locks."""
+
+    def _run_guard(self, event: dict) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
+            input=json.dumps(event),
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parsed = json.loads(proc.stdout)
+        if "reason" in parsed:
+            self.assertNotIn("\x21", parsed["reason"])
+            self.assertNotIn("\u2014", parsed["reason"])
+        return parsed
+
+    def test_check_code_defaults_clones_dead_symbols_conflicts_diagnose_and_render(self) -> None:
+        repo = self.root / "v80_repo"
+        has_git = shutil.which("git") is not None
+        if has_git:
+            _init_git_repo(repo)
+        else:
+            repo.mkdir(parents=True)
+
+        (repo / "src" / "pkg").mkdir(parents=True)
+        (repo / "src" / "untested_mod").mkdir(parents=True)
+        (repo / "web").mkdir(parents=True)
+        (repo / "tests").mkdir(parents=True)
+
+        # 1. Default max_source_lines == 0 / max_test_lines == 0 allows a 1100-line file
+        big_src = repo / "src" / "big.py"
+        big_src.write_text("\n".join(f"VAL_{i} = {i}" for i in range(1100)) + "\n", encoding="utf-8")
+        (repo / "tests" / "test_big.py").write_text("assert True\n", encoding="utf-8")
+
+        self.assertEqual(
+            self.run_cli("init", "--project", "MassApp", "--depth", "1", "--repo-dir", str(repo))[0],
+            0,
+        )
+        rep_def = self.root / "rep_default.json"
+        rc_def, out_def, err_def = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--report-out", str(rep_def)
+        )
+        self.assertEqual(rc_def, 0, err_def)
+        self.assertLessEqual(len(out_def.splitlines()), 25)
+        def_json = json.loads(rep_def.read_text(encoding="utf-8"))
+        self.assertTrue(def_json["passed"])
+        self.assertEqual(def_json["max_source_lines"], 0)
+        self.assertEqual(def_json["max_test_lines"], 0)
+
+        # Explicit --max-source-lines 1000 flags the 1100-line file
+        rep_lim = self.root / "rep_lim.json"
+        rc_lim, _, _ = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--max-source-lines", "1000",
+            "--report-out", str(rep_lim),
+        )
+        self.assertEqual(rc_lim, 1)
+        lim_viols = json.loads(rep_lim.read_text(encoding="utf-8"))["violations"]
+        self.assertTrue(any("[line-limit] src/big.py: 1100 lines exceeds source limit 1000." in v for v in lim_viols))
+
+        # 2. Cross-file AST-normalized Python duplicates (>= 8 statements, renamed vars, different docstrings)
+        dup_py_a = (
+            "def compute_alpha(items, scale):\n"
+            '    """First docstring."""\n'
+            "    total = 0\n"
+            "    count = 0\n"
+            "    for item in items:\n"
+            "        if item > 0:\n"
+            "            scaled = item * scale\n"
+            "            total += scaled\n"
+            "            count += 1\n"
+            "    if count == 0:\n"
+            "        return 0\n"
+            "    return total / count\n"
+        )
+        dup_py_b = (
+            "def compute_beta(values, factor):\n"
+            '    """Completely different docstring."""\n'
+            "    acc = 0\n"
+            "    num = 0\n"
+            "    for elem in values:\n"
+            "        if elem > 0:\n"
+            "            adj = elem * factor\n"
+            "            acc += adj\n"
+            "            num += 1\n"
+            "    if num == 0:\n"
+            "        return 0\n"
+            "    return acc / num\n"
+        )
+        (repo / "src" / "pkg" / "dup_a.py").write_text(dup_py_a, encoding="utf-8")
+        (repo / "src" / "pkg" / "dup_b.py").write_text(dup_py_b, encoding="utf-8")
+
+        # Cross-file 12-line non-Python sliding-window duplicate in TypeScript
+        ts_block = "\n".join(
+            [
+                "export function normalizeRows(rows: number[]): number[] {",
+                "  const out: number[] = [];",
+                "  let sum = 0;",
+                "  for (const r of rows) {",
+                "    sum += r;",
+                "  }",
+                "  const denom = sum === 0 ? 1 : sum;",
+                "  for (const r of rows) {",
+                "    out.push(r / denom);",
+                "  }",
+                "  return out;",
+                "}",
+            ]
+        )
+        (repo / "web" / "one.ts").write_text("// comment A\n" + ts_block + "\n", encoding="utf-8")
+        (repo / "web" / "two.ts").write_text("// comment B\n" + ts_block + "\n", encoding="utf-8")
+
+        # 3. Unreferenced top-level and private helpers vs referenced and __all__-exported helpers
+        helpers_py = (
+            '__all__ = ["exported_helper"]\n\n'
+            "def dead_top_helper():\n"
+            "    return 1\n\n"
+            "def called_helper():\n"
+            "    return 2\n\n"
+            "def attr_helper():\n"
+            "    return 3\n\n"
+            "def exported_helper():\n"
+            "    return 4\n\n"
+            "class WorkerBox:\n"
+            "    def _dead_private(self):\n"
+            "        return 5\n"
+        )
+        (repo / "src" / "pkg" / "helpers.py").write_text(helpers_py, encoding="utf-8")
+        consumer_py = (
+            "from . import helpers\n"
+            "from .helpers import called_helper\n"
+            "from .dup_a import compute_alpha\n"
+            "from .dup_b import compute_beta\n\n"
+            "def run_all():\n"
+            "    return called_helper() + helpers.attr_helper() + compute_alpha([1], 2) + compute_beta([1], 2)\n"
+        )
+        (repo / "src" / "pkg" / "consumer.py").write_text(consumer_py, encoding="utf-8")
+        (repo / "src" / "untested_mod" / "orphan.py").write_text(
+            "def main():\n    return 0\n", encoding="utf-8"
+        )
+
+        if has_git:
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add modules")
+            (repo / "src" / "pkg" / "consumer.py").write_text(
+                consumer_py + "\nVAL_RUN = run_all()\n", encoding="utf-8"
+            )
+            _git(repo, "add", "src/pkg/consumer.py")
+            _git(repo, "commit", "-m", "wire consumer")
+
+        # Duplicate blocks fail without baseline or --allow-duplicates
+        rep_dup = self.root / "rep_dup.json"
+        rc_dup, out_dup, _ = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--diagnose", "--report-out", str(rep_dup)
+        )
+        self.assertEqual(rc_dup, 1)
+        self.assertLessEqual(len(out_dup.splitlines()), 25)
+        dup_data = json.loads(rep_dup.read_text(encoding="utf-8"))
+        dup_kinds = {c["kind"] for c in dup_data["duplicate_blocks"]}
+        self.assertIn("python-ast", dup_kinds)
+        self.assertIn("text-window", dup_kinds)
+        self.assertTrue(any("[duplicate-block]" in v for v in dup_data["violations"]))
+
+        # Verify unreferenced symbol precision
+        unref_names = {item["symbol"] for item in dup_data["unreferenced_symbols"]}
+        self.assertIn("dead_top_helper", unref_names)
+        self.assertIn("_dead_private", unref_names)
+        self.assertNotIn("called_helper", unref_names)
+        self.assertNotIn("attr_helper", unref_names)
+        self.assertNotIn("exported_helper", unref_names)
+
+        # Verify --diagnose sections
+        diag = dup_data["diagnose"]
+        self.assertIsInstance(diag, dict)
+        self.assertTrue(len(diag["top_import_coupling"]) >= 1)
+        if has_git:
+            self.assertTrue(len(diag["top_git_churn"]) >= 1)
+        self.assertIn("src/untested_mod", diag["untested_source_dirs"])
+
+        # --allow-duplicates passes exit 0 while keeping duplicate_blocks in JSON telemetry
+        rep_allow = self.root / "rep_allow.json"
+        rc_allow, out_allow, err_allow = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--allow-duplicates", "--report-out", str(rep_allow)
+        )
+        self.assertEqual(rc_allow, 0, err_allow)
+        self.assertLessEqual(len(out_allow.splitlines()), 25)
+        allow_data = json.loads(rep_allow.read_text(encoding="utf-8"))
+        self.assertTrue(allow_data["passed"])
+        self.assertGreaterEqual(len(allow_data["duplicate_blocks"]), 2)
+
+        # --save-baseline saves duplicate_hashes and repo_baseline so subsequent check-code passes
+        rc_save, out_save, err_save = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--save-baseline"
+        )
+        self.assertEqual(rc_save, 0, err_save)
+        self.assertIn("Saved: baseline", out_save)
+        state = self.load_state()
+        repo_base = state["code_rules"]["repo_baseline"]
+        self.assertGreaterEqual(len(repo_base["duplicate_hashes"]), 2)
+
+        # Grow repo by 10 lines -> check-code passes and persists net delta for render and handoff
+        (repo / "src" / "untested_mod" / "orphan.py").write_text(
+            "def main():\n" + "\n".join(f"    v{i} = {i}" for i in range(10)) + "\n    return 0\n",
+            encoding="utf-8",
+        )
+        rc_delta, out_delta, err_delta = self.run_cli("check-code", "--repo-dir", str(repo))
+        self.assertEqual(rc_delta, 0, err_delta)
+        self.assertIn("Repo files and lines:", out_delta)
+        self.assertIn("Net delta:", out_delta)
+        self.assertIn("source_lines=+10", out_delta)
+
+        self.assertEqual(self.run_cli("render", "--out", str(self.progress_file))[0], 0)
+        prog_md = self.progress_file.read_text(encoding="utf-8")
+        self.assertIn("| Repository Files and Lines |", prog_md)
+        self.assertNotIn("| Repository Mass |", prog_md)
+        self.assertIn("delta: src +10 lines", prog_md)
+        self.assertNotIn("\x21", prog_md)
+        self.assertNotIn("\u2014", prog_md)
+
+        handoff_file = self.root / "HANDOFF.md"
+        self.assertEqual(self.run_cli("handoff", "--out", str(handoff_file))[0], 0)
+        ho_md = handoff_file.read_text(encoding="utf-8")
+        self.assertIn("- Repository files and lines:", ho_md)
+        self.assertIn("source lines +10", ho_md)
+        self.assertNotIn("source_files=", ho_md)
+        self.assertNotIn("- Repository mass:", ho_md)
+        self.assertNotIn("\x21", ho_md)
+        self.assertNotIn("\u2014", ho_md)
+
+        # 4. Detect Git merge conflict markers and stray .pyc / __pycache__
+        conflict_file = repo / "src" / "conflict.py"
+        marker_start = "<" * 7 + " HEAD\n"
+        marker_end = ">" * 7 + " feature\n"
+        conflict_file.write_text(
+            "x = 1\n" + marker_start + "y = 2\n=======\ny = 3\n" + marker_end,
+            encoding="utf-8",
+        )
+        pycache_dir = repo / "src" / "__pycache__"
+        pycache_dir.mkdir()
+        (pycache_dir / "conflict.cpython-312.pyc").write_bytes(b"\x00\x01")
+        stray_pyc = repo / "stray.pyc"
+        stray_pyc.write_bytes(b"\x00\x02")
+
+        rep_conf = self.root / "rep_conflict.json"
+        rc_conf, _, _ = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--report-out", str(rep_conf)
+        )
+        self.assertEqual(rc_conf, 1)
+        conf_viols = json.loads(rep_conf.read_text(encoding="utf-8"))["violations"]
+        self.assertTrue(any("[conflict-marker] src/conflict.py:2:" in v for v in conf_viols))
+        self.assertTrue(any("[conflict-marker] src/conflict.py:6:" in v for v in conf_viols))
+        self.assertTrue(any("[stray-file] src/__pycache__:" in v for v in conf_viols))
+        self.assertTrue(any("[stray-file] stray.pyc:" in v for v in conf_viols))
+
+    def test_architecture_challenge_brake_three_triggers_and_resolve(self) -> None:
+        self.init_default(depth=1, wip_author=4, wip_review=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+
+        for wname, role in (
+            ("impl-1", "implementer"),
+            ("ver-1", "verifier"),
+            ("chal-1", "challenger"),
+            ("chal-owner", "challenger"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", wname, "--parent", "coordinator", "--tier", "1",
+                    "--role", role, "--model", "model-a", "--workspace", "share",
+                )[0],
+                0,
+            )
+
+        for tid, owner, fpath in (
+            ("T-01", "impl-1", "src/a.py"),
+            ("T-02", "impl-1", "src/b.py"),
+            ("T-03", "impl-1", "src/c.py"),
+            ("T-04", "impl-1", "src/solver.py"),
+            ("T-05", "chal-owner", "src/e.py"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-task", "--id", tid, "--milestone", "M1", "--title", f"Task {tid}",
+                    "--owner-worker", owner, "--files", fpath,
+                )[0],
+                0,
+            )
+
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+
+        # Trigger 1: 2nd record-review --result fail sets needs_arch_challenge = True
+        self.assertEqual(
+            self.run_cli("record-review", "--task", "T-01", "--reviewer", "ver-1", "--result", "fail")[0],
+            0,
+        )
+        self.assertFalse(self.load_state()["tasks"]["T-01"]["needs_arch_challenge"])
+        rc_r2, out_r2, _ = self.run_cli(
+            "record-review", "--task", "T-01", "--reviewer", "ver-1", "--result", "fail"
+        )
+        self.assertEqual(rc_r2, 0)
+        self.assertTrue(json.loads(out_r2)["needs_arch_challenge"])
+        self.assertTrue(self.load_state()["tasks"]["T-01"]["needs_arch_challenge"])
+
+        # Trigger 2a: failing run-verify after --reopen sets needs_arch_challenge = True
+        self.complete_task("T-02", reviewer="ver-1")
+        self.assertEqual(
+            self.run_cli(
+                "set-task-status", "--id", "T-02", "--status", "todo",
+                "--reopen", "--reason", "regression",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("run-verify", "--task", "T-02", "--cmd", fail_cmd, "--log-dir", str(self.log_dir))[0],
+            1,
+        )
+        self.assertTrue(self.load_state()["tasks"]["T-02"]["needs_arch_challenge"])
+
+        # Trigger 2b: failing record-review after --reopen sets needs_arch_challenge = True
+        self.complete_task("T-03", reviewer="ver-1")
+        self.assertEqual(
+            self.run_cli(
+                "set-task-status", "--id", "T-03", "--status", "todo",
+                "--reopen", "--reason", "regression",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("record-review", "--task", "T-03", "--reviewer", "ver-1", "--result", "fail")[0],
+            0,
+        )
+        self.assertTrue(self.load_state()["tasks"]["T-03"]["needs_arch_challenge"])
+
+        # Trigger 3: 2nd open dead_end issue overlapping task files sets needs_arch_challenge = True
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "DE-01", "--kind", "dead_end",
+                "--title", "First solver dead end", "--owner", "impl-1", "--scope", "src/solver.py",
+            )[0],
+            0,
+        )
+        self.assertFalse(self.load_state()["tasks"]["T-04"]["needs_arch_challenge"])
+        rc_de2, _, err_de2 = self.run_cli(
+            "add-issue", "--id", "DE-02", "--kind", "dead_end",
+            "--title", "Second solver dead end", "--owner", "impl-1", "--scope", "src",
+        )
+        self.assertEqual(rc_de2, 0)
+        self.assertIn("Architecture challenge triggered", err_de2)
+        self.assertTrue(self.load_state()["tasks"]["T-04"]["needs_arch_challenge"])
+
+        # Blocked set-task-status in_progress and complete-task while needs_arch_challenge is True
+        rc_blk_st, _, err_blk_st = self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")
+        self.assertEqual(rc_blk_st, 1)
+        self.assertIn("resolve-challenge", err_blk_st)
+
+        self.assertEqual(
+            self.run_cli("run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))[0],
+            0,
+        )
+        rc_blk_ct, _, err_blk_ct = self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1")
+        self.assertEqual(rc_blk_ct, 1)
+        self.assertIn("resolve-challenge", err_blk_ct)
+
+        # resolve-challenge rejects non-challenger role and same owner_worker
+        rc_bad_role, _, err_bad_role = self.run_cli(
+            "resolve-challenge", "--task", "T-01", "--challenger", "ver-1",
+            "--decision", "continue", "--reason", "wrong role",
+        )
+        self.assertEqual(rc_bad_role, 1)
+        self.assertIn("expected 'challenger'", err_bad_role)
+
+        # Trigger challenge on T-05 owned by chal-owner, then reject self-challenge
+        self.run_cli("record-review", "--task", "T-05", "--reviewer", "ver-1", "--result", "fail")
+        self.run_cli("record-review", "--task", "T-05", "--reviewer", "ver-1", "--result", "fail")
+        rc_self_chal, _, err_self_chal = self.run_cli(
+            "resolve-challenge", "--task", "T-05", "--challenger", "chal-owner",
+            "--decision", "continue", "--reason", "self challenge",
+        )
+        self.assertEqual(rc_self_chal, 1)
+        self.assertIn("owner_worker", err_self_chal)
+
+        # Valid resolve-challenge clears brake, records challenge_reviews, and unblocks task
+        rc_res, out_res, err_res = self.run_cli(
+            "resolve-challenge", "--task", "T-01", "--challenger", "chal-1",
+            "--decision", "continue", "--reason", "Root cause is localized to input parsing",
+            "--review-file", "reviews/T-01-challenge.md",
+        )
+        self.assertEqual(rc_res, 0, err_res)
+        res_payload = json.loads(out_res)
+        self.assertEqual(res_payload["challenger"], "chal-1")
+        self.assertEqual(res_payload["decision"], "continue")
+        self.assertFalse(res_payload["needs_arch_challenge"])
+
+        t1 = self.load_state()["tasks"]["T-01"]
+        self.assertFalse(t1["needs_arch_challenge"])
+        self.assertEqual(len(t1["challenge_reviews"]), 1)
+        self.assertEqual(t1["challenge_reviews"][0]["challenger"], "chal-1")
+        self.assertEqual(t1["challenge_reviews"][0]["review_file"], "reviews/T-01-challenge.md")
+
+        # Now T-01 can enter in_progress and complete cleanly
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1")[0], 0
+        )
+
+    def test_challenger_hook_isolation_and_cross_conversation_isolation(self) -> None:
+        repo = self.root / "repo_chal"
+        art = self.root / "art_chal"
+        (repo / "src").mkdir(parents=True)
+        (art / "archive" / "M0").mkdir(parents=True)
+        (art / "reviews").mkdir(parents=True)
+        (art / "logs").mkdir(parents=True)
+
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (art / "PLAN.md").write_text("# Plan\n", encoding="utf-8")
+        (art / "DECISIONS.md").write_text("# Decisions\n", encoding="utf-8")
+        (art / "PROGRESS.md").write_text("# Progress\n", encoding="utf-8")
+        (art / "REQUEST.md").write_text("# Request\n", encoding="utf-8")
+        (art / "CONTRACTS.md").write_text("# Contracts\n", encoding="utf-8")
+        (art / "CODEBASE_MAP.md").write_text("# Map\n", encoding="utf-8")
+        (art / "archive" / "M0" / "notes.md").write_text("old notes\n", encoding="utf-8")
+
+        self.assertEqual(
+            self.run_cli("init", "--project", "ChalGuard", "--depth", "1", "--repo-dir", str(repo))[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "challenger", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+                "--conversation-id", "conv-chal-1", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+
+        def make_ev(tool_name: str, tool_args: dict, conv_id: str, cwd: Path, art_dir: Path) -> dict:
+            return {
+                "toolCall": {"id": "toolu_c", "name": tool_name, "args": tool_args},
+                "conversationId": conv_id,
+                "cwd": str(cwd),
+                "artifactDirectoryPath": str(art_dir),
+            }
+
+        # Challenger is DENIED reading PLAN.md, DECISIONS.md, PROGRESS.md, archive/M0/notes.md
+        for blocked_read in (
+            art / "PLAN.md",
+            art / "DECISIONS.md",
+            art / "PROGRESS.md",
+            art / "archive" / "M0" / "notes.md",
+        ):
+            res = self._run_guard(
+                make_ev("read_file", {"Path": str(blocked_read)}, "conv-chal-1", repo, art)
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected challenger read deny for {blocked_read}")
+
+        # Challenger is DENIED reading those files via run_command
+        for blocked_cmd in (
+            "cat PLAN.md",
+            "type DECISIONS.md",
+            "cat PROGRESS.md",
+            "type archive/M0/notes.md",
+        ):
+            res_cmd = self._run_guard(
+                make_ev("run_command", {"CommandLine": blocked_cmd}, "conv-chal-1", repo, art)
+            )
+            self.assertEqual(res_cmd["decision"], "deny", f"Expected challenger cmd deny for {blocked_cmd}")
+
+        # Challenger is DENIED writing repo files
+        res_write = self._run_guard(
+            make_ev("write_file", {"Path": str(repo / "src" / "app.py")}, "conv-chal-1", repo, art)
+        )
+        self.assertEqual(res_write["decision"], "deny")
+
+        # Challenger is ALLOWED reading REQUEST.md, CONTRACTS.md, CODEBASE_MAP.md, and source files
+        for allowed_read in (
+            art / "REQUEST.md",
+            art / "CONTRACTS.md",
+            art / "CODEBASE_MAP.md",
+            repo / "src" / "app.py",
+        ):
+            res_ok = self._run_guard(
+                make_ev("read_file", {"Path": str(allowed_read)}, "conv-chal-1", repo, art)
+            )
+            self.assertEqual(res_ok["decision"], "allow", f"Expected challenger read allow for {allowed_read}")
+
+        # Challenger is ALLOWED writing review output under reviews/
+        self.assertEqual(
+            self._run_guard(
+                make_ev("write_file", {"Path": str(art / "reviews" / "T-01-challenge.md")}, "conv-chal-1", repo, art)
+            )["decision"],
+            "allow",
+        )
+
+        # Cross-conversation isolation still holds for an unrelated conversation
+        other_repo = self.root / "other_repo"
+        other_art = self.root / "other_art"
+        other_repo.mkdir()
+        other_art.mkdir()
+        (other_art / "PLAN.md").write_text("# Other Plan\n", encoding="utf-8")
+        self.assertEqual(
+            self._run_guard(
+                make_ev("read_file", {"Path": str(other_art / "PLAN.md")}, "conv-other", other_repo, other_art)
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            self._run_guard(
+                make_ev("write_file", {"Path": str(other_repo / "main.py")}, "conv-other", other_repo, other_art)
+            )["decision"],
+            "allow",
+        )
+
+    def test_adversarial_verification_vacuous_probes_and_completion_rules(self) -> None:
+        # Direct unit checks on detect_vacuous_probe_output
+        for vac in ("Ran 0 tests in 0.001s", "collected 0 items", "0 passed", "no tests ran", "0 test cases"):
+            self.assertIsNotNone(pm_track.detect_vacuous_probe_output(vac), f"Expected vacuous match for {vac}")
+        self.assertIsNone(pm_track.detect_vacuous_probe_output("Ran 5 tests in 0.02s\nOK\n"))
+        self.assertIsNone(pm_track.detect_vacuous_probe_output("3 passed, 0 failed\n"))
+
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Core spec")
+        self.run_cli("lock-request", "--goal", "Deliver verified solver.")
+
+        # Test add-task --require-adversarial, benchmark kind, update-task --require-adversarial
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-ADV", "--milestone", "M1", "--title", "Adversarial task",
+                "--owner-worker", "impl-1", "--files", "src/adv.py", "--reqs", "REQ-1",
+                "--require-adversarial",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-BENCH", "--milestone", "M1", "--title", "Benchmark task",
+                "--owner-worker", "impl-2", "--files", "src/bench.py", "--kind", "benchmark",
+                "--reqs", "REQ-1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-UPD", "--milestone", "M1", "--title", "Upgrade to adversarial",
+                "--owner-worker", "impl-3", "--files", "src/upd.py", "--reqs", "REQ-1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("update-task", "--id", "T-UPD", "--require-adversarial")[0], 0
+        )
+        self.assertTrue(self.load_state()["tasks"]["T-UPD"]["require_adversarial"])
+
+        # run-verify --adversarial --probe-kind boundary records metadata cleanly
+        good_cmd = f'"{sys.executable}" -c "print(\'Ran 4 tests\\nOK\')"'
+        rc_adv, out_adv, err_adv = self.run_cli(
+            "run-verify", "--task", "T-ADV", "--cmd", good_cmd,
+            "--log-dir", str(self.log_dir), "--adversarial", "--probe-kind", "boundary",
+        )
+        self.assertEqual(rc_adv, 0, err_adv)
+        adv_rec = json.loads(out_adv)
+        self.assertTrue(adv_rec["adversarial"])
+        self.assertEqual(adv_rec["probe_kind"], "boundary")
+
+        # Vacuous zero-test output rejected on run-verify --adversarial
+        for idx, vac_text in enumerate(("Ran 0 tests", "collected 0 items", "0 passed")):
+            vac_cmd = f'"{sys.executable}" -c "print({vac_text!r})"'
+            rc_v, out_v, err_v = self.run_cli(
+                "run-verify", "--task", "T-BENCH", "--cmd", vac_cmd,
+                "--log-dir", str(self.log_dir), "--label", f"vac{idx}", "--adversarial",
+            )
+            self.assertEqual(rc_v, 1)
+            self.assertTrue(json.loads(out_v)["vacuous_probe_rejected"])
+            self.assertIn("zero executed cases", err_v)
+
+        # Regular verification alone cannot complete benchmark or --require-adversarial tasks
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-BENCH", "--cmd", good_cmd, "--log-dir", str(self.log_dir)
+            )[0],
+            0,
+        )
+        rc_no_adv, _, err_no_adv = self.run_cli("complete-task", "--id", "T-BENCH", "--reviewer", "ver-1")
+        self.assertEqual(rc_no_adv, 1)
+        self.assertIn("adversarial", err_no_adv)
+
+        # complete-task --probe-log rejects vacuous log and accepts valid log atomically
+        vac_log = self.root / "vacuous_probe.log"
+        vac_log.write_text("collected 0 items\n0 passed in 0.01s\n", encoding="utf-8")
+        rc_pl_bad, _, err_pl_bad = self.run_cli(
+            "complete-task", "--id", "T-BENCH", "--reviewer", "ver-1",
+            "--probe-log", str(vac_log), "--probe-kind", "stress",
+        )
+        self.assertEqual(rc_pl_bad, 1)
+        self.assertIn("zero executed cases", err_pl_bad)
+
+        good_probe_log = self.root / "good_probe.log"
+        good_probe_log.write_text("Ran 12 stress cases\n12 passed\n", encoding="utf-8")
+        rc_pl_ok, _, err_pl_ok = self.run_cli(
+            "complete-task", "--id", "T-BENCH", "--reviewer", "ver-1",
+            "--probe-log", str(good_probe_log), "--probe-kind", "stress",
+        )
+        self.assertEqual(rc_pl_ok, 0, err_pl_ok)
+        self.assertEqual(self.load_state()["tasks"]["T-BENCH"]["status"], "done")
+
+        # Stale adversarial run before a failed review does not satisfy completion after review fail
+        self.assertEqual(
+            self.run_cli("record-review", "--task", "T-ADV", "--reviewer", "ver-1", "--result", "fail")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("run-verify", "--task", "T-ADV", "--cmd", good_cmd, "--log-dir", str(self.log_dir))[0],
+            0,
+        )
+        rc_stale_adv, _, err_stale_adv = self.run_cli("complete-task", "--id", "T-ADV", "--reviewer", "ver-1")
+        self.assertEqual(rc_stale_adv, 1)
+        self.assertIn("fresh passing adversarial", err_stale_adv)
+
+        # Fresh adversarial run after failed review unblocks completion
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-ADV", "--cmd", good_cmd, "--log-dir", str(self.log_dir),
+                "--adversarial", "--probe-kind", "property",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("complete-task", "--id", "T-ADV", "--reviewer", "ver-1")[0], 0
+        )
+
+        # apply-plan supports require_adversarial: true
+        plan_sched = self.root / "adv_plan.json"
+        plan_obj = {
+            "init": {"project": "AdvPlan", "depth": 1},
+            "milestones": [{"id": "M1", "title": "Core", "active": True}],
+            "requirements": [{"id": "REQ-1", "kind": "must", "title": "Spec"}],
+            "tasks": [
+                {
+                    "id": "T-P1",
+                    "milestone": "M1",
+                    "title": "Planned adv task",
+                    "owner_worker": "impl-1",
+                    "files": ["src/p1.py"],
+                    "reqs": ["REQ-1"],
+                    "require_adversarial": True,
+                }
+            ],
+            "lock_request": {"goal": "Plan with adversarial requirement."},
+        }
+        proc_ap = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"), "-f", str(plan_sched),
+                "apply-plan", "--plan-json", json.dumps(plan_obj),
+            ],
+            capture_output=True, text=True, env=dict(os.environ), check=False,
+        )
+        self.assertEqual(proc_ap.returncode, 0, proc_ap.stderr)
+        self.assertTrue(json.loads(plan_sched.read_text(encoding="utf-8"))["tasks"]["T-P1"]["require_adversarial"])
+
+        # validate --check-completion: single-task feature passes without adversarial; >=2-task project requires >=1
+        single_sched = self.root / "single_task.json"
+        self.state_file = single_sched
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Single", "--active")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Single feature")
+        self.run_cli("lock-request", "--goal", "Deliver single feature.")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Only task",
+            "--owner-worker", "impl-1", "--files", "src/one.py", "--reqs", "REQ-1",
+        )
+        self.complete_task("T-01")
+        rc_s1, _, err_s1 = self.run_cli("validate", "--check-completion")
+        self.assertEqual(rc_s1, 0, err_s1)
+
+        # Adding a second done feature task without adversarial proof fails --check-completion
+        self.run_cli(
+            "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Second task",
+            "--owner-worker", "impl-2", "--files", "src/two.py", "--reqs", "REQ-1",
+        )
+        self.complete_task("T-02")
+        rc_m1, _, err_m1 = self.run_cli("validate", "--check-completion")
+        self.assertEqual(rc_m1, 1)
+        self.assertIn("adversarial verification", err_m1)
+
+        # Recording one passing adversarial run on T-02 makes --check-completion pass
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-02", "--cmd", good_cmd, "--log-dir", str(self.log_dir),
+                "--adversarial", "--probe-kind", "concurrency",
+            )[0],
+            0,
+        )
+        rc_m2, _, err_m2 = self.run_cli("validate", "--check-completion")
+        self.assertEqual(rc_m2, 0, err_m2)
+
+    def test_worker_reuse_facts_and_bounded_jit_hints(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M0", "--title", "Sample", "--active", "--user-check")
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Build")
+
+        tr_dir = self.root / "transcripts"
+        tr_dir.mkdir()
+        (tr_dir / "conv-reuse-1.jsonl").write_bytes(b"a" * 4096)
+
+        self.run_cli(
+            "add-worker", "--name", "impl-reuse", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "model-a", "--workspace", "share",
+            "--conversation-id", "conv-reuse-1",
+        )
+        self.run_cli(
+            "add-worker", "--name", "impl-clean", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "model-a", "--workspace", "share",
+        )
+        self.run_cli(
+            "add-worker", "--name", "monitor", "--parent", "coordinator", "--tier", "1",
+            "--role", "monitor", "--model", "model-a", "--workspace", "inherit",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M0", "--title", "Sample work",
+            "--owner-worker", "impl-clean", "--files", "src/s.py",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Reused 1",
+            "--owner-worker", "impl-reuse", "--files", "src/r1.py",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-03", "--milestone", "M1", "--title", "Reused 2",
+            "--owner-worker", "impl-reuse", "--files", "src/r2.py",
+        )
+
+        # Nominal state emits zero JIT hints
+        nom_buf = io.StringIO()
+        nom_hints = pm_track.emit_jit_hints(self.load_state(), stream=nom_buf)
+        self.assertEqual(nom_hints, [])
+        self.assertEqual(nom_buf.getvalue(), "")
+
+        # Trigger rejection on T-02 and check compute_worker_reuse_facts with temp transcript
+        self.run_cli("record-review", "--task", "T-02", "--reviewer", "ver-1", "--result", "fail")
+        facts = pm_track.compute_worker_reuse_facts(self.load_state(), transcript_dir=tr_dir)
+        self.assertEqual(facts["impl-reuse"]["tasks_handled"], 2)
+        self.assertTrue(facts["impl-reuse"]["reused_after_rejection"])
+        self.assertEqual(facts["impl-reuse"]["transcript_kb"], 4.0)
+        self.assertEqual(facts["impl-clean"]["tasks_handled"], 1)
+        self.assertFalse(facts["impl-clean"]["reused_after_rejection"])
+        self.assertIsNone(facts["impl-clean"]["transcript_kb"])
+
+        warns = pm_track.find_worker_reuse_warnings(self.load_state(), transcript_dir=tr_dir)
+        self.assertEqual(len(warns), 1)
+        self.assertIn("impl-reuse", warns[0])
+        self.assertIn("transcript_kb=4.0", warns[0])
+
+        # Trigger all 4 JIT hint conditions simultaneously and verify strict <= 3 line cap
+        # Condition 1: needs_arch_challenge on T-02 (2nd fail review -> JSON stdout clean, hints on stderr)
+        rc_rr, out_rr, err_rr = self.run_cli(
+            "record-review", "--task", "T-02", "--reviewer", "ver-1", "--result", "fail"
+        )
+        self.assertEqual(rc_rr, 0)
+        self.assertTrue(json.loads(out_rr)["needs_arch_challenge"])
+        self.assertIn("Next: Spawn a fresh read-only challenger", err_rr)
+
+        # Condition 2 & 3: complete T-01 (completes --user-check M0 and leaves impl-clean idle)
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        self.run_cli("run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))
+        rc_ct, out_ct, err_ct = self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1")
+        self.assertEqual(rc_ct, 0)
+        self.assertEqual(json.loads(out_ct)["status"], "done")
+        self.assertIn("Next:", err_ct)
+
+        # Condition 4: net repo growth + unreferenced symbol in last_repo_mass
+        state = self.load_state()
+        state.setdefault("code_rules", {})["last_repo_mass"] = {
+            "source_files": 2,
+            "source_lines": 100,
+            "test_files": 1,
+            "test_lines": 20,
+            "estimated_tokens": 500,
+            "net_delta": {"source_files": 1, "source_lines": 25},
+            "duplicate_blocks_count": 0,
+            "unreferenced_symbols_count": 2,
+        }
+        hint_buf = io.StringIO()
+        emitted = pm_track.emit_jit_hints(state, stream=hint_buf)
+        lines = [ln for ln in hint_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(emitted), 3)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(ln.startswith("Next: ") for ln in lines))
+
+    def test_concurrent_multiprocess_lock_stress_8_workers(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Stress", "--active")
+        for idx in range(1, 9):
+            self.assertEqual(
+                self.run_cli(
+                    "add-task", "--id", f"T-0{idx}", "--milestone", "M1", "--title", f"Task {idx}",
+                    "--owner-worker", f"impl-{idx}", "--files", f"src/f{idx}.py",
+                )[0],
+                0,
+            )
+
+        env = dict(os.environ)
+        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        procs: list[tuple[int, subprocess.Popen[str]]] = []
+        for idx in range(1, 9):
+            if idx <= 4:
+                cmd = [
+                    sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
+                    "-f", str(self.state_file),
+                    "run-verify", "--task", f"T-0{idx}", "--cmd", pass_cmd,
+                    "--log-dir", str(self.log_dir), "--label", f"p{idx}",
+                ]
+            else:
+                cmd = [
+                    sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
+                    "-f", str(self.state_file),
+                    "add-issue", "--id", f"I-0{idx}", "--kind", "risk",
+                    "--title", f"Concurrent note {idx}", "--owner", f"impl-{idx}", "--milestone", "M1",
+                ]
+            procs.append(
+                (
+                    idx,
+                    subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                    ),
+                )
+            )
+
+        for idx, proc in procs:
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, f"Subprocess {idx} failed: stdout={out} stderr={err}")
+
+        # Verify zero JSON corruption and all 8 updates preserved
+        final_state = self.load_state()
+        for idx in range(1, 5):
+            verifs = final_state["tasks"][f"T-0{idx}"]["verifications"]
+            self.assertEqual(len(verifs), 1, f"Missing verification for T-0{idx}")
+            self.assertEqual(verifs[0]["exit_code"], 0)
+        for idx in range(5, 9):
+            self.assertIn(f"I-0{idx}", final_state["issues"])
+        rc_val, _, err_val = self.run_cli("validate")
+        self.assertEqual(rc_val, 0, err_val)
+
+    def test_fault_probe_weak_coding_role_and_open_assumption_warnings(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Quality", "--active")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Fault tolerance")
+        self.run_cli("lock-request", "--goal", "Verify fault tolerance and role checks.")
+
+        # 1. Weak agentic_coding warning for implementer, fixer, test-author; silent for strong verifier
+        weak_cat = self.root / "weak_coding_catalog.json"
+        weak_cat.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "models": {
+                        "weak-coder": {
+                            "vendor": "openai",
+                            "supports_vision": True,
+                            "dimensions": {
+                                "planning_and_precision": "standard",
+                                "agentic_coding": "weak",
+                                "critique_discipline": "strong",
+                            },
+                        }
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        for wname, role in (
+            ("w-impl", "implementer"),
+            ("w-fix", "fixer"),
+            ("w-test", "test-author"),
+        ):
+            rc_w, _, err_w = self.run_cli(
+                "add-worker", "--name", wname, "--parent", "coordinator", "--tier", "1",
+                "--role", role, "--model", "weak-coder", "--workspace", "share",
+                "--catalog", str(weak_cat),
+            )
+            self.assertEqual(rc_w, 0, err_w)
+            self.assertIn("WARNING:", err_w)
+            self.assertIn("weak agentic_coding", err_w)
+
+        rc_ver, _, err_ver = self.run_cli(
+            "add-worker", "--name", "w-ver", "--parent", "coordinator", "--tier", "1",
+            "--role", "verifier", "--model", "weak-coder", "--workspace", "inherit",
+            "--catalog", str(weak_cat),
+        )
+        self.assertEqual(rc_ver, 0, err_ver)
+        self.assertNotIn("weak agentic_coding", err_ver)
+
+        # 2. run-verify --adversarial --probe-kind fault and complete-task --probe-log --probe-kind fault
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-F1", "--milestone", "M1", "--title", "Fault run-verify",
+                "--owner-worker", "w-impl", "--files", "src/f1.py", "--reqs", "REQ-1",
+                "--require-adversarial",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-F2", "--milestone", "M1", "--title", "Fault probe-log",
+                "--owner-worker", "w-fix", "--files", "src/f2.py", "--reqs", "REQ-1",
+                "--require-adversarial",
+            )[0],
+            0,
+        )
+        fault_cmd = f'"{sys.executable}" -c "print(\'Ran 3 fault tests\\n3 passed\')"'
+        rc_rv, out_rv, err_rv = self.run_cli(
+            "run-verify", "--task", "T-F1", "--cmd", fault_cmd,
+            "--log-dir", str(self.log_dir), "--adversarial", "--probe-kind", "fault",
+        )
+        self.assertEqual(rc_rv, 0, err_rv)
+        rv_rec = json.loads(out_rv)
+        self.assertTrue(rv_rec["adversarial"])
+        self.assertEqual(rv_rec["probe_kind"], "fault")
+        self.assertEqual(
+            self.run_cli("complete-task", "--id", "T-F1", "--reviewer", "w-ver")[0], 0
+        )
+
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-F2", "--cmd", fault_cmd, "--log-dir", str(self.log_dir)
+            )[0],
+            0,
+        )
+        fault_log = self.root / "fault_probe.log"
+        fault_log.write_text("Ran 4 fault injection tests\n4 passed\n", encoding="utf-8")
+        rc_ct, _, err_ct = self.run_cli(
+            "complete-task", "--id", "T-F2", "--reviewer", "w-ver",
+            "--probe-log", str(fault_log), "--probe-kind", "fault",
+        )
+        self.assertEqual(rc_ct, 0, err_ct)
+        f2_verifs = self.load_state()["tasks"]["T-F2"]["verifications"]
+        self.assertEqual(f2_verifs[-1]["probe_kind"], "fault")
+        self.assertTrue(f2_verifs[-1]["adversarial"])
+
+        # 3. validate --check-completion emits [assumptions] warning for open assumption, clears on close
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "A-01", "--kind", "assumption",
+                "--title", "Input payloads remain under 10 MB", "--owner", "coordinator",
+                "--milestone", "M1",
+            )[0],
+            0,
+        )
+        rc_v_plain, _, err_v_plain = self.run_cli("validate")
+        self.assertEqual(rc_v_plain, 0)
+        self.assertNotIn("[assumptions]", err_v_plain)
+
+        rc_v_cc, _, err_v_cc = self.run_cli("validate", "--check-completion")
+        self.assertEqual(rc_v_cc, 0, err_v_cc)
+        self.assertIn("WARNING: [assumptions]", err_v_cc)
+        self.assertIn("A-01", err_v_cc)
+
+        self.assertEqual(
+            self.run_cli("close-issue", "--id", "A-01", "--resolution", "Confirmed 10 MB cap in spec")[0],
+            0,
+        )
+        rc_v_closed, _, err_v_closed = self.run_cli("validate", "--check-completion")
+        self.assertEqual(rc_v_closed, 0, err_v_closed)
+        self.assertNotIn("[assumptions]", err_v_closed)
+
+    def test_unlimited_wip_zero_and_dynamic_concurrent_quota_reserve(self) -> None:
+        # 1. Negative WIP rejected; 0 disables both author and review limits and renders 'unlimited'
+        self.assertEqual(
+            self.run_cli("init", "--project", "BadWip", "--depth", "1", "--wip-author", "-1")[0],
+            1,
+        )
+        self.assertEqual(
+            self.run_cli("init", "--project", "BadWip", "--depth", "1", "--wip-review", "-1")[0],
+            1,
+        )
+        rc_init, _, err_init = self.run_cli(
+            "init", "--project", "UnlimitedWip", "--depth", "1",
+            "--wip-author", "0", "--wip-review", "0",
+        )
+        self.assertEqual(rc_init, 0, err_init)
+        self.assertEqual(self.load_state()["wip_limits"], {"author": 0, "review": 0})
+        self.assertEqual(self.run_cli("check-schema")[0], 0)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Parallel", "--active")
+
+        for idx in range(1, 6):
+            self.assertEqual(
+                self.run_cli(
+                    "add-task", "--id", f"T-U{idx}", "--milestone", "M1", "--title", f"Parallel {idx}",
+                    "--owner-worker", f"impl-{idx}", "--files", f"src/u{idx}.py",
+                )[0],
+                0,
+            )
+            self.assertEqual(
+                self.run_cli("set-task-status", "--id", f"T-U{idx}", "--status", "in_progress")[0],
+                0,
+            )
+        # Move 4 of them to in_review (exceeding default wip_review=2) while 1 stays in_progress
+        for idx in range(1, 5):
+            self.assertEqual(
+                self.run_cli("set-task-status", "--id", f"T-U{idx}", "--status", "in_review")[0],
+                0,
+            )
+        self.assertEqual(self.run_cli("validate")[0], 0)
+        self.assertEqual(self.run_cli("render", "--out", str(self.progress_file))[0], 0)
+        prog_md = self.progress_file.read_text(encoding="utf-8")
+        self.assertIn("Authoring `1/unlimited` \\| Review `4/unlimited`", prog_md)
+
+        # 2. Dynamic concurrent quota reserve scales with --wip-author and check-quota --min-pct
+        self.state_file = self.root / "quota_scale_3.json"
+        self.init_default(depth=1, wip_author=3, wip_review=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Quota", "--active")
+        self.run_cli(
+            "add-worker", "--name", "impl-q", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "gpt-5.4", "--workspace", "share",
+        )
+        for idx in (1, 2):
+            self.run_cli(
+                "add-task", "--id", f"T-Q{idx}", "--milestone", "M1", "--title", f"Quota {idx}",
+                "--owner-worker", "impl-q", "--files", f"src/q{idx}.py",
+            )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-Q1", "--status", "in_progress")[0], 0
+        )
+
+        # 12% < 3 slots * 5% = 15% -> warns
+        self.assertEqual(
+            self.run_cli(
+                "check-quota", "--models-json",
+                json.dumps([{"id": "gpt-5.4", "remaining_pct": 12, "resets": "1h"}]),
+            )[0],
+            0,
+        )
+        self.assertEqual(self.load_state()["vendor_quotas"]["openai"]["min_pct"], 5.0)
+        rc_q12, _, err_q12 = self.run_cli("set-task-status", "--id", "T-Q2", "--status", "in_progress")
+        self.assertEqual(rc_q12, 0)
+        self.assertIn("12% < 3 slots * 5% = 15%", err_q12)
+
+        # 16% >= 3 slots * 5% = 15% -> does not warn
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T-Q2", "--status", "todo")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "check-quota", "--models-json",
+                json.dumps([{"id": "gpt-5.4", "remaining_pct": 16, "resets": "1h"}]),
+            )[0],
+            0,
+        )
+        rc_q16, _, err_q16 = self.run_cli("set-task-status", "--id", "T-Q2", "--status", "in_progress")
+        self.assertEqual(rc_q16, 0)
+        self.assertNotIn("below concurrent reserve", err_q16)
+
+        # Raising --min-pct 6.0 makes 16% < 3 slots * 6% = 18% -> warns
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T-Q2", "--status", "todo")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "check-quota", "--min-pct", "6.0", "--models-json",
+                json.dumps([{"id": "gpt-5.4", "remaining_pct": 16, "resets": "1h"}]),
+            )[0],
+            0,
+        )
+        self.assertEqual(self.load_state()["vendor_quotas"]["openai"]["min_pct"], 6.0)
+        rc_q18, _, err_q18 = self.run_cli("set-task-status", "--id", "T-Q2", "--status", "in_progress")
+        self.assertEqual(rc_q18, 0)
+        self.assertIn("16% < 3 slots * 6% = 18%", err_q18)
+
+        # Raising --wip-author 4 with default --min-pct 5.0 makes 16% < 4 slots * 5% = 20% -> warns
+        self.state_file = self.root / "quota_scale_4.json"
+        self.init_default(depth=1, wip_author=4, wip_review=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Quota4", "--active")
+        self.run_cli(
+            "add-worker", "--name", "impl-q4", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "gpt-5.4", "--workspace", "share",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-4A", "--milestone", "M1", "--title", "Q4A",
+            "--owner-worker", "impl-q4", "--files", "src/q4a.py",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-4B", "--milestone", "M1", "--title", "Q4B",
+            "--owner-worker", "impl-q4", "--files", "src/q4b.py",
+        )
+        self.run_cli(
+            "check-quota", "--models-json",
+            json.dumps([{"id": "gpt-5.4", "remaining_pct": 16, "resets": "1h"}]),
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T-4A", "--status", "in_progress")[0], 0)
+        rc_q20, _, err_q20 = self.run_cli("set-task-status", "--id", "T-4B", "--status", "in_progress")
+        self.assertEqual(rc_q20, 0)
+        self.assertIn("16% < 4 slots * 5% = 20%", err_q20)
+
+
+if __name__ == "__main__":
+    unittest.main()

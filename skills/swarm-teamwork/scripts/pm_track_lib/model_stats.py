@@ -18,9 +18,7 @@ from .storage import (
     MODEL_STAT_KEYS,
     SCHEMA_VERSION,
     UPGRADEABLE_VARIANT_EVIDENCE,
-    VALID_COMPLEXITIES,
     VALID_DIMENSION_TIERS,
-    VALID_RECALL_TIERS,
     _format_md_code,
     atomic_write_text,
     file_lock,
@@ -43,7 +41,6 @@ _EXTENDED_SCALAR_KEYS = (
     "reused_task_runs",
     "reused_task_rejections",
 )
-_COMP_STAT_KEYS = ("tasks_total", "tasks_done", "first_pass_done", "total_rejection_rounds")
 _EFFORT_SUFFIX_RE = re.compile(
     r"(?:[\s_-]+(?:low|medium|med|high|xhigh|minimal|thinking)|"
     r"\s*\((?:low|medium|med|high|xhigh|minimal|thinking)\))+$",
@@ -61,9 +58,6 @@ def _empty_extended_stat_entry() -> dict[str, Any]:
     entry: dict[str, Any] = {key: 0 for key in MODEL_STAT_KEYS}
     for key in _EXTENDED_SCALAR_KEYS:
         entry[key] = 0
-    entry["by_complexity"] = {
-        comp: {k: 0 for k in _COMP_STAT_KEYS} for comp in VALID_COMPLEXITIES
-    }
     return entry
 
 
@@ -143,19 +137,10 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
         task_rejections = max(fail_reviews, recorded_rej)
         entry["total_rejection_rounds"] += task_rejections
 
-        comp = str(task.get("complexity") or "coupled").strip().lower()
-        if comp not in VALID_COMPLEXITIES:
-            comp = "coupled"
-        comp_bucket = entry["by_complexity"][comp]
-        comp_bucket["tasks_total"] += 1
-        comp_bucket["total_rejection_rounds"] += task_rejections
-
         if status == "done":
             entry["tasks_done"] += 1
-            comp_bucket["tasks_done"] += 1
             if task_rejections == 0:
                 entry["first_pass_done"] += 1
-                comp_bucket["first_pass_done"] += 1
 
         if owner:
             seen_idx = worker_task_counts.get(owner, 0)
@@ -230,17 +215,9 @@ def _merge_catalog_model_stats(
             digest = hashlib.sha256(schedule_path.encode("utf-8")).hexdigest()[:8]
             target_key = f"{project_key}#{digest}"
 
-    proj_comp = {
-        comp: {
-            k: int(summary.get("by_complexity", {}).get(comp, {}).get(k, 0))
-            for k in _COMP_STAT_KEYS
-        }
-        for comp in VALID_COMPLEXITIES
-    }
     project_record: dict[str, Any] = {
         **{k: int(summary.get(k, 0)) for k in MODEL_STAT_KEYS},
         **{k: int(summary.get(k, 0)) for k in _EXTENDED_SCALAR_KEYS},
-        "by_complexity": proj_comp,
         "updated_at": now,
     }
     if schedule_path is not None:
@@ -251,13 +228,6 @@ def _merge_catalog_model_stats(
     for pstats in by_project.values():
         for key in (*MODEL_STAT_KEYS, *_EXTENDED_SCALAR_KEYS):
             totals[key] += int(pstats.get(key, 0))
-        p_comp = pstats.get("by_complexity")
-        if isinstance(p_comp, dict):
-            for comp in VALID_COMPLEXITIES:
-                c_data = p_comp.get(comp)
-                if isinstance(c_data, dict):
-                    for ck in _COMP_STAT_KEYS:
-                        totals["by_complexity"][comp][ck] += int(c_data.get(ck, 0))
 
     model_entry["local_stats"] = {
         **totals,
@@ -405,21 +375,11 @@ def _normalize_model_key(raw: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", cleaned).strip("-")
 
 
-def _cost_tier_from_prompt_per_m(prompt_per_m: float | None) -> str:
-    if prompt_per_m is None:
-        return "unknown"
-    if prompt_per_m <= 0.5:
-        return "economy"
-    if prompt_per_m <= 4.0:
-        return "standard"
-    return "premium"
-
-
 def _fetch_json_url(url: str, timeout: float) -> Any | None:
     """Fetch JSON document over HTTP/HTTPS or file URL using stdlib urllib."""
     try:
         req = urllib.request.Request(
-            url, headers={"User-Agent": "swarm-teamwork/0.7.0", "Accept": "application/json"}
+            url, headers={"User-Agent": "swarm-teamwork/0.8.0", "Accept": "application/json"}
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -451,7 +411,6 @@ def _preserve_dimensions(existing: dict[str, Any] | None) -> dict[str, str]:
         "planning_and_precision": "unknown",
         "agentic_coding": "unknown",
         "critique_discipline": "unknown",
-        "long_context_recall": "unknown",
     }
     if isinstance(existing, dict) and isinstance(existing.get("dimensions"), dict):
         src = existing["dimensions"]
@@ -459,9 +418,6 @@ def _preserve_dimensions(existing: dict[str, Any] | None) -> dict[str, str]:
             val = str(src.get(key) or "").strip().lower()
             if val in VALID_DIMENSION_TIERS:
                 dims[key] = val
-        recall = str(src.get("long_context_recall") or "").strip().lower()
-        if recall in VALID_RECALL_TIERS:
-            dims["long_context_recall"] = recall
     return dims
 
 
@@ -516,7 +472,6 @@ def _extract_openrouter_fields(model_id: str, item: dict[str, Any]) -> dict[str,
     return {
         "vendor": vendor,
         "pricing_note": pricing_note,
-        "cost_tier": _cost_tier_from_prompt_per_m(prompt_m),
         "context_window": context_window,
         "supports_vision": supports_vision,
         "sync_source": "openrouter",
@@ -567,7 +522,6 @@ def _extract_litellm_fields(model_id: str, key: str, item: dict[str, Any]) -> di
     return {
         "vendor": vendor,
         "pricing_note": pricing_note,
-        "cost_tier": _cost_tier_from_prompt_per_m(prompt_m),
         "context_window": context_window,
         "supports_vision": supports_vision,
         "sync_source": "litellm",
@@ -665,11 +619,11 @@ def cmd_sync_models(args: argparse.Namespace, state_path: Path) -> int:
             dims = _preserve_dimensions(existing)
             if mid.lower().startswith("orchestrator"):
                 entry = dict(existing) if existing is not None else {}
+                entry.pop("cost_tier", None)
                 entry.update(
                     {
                         "vendor": "composite",
                         "pricing_note": "composite host orchestrator mode",
-                        "cost_tier": "unknown",
                         "context_window": None,
                         "supports_vision": None,
                         "dimensions": dims,
@@ -708,13 +662,13 @@ def cmd_sync_models(args: argparse.Namespace, state_path: Path) -> int:
                 matched_fields = {
                     "vendor": infer_model_vendor(mid) or "unknown",
                     "pricing_note": "unverified",
-                    "cost_tier": "unknown",
                     "context_window": None,
                     "supports_vision": None,
                     "sync_source": "offline" if offline else "unmatched",
                 }
 
             entry = dict(existing) if existing is not None else {}
+            entry.pop("cost_tier", None)
             entry.update(matched_fields)
             entry["dimensions"] = dims
             entry["synced_at"] = now_iso

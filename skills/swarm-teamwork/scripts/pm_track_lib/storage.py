@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Iterator
+from urllib.parse import urlparse
 
 if sys.platform == "win32":
     import msvcrt  # type: ignore[import-not-found]
@@ -24,7 +25,7 @@ else:
     import fcntl  # type: ignore[import-not-found]
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -42,33 +43,18 @@ VALID_TASK_STATUSES = (
     "cancelled",
 )
 INACTIVE_TASK_STATUSES = {"replaced", "cancelled"}
-VALID_WAVES = ("active", "future")
 VALID_WORKSPACES = ("inherit", "share", "branch")
 VALID_INTEGRITY_MODES = ("development", "demo", "benchmark")
 VALID_ISSUE_KINDS = ("risk", "assumption", "issue", "dependency", "dead_end")
-VALID_ISSUE_SEVERITIES = ("low", "medium", "high")
-VALID_REQ_KINDS = ("must", "should", "could", "wont")
+VALID_REQ_KINDS = ("must", "optional", "wont")
 VALID_REQ_STATUSES = ("active", "dropped")
-VALID_COST_TIERS = ("low", "medium", "high")
 VALID_SOURCE_TIERS = (1, 2, 3)
-VALID_COMPLEXITIES = ("routine", "coupled", "hard")
-VALID_TASK_KINDS = ("feature", "bugfix", "refactor", "spike", "test")
+VALID_TASK_KINDS = ("feature", "bugfix", "refactor", "spike", "test", "benchmark")
+VALID_PROBE_KINDS = ("stress", "boundary", "property", "concurrency", "numerical", "fault")
 VALID_METRIC_OPS = ("min", "max")
-VALID_RECALL_TIERS = ("deep", "standard", "shallow", "unknown")
 VALID_DIMENSION_TIERS = ("strong", "standard", "weak", "unknown")
-RECALL_ROTATION_BUDGETS: dict[str, dict[str, int]] = {
-    "shallow": {"load": 3, "seq": 35},
-    "standard": {"load": 8, "seq": 80},
-    "unknown": {"load": 8, "seq": 80},
-    "deep": {"load": 14, "seq": 140},
-}
-COMPLEXITY_LOAD_WEIGHTS: dict[str, int] = {
-    "routine": 1,
-    "coupled": 2,
-    "hard": 3,
-}
-VALID_MILESTONE_STATUSES = ("planned", "active", "closed", "completed", "dropped")
-CLOSED_MILESTONE_STATUSES = {"closed", "completed"}
+VALID_MILESTONE_STATUSES = ("planned", "active", "closed", "dropped")
+CLOSED_MILESTONE_STATUSES = {"closed"}
 DROPPED_MILESTONE_STATUSES = {"dropped"}
 EPSILON = 1e-9
 MODEL_STAT_KEYS = (
@@ -334,18 +320,47 @@ def infer_model_vendor(
     return ""
 
 
+def compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of file bytes."""
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def extract_url_host(locator: str) -> str:
+    """Extract lowercase hostname from an http:// or https:// URL, else empty string."""
+    cleaned = str(locator or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    return (parsed.hostname or "").strip().lower().rstrip(".")
+
+
+def host_matches_blocked(host: str, blocked_domains: list[str]) -> str | None:
+    """Return matching blocked domain if host equals it or is a subdomain, else None."""
+    clean_host = str(host or "").strip().lower().rstrip(".")
+    if not clean_host or not isinstance(blocked_domains, list):
+        return None
+    for raw_dom in blocked_domains:
+        dom = str(raw_dom or "").strip().lower().lstrip(".").rstrip(".")
+        if dom and (clean_host == dom or clean_host.endswith("." + dom)):
+            return dom
+    return None
+
+
 def resolve_model_dimensions(
     model_id: str, catalog_models: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Read structured model capability dimensions and vision flag from v2 catalog metadata."""
+    """Read structured model capability dimensions and vision flag from v3 catalog metadata."""
     result: dict[str, Any] = {
         "planning_and_precision": "unknown",
         "agentic_coding": "unknown",
         "critique_discipline": "unknown",
-        "long_context_recall": "unknown",
         "supports_vision": None,
-        "context_load_capacity": None,
-        "context_seq_capacity": None,
     }
     mid = str(model_id or "").strip()
     if not mid or not isinstance(catalog_models, dict):
@@ -357,10 +372,6 @@ def resolve_model_dimensions(
     vis = entry.get("supports_vision")
     if isinstance(vis, bool):
         result["supports_vision"] = vis
-    for cap_key in ("context_load_capacity", "context_seq_capacity"):
-        raw_cap = entry.get(cap_key)
-        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
-            result[cap_key] = raw_cap
 
     dims = entry.get("dimensions")
     if isinstance(dims, dict):
@@ -368,9 +379,6 @@ def resolve_model_dimensions(
             val = str(dims.get(key) or "").strip().lower()
             if val in VALID_DIMENSION_TIERS:
                 result[key] = val
-        recall = str(dims.get("long_context_recall") or "").strip().lower()
-        if recall in VALID_RECALL_TIERS:
-            result["long_context_recall"] = recall
     return result
 
 
@@ -462,7 +470,7 @@ def sanitize_filename_part(value: str) -> str:
 
 
 def is_milestone_closed(milestone: dict[str, Any]) -> bool:
-    """Return True if a milestone is marked closed or completed."""
+    """Return True if a milestone is marked closed."""
     status = str(milestone.get("status", "")).lower()
     return status in CLOSED_MILESTONE_STATUSES or bool(milestone.get("closed"))
 
@@ -611,7 +619,8 @@ def file_lock(target_path: Path, timeout: float = 5.0) -> Iterator[None]:
             handle.close()
 
 
-_OBSOLETE_V1_SCHEDULE_KEYS = (
+_OBSOLETE_SCHEDULE_KEYS = (
+    "profile",
     "raid",
     "burnup_history",
     "hygiene_rules",
@@ -619,11 +628,18 @@ _OBSOLETE_V1_SCHEDULE_KEYS = (
     "wip_author",
     "wip_review",
 )
-_OBSOLETE_V1_CATALOG_ENTRY_KEYS = ("capability_tier", "best_roles", "avoid_roles")
+_OBSOLETE_CATALOG_ENTRY_KEYS = (
+    "capability_tier",
+    "best_roles",
+    "avoid_roles",
+    "context_durability",
+    "recall_tier",
+    "cost_tier",
+)
 
 
 def load_schedule(path: Path) -> dict[str, Any]:
-    """Load and validate schema_version 2 schedule.json from disk."""
+    """Load and validate schema_version 3 schedule.json from disk."""
     if not path.exists():
         raise FileNotFoundError(f"State file not found: {path}")
     with path.open("r", encoding="utf-8") as handle:
@@ -636,20 +652,24 @@ def load_schedule(path: Path) -> dict[str, Any]:
             f"Schedule '{path}' has unsupported schema_version '{ver}' (expected {SCHEMA_VERSION}). "
             f"Run 'pm_track.py check-schema -f {path.as_posix()}' and rewrite directly in schema_version {SCHEMA_VERSION} format."
         )
-    obsolete = [k for k in _OBSOLETE_V1_SCHEDULE_KEYS if k in data]
+    obsolete = [k for k in _OBSOLETE_SCHEDULE_KEYS if k in data]
     if obsolete:
         raise ValueError(
-            f"Schedule '{path}' contains obsolete v1 top-level key(s): {', '.join(obsolete)}. "
+            f"Schedule '{path}' contains obsolete top-level key(s): {', '.join(obsolete)}. "
             f"Run 'pm_track.py check-schema -f {path.as_posix()}' and rewrite directly in schema_version {SCHEMA_VERSION} format."
         )
     data.setdefault("replan_log", [])
     data.setdefault("vendor_cooldowns", {})
     data.setdefault("metrics", {})
     anchor_def: dict[str, Any] = {
-        "locked": False, "provisional": False, "core_goal": "",
-        "request_file": None, "request_sha256": None,
-        "baseline_must": {}, "cumulative_rework_load": 0, "peak_done_load": 0,
-        "locked_at": None, "updated_at": None,
+        "locked": False,
+        "provisional": False,
+        "core_goal": "",
+        "request_file": None,
+        "request_sha256": None,
+        "baseline_must": {},
+        "locked_at": None,
+        "updated_at": None,
     }
     anchor_val = data.setdefault("request_anchor", anchor_def)
     if isinstance(anchor_val, dict):
@@ -703,7 +723,7 @@ def get_anchor_mirror_path(state_path: Path) -> Path:
 def load_local_catalog_models(
     catalog_path: Path | None = None, strict: bool = False
 ) -> dict[str, Any]:
-    """Read local v2 model-catalog.json models dict, rejecting v1 catalogs when strict."""
+    """Read local v3 model-catalog.json models dict, rejecting older catalogs when strict."""
     target = catalog_path if catalog_path is not None else (get_guards_path().parent / "model-catalog.json")
     try:
         if not target.exists() or not target.is_file():
@@ -736,11 +756,11 @@ def load_local_catalog_models(
     for mid, entry in models.items():
         if not isinstance(entry, dict):
             continue
-        legacy_hits = [k for k in _OBSOLETE_V1_CATALOG_ENTRY_KEYS if k in entry]
+        legacy_hits = [k for k in _OBSOLETE_CATALOG_ENTRY_KEYS if k in entry]
         if legacy_hits:
             if strict:
                 raise ValueError(
-                    f"Catalog '{target}' model '{mid}' contains obsolete v1 key(s): {', '.join(legacy_hits)}. "
+                    f"Catalog '{target}' model '{mid}' contains obsolete key(s): {', '.join(legacy_hits)}. "
                     f"Run 'pm_track.py check-schema --catalog {target.as_posix()}' and rewrite in schema_version {SCHEMA_VERSION} format."
                 )
             return {}
@@ -882,7 +902,7 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
                 if (
                     isinstance(loaded, dict)
                     and not isinstance(loaded_ver, bool)
-                    and loaded_ver == SCHEMA_VERSION
+                    and loaded_ver in (2, SCHEMA_VERSION)
                     and isinstance(loaded.get("schedules"), dict)
                 ):
                     guards_data = {
@@ -956,3 +976,114 @@ def run_git_cmd(
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def emit_jit_hints(
+    data: dict[str, Any],
+    context: str | None = None,
+    max_lines: int = 3,
+    stream: Any = None,
+) -> list[str]:
+    """Print up to max_lines actionable 'Next: ' hints when state triggers fire."""
+    _ = context
+    if not isinstance(data, dict) or max_lines <= 0:
+        return []
+    milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
+    workers = data.get("workers") if isinstance(data.get("workers"), dict) else {}
+
+    dropped_ms = {
+        mid for mid, ms in milestones.items() if isinstance(ms, dict) and is_milestone_dropped(ms)
+    }
+    hints: list[str] = []
+
+    # Trigger 1: Any non-inactive task needs an architecture challenge
+    challenge_tids = sorted(
+        tid
+        for tid, t in tasks.items()
+        if isinstance(t, dict)
+        and not is_task_inactive(t)
+        and t.get("milestone") not in dropped_ms
+        and t.get("needs_arch_challenge") is True
+    )
+    if challenge_tids:
+        hints.append(
+            f"Next: Spawn a fresh read-only challenger for {', '.join(challenge_tids)} and run resolve-challenge."
+        )
+
+    # Trigger 2: Open user-check milestone has all tasks done and intent_confirmed == False
+    ready_user_check_ms: list[str] = []
+    for mid in sorted(milestones):
+        ms = milestones[mid]
+        if (
+            not isinstance(ms, dict)
+            or is_milestone_closed(ms)
+            or is_milestone_dropped(ms)
+            or ms.get("needs_user_check") is not True
+            or ms.get("intent_confirmed") is True
+        ):
+            continue
+        ms_tasks = [
+            t
+            for t in tasks.values()
+            if isinstance(t, dict) and t.get("milestone") == mid and not is_task_inactive(t)
+        ]
+        if ms_tasks and all(t.get("status") == "done" for t in ms_tasks):
+            ready_user_check_ms.append(mid)
+    if ready_user_check_ms:
+        hints.append(
+            f"Next: Pause for user confirmation on {', '.join(ready_user_check_ms)} and run confirm-intent."
+        )
+
+    # Trigger 3: Done task whose owner_worker is still active with zero remaining non-done tasks
+    done_owners = {
+        str(t.get("owner_worker") or "").strip()
+        for t in tasks.values()
+        if isinstance(t, dict)
+        and t.get("status") == "done"
+        and str(t.get("owner_worker") or "").strip()
+    }
+    busy_owners = {
+        str(t.get("owner_worker") or "").strip()
+        for t in tasks.values()
+        if isinstance(t, dict)
+        and t.get("status") != "done"
+        and not is_task_inactive(t)
+        and t.get("milestone") not in dropped_ms
+        and str(t.get("owner_worker") or "").strip()
+    }
+    idle_workers = sorted(
+        wname
+        for wname in done_owners
+        if wname not in busy_owners
+        and wname != "monitor"
+        and isinstance(workers.get(wname), dict)
+        and workers[wname].get("status") == "active"
+    )
+    if idle_workers:
+        hints.append(
+            f"Next: Kill idle worker(s) {', '.join(idle_workers)} and run gc."
+        )
+
+    # Trigger 4: Latest check-code mass shows net growth with unreferenced symbols or duplicate clusters
+    code_rules = data.get("code_rules") if isinstance(data.get("code_rules"), dict) else {}
+    last_mass = code_rules.get("last_repo_mass") if isinstance(code_rules.get("last_repo_mass"), dict) else {}
+    net_delta = last_mass.get("net_delta") if isinstance(last_mass.get("net_delta"), dict) else {}
+    grew = (
+        int(net_delta.get("source_lines", 0)) > 0
+        or int(net_delta.get("source_files", 0)) > 0
+    )
+    has_clutter = (
+        int(last_mass.get("unreferenced_symbols_count", 0)) > 0
+        or int(last_mass.get("duplicate_blocks_count", 0)) > 0
+    )
+    if grew and has_clutter:
+        hints.append(
+            "Next: Clean up unreferenced symbols or duplicate blocks before adding more files."
+        )
+
+    emitted = hints[: int(max_lines)]
+    out_stream = sys.stdout if stream is None else stream
+    for line in emitted:
+        print(line, file=out_stream)
+    return emitted

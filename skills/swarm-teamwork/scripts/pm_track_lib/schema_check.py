@@ -1,4 +1,4 @@
-"""Deterministic schema_version 2 conflict detector for schedules, catalogs, and artifacts."""
+"""Deterministic schema_version 3 conflict detector for schedules, catalogs, and artifacts."""
 
 from __future__ import annotations
 
@@ -18,17 +18,16 @@ from typing import Any
 from .storage import (
     SCHEMA_VERSION,
     VALID_DIMENSION_TIERS,
-    VALID_RECALL_TIERS,
     VALID_SOURCE_TIERS,
     atomic_write_text,
+    compute_file_sha256,
     get_guards_path,
     utc_now,
 )
 
-REQUIRED_SCHEDULE_V2_KEYS = (
+REQUIRED_SCHEDULE_V3_KEYS = (
     "schema_version",
     "project",
-    "profile",
     "depth",
     "wip_limits",
     "integrity_mode",
@@ -47,6 +46,7 @@ REQUIRED_SCHEDULE_V2_KEYS = (
 )
 
 _OBSOLETE_SCHEDULE_TOP_KEYS: dict[str, str] = {
+    "profile": "remove obsolete process profile field",
     "raid": "use 'issues'",
     "burnup_history": "use 'completion_history'",
     "hygiene_rules": "use 'code_rules'",
@@ -55,13 +55,21 @@ _OBSOLETE_SCHEDULE_TOP_KEYS: dict[str, str] = {
     "wip_review": "use 'wip_limits.review'",
 }
 
+_OBSOLETE_ANCHOR_KEYS: dict[str, str] = {
+    "cumulative_rework_load": "remove obsolete rework load field",
+    "peak_done_load": "remove obsolete peak done load field",
+}
+
 _OBSOLETE_TASK_KEYS: dict[str, str] = {
+    "complexity": "remove obsolete task complexity field",
+    "estimate_hours": "remove unused duration estimate",
     "optimistic": "remove unused duration estimate",
     "likely": "remove unused duration estimate",
     "pessimistic": "remove unused duration estimate",
     "signoffs": "use 'reviews'",
     "retired_reason": "use 'cancel_reason'",
     "reopened_at_signoff_count": "use 'reopened_at_review_count'",
+    "wave": "use milestone status ('planned' or 'active')",
 }
 
 _OBSOLETE_VERIFY_KEYS: dict[str, str] = {
@@ -76,21 +84,18 @@ _OBSOLETE_REVIEW_KEYS: dict[str, str] = {
 }
 
 _OBSOLETE_WORKER_KEYS: dict[str, str] = {
-    "context_tier": "use 'recall_tier'",
-    "context_durability": "use 'recall_tier'",
-}
-
-_OBSOLETE_RECALL_VALUES: dict[str, str] = {
-    "deep_recall": "use 'deep'",
-    "standard_recall": "use 'standard'",
-    "shallow_recall": "use 'shallow'",
+    "recall_tier": "remove obsolete recall tier field",
+    "context_tier": "remove obsolete context tier field",
+    "context_durability": "remove obsolete context field",
 }
 
 _OBSOLETE_CATALOG_KEYS: dict[str, str] = {
     "capability_tier": "use 'dimensions'",
     "best_roles": "use 'dimensions'",
     "avoid_roles": "use 'dimensions'",
-    "context_durability": "use 'dimensions.long_context_recall'",
+    "context_durability": "remove obsolete context field",
+    "recall_tier": "remove obsolete recall tier field",
+    "cost_tier": "use numeric 'prompt_per_m' and 'completion_per_m'",
 }
 
 _OLD_PLAYBOOK_REF_RE = re.compile(r"\b([A-Za-z0-9_-]+-playbook\.md)\b", re.IGNORECASE)
@@ -112,7 +117,7 @@ def _is_exact_int(val: Any) -> bool:
 
 
 def check_schedule_schema(path: Path) -> list[str]:
-    """Inspect a schedule JSON file on disk and return schema_version 2 conflicts."""
+    """Inspect a schedule JSON file on disk and return schema_version 3 conflicts."""
     label = path.as_posix()
     if not path.exists() or not path.is_file():
         return [f"{label}: schedule file not found."]
@@ -132,7 +137,7 @@ def check_schedule_schema(path: Path) -> list[str]:
             f"{label}: schema_version is {ver!r}, expected {SCHEMA_VERSION}."
         )
 
-    for req_key in REQUIRED_SCHEDULE_V2_KEYS:
+    for req_key in REQUIRED_SCHEDULE_V3_KEYS:
         if req_key not in data:
             conflicts.append(f"{label}: missing required top-level key '{req_key}'.")
 
@@ -143,9 +148,9 @@ def check_schedule_schema(path: Path) -> list[str]:
         else:
             for wk in ("author", "review"):
                 wv = wip.get(wk)
-                if not _is_exact_int(wv) or wv < 1:
+                if not _is_exact_int(wv) or wv < 0:
                     conflicts.append(
-                        f"{label}: 'wip_limits.{wk}' must be a positive integer."
+                        f"{label}: 'wip_limits.{wk}' must be a non-negative integer."
                     )
 
     for old_key, hint in _OBSOLETE_SCHEDULE_TOP_KEYS.items():
@@ -153,6 +158,14 @@ def check_schedule_schema(path: Path) -> list[str]:
             conflicts.append(
                 f"{label}: obsolete top-level key '{old_key}' ({hint})."
             )
+
+    anchor = data.get("request_anchor")
+    if isinstance(anchor, dict):
+        for old_key, hint in _OBSOLETE_ANCHOR_KEYS.items():
+            if old_key in anchor:
+                conflicts.append(
+                    f"{label}: request_anchor.{old_key}: obsolete key ({hint})."
+                )
 
     tasks = data.get("tasks")
     if isinstance(tasks, dict):
@@ -204,18 +217,53 @@ def check_schedule_schema(path: Path) -> list[str]:
                     conflicts.append(
                         f"{label}: workers.{wname}.{old_key}: obsolete key ({hint})."
                     )
-            rt = worker.get("recall_tier")
-            if isinstance(rt, str) and rt.strip().lower() in _OBSOLETE_RECALL_VALUES:
-                hint = _OBSOLETE_RECALL_VALUES[rt.strip().lower()]
+
+    milestones = data.get("milestones")
+    if isinstance(milestones, dict):
+        for mid in sorted(milestones):
+            ms = milestones[mid]
+            if not isinstance(ms, dict):
+                conflicts.append(f"{label}: milestones.{mid} must be an object.")
+                continue
+            if str(ms.get("status") or "").strip().lower() == "completed":
                 conflicts.append(
-                    f"{label}: workers.{wname}.recall_tier has obsolete value '{rt}' ({hint})."
+                    f"{label}: milestones.{mid}.status is 'completed' (use 'closed')."
+                )
+
+    requirements = data.get("requirements")
+    if isinstance(requirements, dict):
+        for rid in sorted(requirements):
+            req = requirements[rid]
+            if not isinstance(req, dict):
+                conflicts.append(f"{label}: requirements.{rid} must be an object.")
+                continue
+            rkind = str(req.get("kind") or "").strip().lower()
+            if rkind in ("should", "could"):
+                conflicts.append(
+                    f"{label}: requirements.{rid}.kind is {req.get('kind')!r} (use 'optional')."
+                )
+
+    issues = data.get("issues")
+    if isinstance(issues, dict):
+        for iid in sorted(issues):
+            issue = issues[iid]
+            if not isinstance(issue, dict):
+                conflicts.append(f"{label}: issues.{iid} must be an object.")
+                continue
+            if "severity" in issue:
+                conflicts.append(
+                    f"{label}: issues.{iid}.severity: obsolete key (use boolean 'blocking')."
+                )
+            if "blocking" in issue and not isinstance(issue.get("blocking"), bool):
+                conflicts.append(
+                    f"{label}: issues.{iid}.blocking must be a boolean."
                 )
 
     return conflicts
 
 
 def check_catalog_schema(path: Path) -> list[str]:
-    """Inspect a model-catalog.json file on disk and return schema_version 2 conflicts."""
+    """Inspect a model-catalog.json file on disk and return schema_version 3 conflicts."""
     label = path.as_posix()
     if not path.exists() or not path.is_file():
         return [f"{label}: catalog file not found."]
@@ -270,7 +318,7 @@ def check_catalog_schema(path: Path) -> list[str]:
         else:
             if "context_durability" in dims:
                 conflicts.append(
-                    f"{label}: models.{mid}.dimensions.context_durability: obsolete key (use 'long_context_recall')."
+                    f"{label}: models.{mid}.dimensions.context_durability: obsolete key (remove obsolete field)."
                 )
             for dk in ("planning_and_precision", "agentic_coding", "critique_discipline"):
                 if dk not in dims:
@@ -283,20 +331,6 @@ def check_catalog_schema(path: Path) -> list[str]:
                         conflicts.append(
                             f"{label}: models.{mid}.dimensions.{dk} has invalid value {dims.get(dk)!r}."
                         )
-            if "long_context_recall" not in dims:
-                conflicts.append(
-                    f"{label}: models.{mid}.dimensions: missing required key 'long_context_recall'."
-                )
-            else:
-                rv = str(dims.get("long_context_recall") or "").strip().lower()
-                if rv in _OBSOLETE_RECALL_VALUES:
-                    conflicts.append(
-                        f"{label}: models.{mid}.dimensions.long_context_recall has obsolete value '{rv}' ({_OBSOLETE_RECALL_VALUES[rv]})."
-                    )
-                elif rv not in VALID_RECALL_TIERS:
-                    conflicts.append(
-                        f"{label}: models.{mid}.dimensions.long_context_recall has invalid value {dims.get('long_context_recall')!r}."
-                    )
 
         if "source_tier" in entry:
             st = entry.get("source_tier")
@@ -307,11 +341,21 @@ def check_catalog_schema(path: Path) -> list[str]:
 
         local_stats = entry.get("local_stats")
         if isinstance(local_stats, dict):
-            by_proj = local_stats.get("by_project")
-            if isinstance(by_proj, dict) and "_legacy" in by_proj:
+            if "by_complexity" in local_stats:
                 conflicts.append(
-                    f"{label}: models.{mid}.local_stats.by_project._legacy: obsolete legacy stats bucket."
+                    f"{label}: models.{mid}.local_stats.by_complexity: obsolete key (remove obsolete complexity breakdown)."
                 )
+            by_proj = local_stats.get("by_project")
+            if isinstance(by_proj, dict):
+                if "_legacy" in by_proj:
+                    conflicts.append(
+                        f"{label}: models.{mid}.local_stats.by_project._legacy: obsolete legacy stats bucket."
+                    )
+                for pkey, pval in sorted(by_proj.items()):
+                    if isinstance(pval, dict) and "by_complexity" in pval:
+                        conflicts.append(
+                            f"{label}: models.{mid}.local_stats.by_project.{pkey}.by_complexity: obsolete key."
+                        )
 
     return conflicts
 
@@ -358,25 +402,30 @@ def check_artifact_dir_schema(artifact_dir: Path) -> list[str]:
 
 def _target_schema_summary() -> str:
     return (
-        "Target schema_version 2 structure:\n"
-        "  - schedule.json: schema_version=2, project, profile, depth, wip_limits={author, review}, "
+        "Target schema_version 3 structure:\n"
+        "  - schedule.json: schema_version=3, project, depth, wip_limits={author, review}, "
         "integrity_mode, last_milestone_seq, milestones, tasks, workers, issues, metrics, "
         "completion_history, replan_log, vendor_cooldowns, request_anchor, requirements, sources "
         "(optional: blocked_domains, ssh_host, repo_dir, code_rules, code_baseline, vendor_quotas, isolated_sessions).\n"
-        "  - task entries: id, milestone, title, owner_worker, files, deps, complexity, kind, "
-        "competitive_group, wave, status (todo|in_progress|in_review|done|blocked|replaced|cancelled), "
-        "commit, verifications (with after_review_count, owner_model, code_check_passed), "
+        "  - task entries: id, milestone, title, owner_worker, files, deps, kind "
+        "(feature|bugfix|refactor|spike|test|benchmark), competitive_group, "
+        "status (todo|in_progress|in_review|done|blocked|replaced|cancelled), "
+        "needs_arch_challenge, challenge_reviews, require_adversarial, "
+        "commit, verifications (with after_review_count, owner_model, code_check_passed, adversarial, probe_kind), "
         "reviews (with reviewer, result, review_file, round, timestamp, reviewer_model, author_model), "
         "rejection_rounds, created_at, updated_at.\n"
-        "  - worker entries: recall_tier (deep|standard|shallow|unknown).\n"
-        "  - model-catalog.json: schema_version=2, models.<id>.supports_vision (bool|null), "
-        "models.<id>.dimensions={planning_and_precision, agentic_coding, critique_discipline, long_context_recall}.\n"
-        "Rewrite any conflicting file cleanly in schema_version 2 format, then re-run 'pm_track.py check-schema'."
+        "  - issue entries: id, kind (risk|assumption|issue|dependency|dead_end), blocking (bool), "
+        "title, owner, milestone, scope, sources, status, resolution, created_at, closed_at.\n"
+        "  - requirement entries: id, kind (must|optional|wont), title, status (active|dropped), sources.\n"
+        "  - milestone entries: id, title, active, status (planned|active|closed|dropped).\n"
+        "  - model-catalog.json: schema_version=3, models.<id>.supports_vision (bool|null), "
+        "models.<id>.dimensions={planning_and_precision, agentic_coding, critique_discipline}.\n"
+        "Rewrite any conflicting file cleanly in schema_version 3 format, then re-run 'pm_track.py check-schema'."
     )
 
 
 def cmd_check_schema(args: argparse.Namespace, state_path: Path) -> int:
-    """Inspect schedule.json, model-catalog.json, and artifact files for schema_version 2 conflicts."""
+    """Inspect schedule.json, model-catalog.json, and artifact files for schema_version 3 conflicts."""
     conflicts: list[str] = []
     no_schedule = bool(getattr(args, "no_schedule", False))
     cat_arg = getattr(args, "catalog", None)
@@ -400,7 +449,7 @@ def cmd_check_schema(args: argparse.Namespace, state_path: Path) -> int:
             conflicts.extend(check_artifact_dir_schema(art_path))
 
     if not conflicts:
-        print("OK: schema_version 2 check passed.")
+        print("OK: schema_version 3 check passed.")
         return 0
 
     print(
@@ -482,16 +531,6 @@ def _run_hook_probe(
 _VERIFY_HOOKS_CACHE_TTL_SEC = 86400.0
 
 
-def _sha256_if_file(path: Path) -> str | None:
-    if not path.is_file():
-        return None
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _compute_verify_hooks_fingerprint(hooks_file: Path) -> str:
     """Compute a SHA-256 environment and file fingerprint for verify-hooks caching."""
     root = hooks_file.parent
@@ -511,10 +550,12 @@ def _compute_verify_hooks_fingerprint(hooks_file: Path) -> str:
             }
         except OSError:
             py_bins[cand] = {"resolved": located}
+    guard_file = root / "skills" / "swarm-teamwork" / "scripts" / "swarm_guard.py"
+    storage_file = root / "skills" / "swarm-teamwork" / "scripts" / "pm_track_lib" / "storage.py"
     payload = {
-        "hooks_sha256": _sha256_if_file(hooks_file),
-        "swarm_guard_sha256": _sha256_if_file(root / "skills" / "swarm-teamwork" / "scripts" / "swarm_guard.py"),
-        "storage_sha256": _sha256_if_file(root / "skills" / "swarm-teamwork" / "scripts" / "pm_track_lib" / "storage.py"),
+        "hooks_sha256": compute_file_sha256(hooks_file) if hooks_file.is_file() else None,
+        "swarm_guard_sha256": compute_file_sha256(guard_file) if guard_file.is_file() else None,
+        "storage_sha256": compute_file_sha256(storage_file) if storage_file.is_file() else None,
         "platform": sys.platform,
         "path": os.environ.get("PATH", ""),
         "conda_prefix": os.environ.get("CONDA_PREFIX", ""),

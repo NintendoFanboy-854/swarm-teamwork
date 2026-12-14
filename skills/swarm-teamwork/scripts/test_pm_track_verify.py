@@ -123,11 +123,17 @@ class TestPMTrackVerify(PMTrackTestBase):
             self.assertEqual(code, 0)
             payload = json.loads(out)
             self.assertEqual(payload["consecutive_rejection_rounds"], r)
-            if r < 3:
+            if r == 1:
                 self.assertFalse(payload["loop_breaker_triggered"])
+                self.assertFalse(payload["needs_arch_challenge"])
                 self.assertEqual(err, "")
+            elif r == 2:
+                self.assertFalse(payload["loop_breaker_triggered"])
+                self.assertTrue(payload["needs_arch_challenge"])
+                self.assertIn("Next:", err)
             else:
                 self.assertTrue(payload["loop_breaker_triggered"])
+                self.assertTrue(payload["needs_arch_challenge"])
                 self.assertIn("3 consecutive rejection rounds", err)
 
         # Passing round 4 resets consecutive rejection counter to 0
@@ -302,7 +308,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         self.assertEqual(c_ok, 0, err_ok)
         self.assertEqual(self.run_cli("validate")[0], 0)
 
-        # 4. Schema v2 requires after_review_count strictly (no timestamp fallback)
+        # 4. Schema v3 requires after_review_count strictly (no timestamp fallback)
         data = self.load_state()
         data["tasks"]["T-01"]["verifications"] = [
             {
@@ -1076,7 +1082,7 @@ class TestPMTrackVerify(PMTrackTestBase):
 
     def test_remote_ssh_git_init_verify_and_gc(self) -> None:
         code, _, err = self.run_cli(
-            "init", "--project", "RemoteProj", "--profile", "Focused", "--depth", "1",
+            "init", "--project", "RemoteProj", "--depth", "1",
             "--ssh-host", "gpu-node", "--repo-dir", "/srv/work/demo repo",
         )
         self.assertEqual(code, 0, err)

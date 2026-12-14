@@ -1,20 +1,18 @@
-"""Task graph cycle detection, worker load checks, metrics evaluation, and schedule validation."""
+"""Task graph cycle detection, worker reuse facts, metrics evaluation, and schedule validation."""
 
 from __future__ import annotations
 
 from collections import deque
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from .storage import (
-    COMPLEXITY_LOAD_WEIGHTS,
     EPSILON,
-    RECALL_ROTATION_BUDGETS,
-    VALID_RECALL_TIERS,
+    compute_file_sha256,
+    extract_url_host,
     get_anchor_mirror_path,
+    host_matches_blocked,
     infer_model_vendor,
     is_cooldown_active,
     is_milestone_closed,
@@ -23,7 +21,6 @@ from .storage import (
     is_task_inactive,
     is_valid_worker_name,
     normalize_path,
-    resolve_model_dimensions,
     scopes_overlap,
 )
 
@@ -139,85 +136,125 @@ def compute_dag_blocking(
     return {tid: (len(desc[tid]), depth[tid]) for tid in task_ids}
 
 
-def compute_worker_staleness(
-    data: dict[str, Any],
-    worker_name: str,
-    catalog_models: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Compute task load, sequence span, and rotation recommendation for a worker."""
-    workers = data.get("workers", {})
-    worker = workers.get(worker_name) if isinstance(workers, dict) else None
-    if not isinstance(worker, dict):
-        budget = RECALL_ROTATION_BUDGETS["unknown"]
-        return {
-            "worker": worker_name,
-            "model": "",
-            "recall_tier": "unknown",
-            "tasks_handled": 0,
-            "load": 0,
-            "load_limit": budget["load"],
-            "seq_span": 0,
-            "seq_limit": budget["seq"],
-            "should_rotate": False,
-            "reason": "",
-        }
-    model_id = str(worker.get("model") or "").strip()
-    dims = resolve_model_dimensions(model_id, catalog_models)
-    raw_tier = str(worker.get("recall_tier") or "").strip().lower()
-    if raw_tier in VALID_RECALL_TIERS and raw_tier != "unknown":
-        tier = raw_tier
+def _resolve_transcript_kb(
+    conv_id: str, transcript_dir: Path | str | None = None
+) -> float | None:
+    """Return transcript file size in KB if a matching transcript exists, else None."""
+    cleaned = str(conv_id or "").strip()
+    if not cleaned:
+        return None
+    candidates: list[Path] = []
+    if transcript_dir is not None and str(transcript_dir).strip():
+        base = Path(str(transcript_dir).strip())
+        candidates.extend(
+            [
+                base / f"{cleaned}.jsonl",
+                base / cleaned / ".system_generated" / "logs" / "transcript.jsonl",
+                base / cleaned / "transcript.jsonl",
+            ]
+        )
     else:
-        tier = dims["long_context_recall"]
-    budget = RECALL_ROTATION_BUDGETS.get(tier, RECALL_ROTATION_BUDGETS["unknown"])
-    load_limit = int(dims["context_load_capacity"] or budget["load"])
-    seq_limit = int(dims["context_seq_capacity"] or budget["seq"])
-
-    tasks_handled = 0
-    load = 0
-    for task in data.get("tasks", {}).values():
-        if not isinstance(task, dict) or is_task_inactive(task):
+        candidates.append(
+            Path.home()
+            / ".gemini"
+            / "antigravity"
+            / "brain"
+            / cleaned
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return round(cand.stat().st_size / 1024.0, 2)
+        except OSError:
             continue
-        comp = str(task.get("complexity") or "coupled").strip().lower()
-        weight = COMPLEXITY_LOAD_WEIGHTS.get(comp, 2)
-        if str(task.get("owner_worker") or "").strip() == worker_name and task.get("status") in (
-            "in_progress",
-            "in_review",
-            "done",
-            "blocked",
-        ):
-            tasks_handled += 1
-            load += weight
-        for review in task.get("reviews", []):
-            if isinstance(review, dict) and str(review.get("reviewer") or "").strip() == worker_name:
-                tasks_handled += 1
-                load += weight
+    return None
 
-    last_seq = int(data.get("last_milestone_seq", 0))
-    spawn_seq = int(worker.get("spawn_seq", 0))
-    seq_span = max(0, last_seq - spawn_seq)
-    role_low = str(worker.get("role") or "").strip().lower()
-    is_monitor = worker_name == "monitor" or "monitor" in role_low
 
-    reasons: list[str] = []
-    if load >= load_limit:
-        reasons.append(f"load {load}/{load_limit}")
-    if seq_span >= seq_limit:
-        reasons.append(f"seq span {seq_span}/{seq_limit}")
-    should_rotate = (
-        worker.get("status") == "active" and not is_monitor and bool(reasons)
-    )
-    return {
-        "worker": worker_name,
-        "model": model_id,
-        "recall_tier": tier,
-        "tasks_handled": tasks_handled,
-        "load": load,
-        "load_limit": load_limit,
-        "seq_span": seq_span,
-        "seq_limit": seq_limit,
-        "should_rotate": should_rotate,
-        "reason": "; ".join(reasons),
-    }
+def compute_worker_reuse_facts(
+    data: dict[str, Any],
+    transcript_dir: Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collect observable reuse facts for every active worker without invented caps."""
+    workers = data.get("workers", {})
+    if not isinstance(workers, dict):
+        return {}
+    tasks = data.get("tasks", {})
+    task_list = [
+        t for t in tasks.values() if isinstance(t, dict) and not is_task_inactive(t)
+    ] if isinstance(tasks, dict) else []
+
+    facts: dict[str, dict[str, Any]] = {}
+    for wname in sorted(workers):
+        worker = workers[wname]
+        if not isinstance(worker, dict) or worker.get("status") != "active":
+            continue
+        owned_tasks = [
+            t for t in task_list if str(t.get("owner_worker") or "").strip() == wname
+        ]
+        reviewed_tasks = [
+            t
+            for t in task_list
+            if any(
+                isinstance(r, dict) and str(r.get("reviewer") or "").strip() == wname
+                for r in t.get("reviews", [])
+            )
+        ]
+        tasks_handled = len(owned_tasks) + len(reviewed_tasks)
+
+        active_owned_rejected = any(
+            t.get("status") != "done" and int(t.get("rejection_rounds", 0)) > 0
+            for t in owned_tasks
+        )
+        any_owned_had_rejection = any(
+            int(t.get("rejection_rounds", 0)) > 0
+            or any(
+                isinstance(r, dict) and r.get("result") == "fail"
+                for r in t.get("reviews", [])
+            )
+            for t in owned_tasks
+        )
+        reused_after_rejection = active_owned_rejected or (
+            any_owned_had_rejection and len(owned_tasks) >= 2
+        )
+
+        conv_id = str(worker.get("conversation_id") or "").strip()
+        transcript_kb = _resolve_transcript_kb(conv_id, transcript_dir=transcript_dir)
+        facts[wname] = {
+            "worker": wname,
+            "role": str(worker.get("role") or "").strip(),
+            "model": str(worker.get("model") or "").strip(),
+            "tasks_handled": tasks_handled,
+            "reused_after_rejection": reused_after_rejection,
+            "transcript_kb": transcript_kb,
+        }
+    return facts
+
+
+def find_worker_reuse_warnings(
+    data: dict[str, Any],
+    transcript_dir: Path | str | None = None,
+) -> list[str]:
+    """Emit plain factual warnings for active workers with reuse or post-rejection history."""
+    facts = compute_worker_reuse_facts(data, transcript_dir=transcript_dir)
+    warnings: list[str] = []
+    for wname, info in sorted(facts.items()):
+        role_low = info["role"].lower()
+        if wname == "monitor" or "monitor" in role_low:
+            continue
+        if info["reused_after_rejection"] or info["tasks_handled"] >= 2:
+            parts = [
+                f"tasks_handled={info['tasks_handled']}",
+                f"reused_after_rejection={info['reused_after_rejection']}",
+            ]
+            if info["transcript_kb"] is not None:
+                parts.append(f"transcript_kb={info['transcript_kb']}")
+            warnings.append(
+                f"[worker-reuse] Active worker '{wname}' ({', '.join(parts)})."
+            )
+    return warnings
 
 
 def parse_metrics_input(raw: str) -> dict[str, float]:
@@ -341,19 +378,29 @@ def find_competitive_inherit_warnings(data: dict[str, Any]) -> list[str]:
 
 
 def find_low_quota_warnings(
-    data: dict[str, Any], catalog_models: dict[str, Any] | None = None
+    data: dict[str, Any],
+    catalog_models: dict[str, Any] | None = None,
+    incoming_in_progress: int | None = None,
 ) -> list[str]:
-    """Return low-quota (<20%) warnings for active vendors during parallel work."""
+    """Return low-quota warnings when active vendor quota falls below concurrent reserve."""
     quotas = data.get("vendor_quotas", {})
     if not isinstance(quotas, dict) or not quotas:
         return []
     cooldowns = data.get("vendor_cooldowns", {})
     active_vendors: set[str] = set()
-    for w in data.get("workers", {}).values():
-        if isinstance(w, dict) and w.get("status") == "active":
+    active_workers_by_vendor: dict[str, int] = {}
+    workers = data.get("workers", {})
+    if isinstance(workers, dict):
+        for wname, w in workers.items():
+            if not isinstance(w, dict) or w.get("status") != "active":
+                continue
             vendor = infer_model_vendor(str(w.get("model") or ""), catalog_models)
-            if vendor:
-                active_vendors.add(vendor)
+            if not vendor:
+                continue
+            active_vendors.add(vendor)
+            role_low = str(w.get("role") or "").strip().lower()
+            if wname != "monitor" and "monitor" not in role_low:
+                active_workers_by_vendor[vendor] = active_workers_by_vendor.get(vendor, 0) + 1
     candidate_vendors = [v for v in sorted(quotas) if v in active_vendors] if active_vendors else []
     if not candidate_vendors:
         candidate_vendors = [
@@ -361,20 +408,72 @@ def find_low_quota_warnings(
             for v in sorted(quotas)
             if not (isinstance(cooldowns, dict) and v in cooldowns and is_cooldown_active(cooldowns[v]))
         ]
+    wip_limits = data.get("wip_limits") if isinstance(data.get("wip_limits"), dict) else {}
+    wip_author = int(wip_limits.get("author", 3))
+    tasks = data.get("tasks", {})
+    concurrent_tasks = (
+        int(incoming_in_progress)
+        if incoming_in_progress is not None
+        else sum(
+            1
+            for t in (tasks.values() if isinstance(tasks, dict) else ())
+            if isinstance(t, dict) and t.get("status") == "in_progress"
+        )
+    )
     low: list[str] = []
     for vendor in candidate_vendors:
         info = quotas.get(vendor)
         if not isinstance(info, dict):
             continue
         pct = info.get("max_remaining_pct")
-        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and float(pct) < 20.0:
-            low.append(f"{vendor} ({float(pct):g}%)")
+        raw_min = info.get("min_pct", 5.0)
+        min_pct = (
+            float(raw_min)
+            if isinstance(raw_min, (int, float)) and not isinstance(raw_min, bool)
+            else 5.0
+        )
+        vendor_workers = active_workers_by_vendor.get(vendor, 0)
+        effective_slots = max(
+            concurrent_tasks,
+            vendor_workers,
+            wip_author if wip_author > 0 else 2,
+        )
+        threshold_pct = effective_slots * min_pct
+        if (
+            min_pct > 0.0
+            and isinstance(pct, (int, float))
+            and not isinstance(pct, bool)
+            and float(pct) < threshold_pct
+        ):
+            low.append(
+                f"{vendor} ({float(pct):g}% < {effective_slots} slots * {min_pct:g}% = {threshold_pct:g}%)"
+            )
     if not low:
         return []
     return [
-        f"Active vendor quota is below 20% while starting concurrent in_progress work: "
+        f"Active vendor quota is below concurrent reserve while starting concurrent in_progress work: "
         f"{', '.join(low)}. Consider limiting parallel tasks or switching vendors."
     ]
+
+
+def find_open_assumption_warnings(data: dict[str, Any]) -> list[str]:
+    """Return non-blocking warnings for open assumption issues remaining at completion check."""
+    issues = data.get("issues", {})
+    if not isinstance(issues, dict):
+        return []
+    warnings: list[str] = []
+    for iid in sorted(issues):
+        item = issues[iid]
+        if (
+            isinstance(item, dict)
+            and item.get("kind") == "assumption"
+            and item.get("status") == "open"
+        ):
+            title = str(item.get("title") or "").strip()
+            warnings.append(
+                f"[assumptions] Open unverified assumption '{iid}' remains at completion check: {title}"
+            )
+    return warnings
 
 
 def _is_passing_verification(v: Any) -> bool:
@@ -519,52 +618,54 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
                 f"Task '{tid}' dependency '{dep_id}' is '{dep_task.get('status')}', not 'done'."
             )
 
+    if task.get("needs_arch_challenge") is True:
+        errors.append(
+            f"Task '{tid}' has an unresolved architecture challenge (needs_arch_challenge is True). "
+            f"Spawn a fresh read-only challenger and run 'resolve-challenge --task {tid} ...'."
+        )
+
+    base_v = (
+        verifications[min_v:]
+        if isinstance(min_v, int) and not isinstance(min_v, bool)
+        else verifications
+    )
+    req_cnt = (last_fail_idx + 1) if last_fail_idx is not None else 0
+    fresh_verifs = [
+        v
+        for v in base_v
+        if req_cnt == 0
+        or (
+            isinstance(v, dict)
+            and isinstance(v.get("after_review_count"), int)
+            and not isinstance(v.get("after_review_count"), bool)
+            and v["after_review_count"] >= req_cnt
+        )
+    ]
+
+    needs_adv = bool(task.get("require_adversarial", False)) or (
+        str(task.get("kind") or "feature").strip().lower() in ("bugfix", "benchmark")
+    )
+    if needs_adv:
+        has_fresh_adv = any(
+            _is_passing_verification(v) and v.get("adversarial") is True
+            for v in fresh_verifs
+        )
+        if not has_fresh_adv:
+            errors.append(
+                f"Task '{tid}' requires a fresh passing adversarial verification run "
+                "(run-verify --adversarial or complete-task --probe-log) after the latest fail review and reopen."
+            )
+
     bound_repo = str(data.get("repo_dir") or "").strip()
     has_files = any(str(f).strip() for f in task.get("files", []))
     if bound_repo and has_files and not str(task.get("file_check_skipped_reason") or "").strip():
-        base_v = verifications[min_v:] if isinstance(min_v, int) and not isinstance(min_v, bool) else verifications
-        req_cnt = (last_fail_idx + 1) if last_fail_idx is not None else 0
-        rel_v = [
-            v for v in base_v
-            if req_cnt == 0
-            or (isinstance(v, dict) and isinstance(v.get("after_review_count"), int)
-                and not isinstance(v.get("after_review_count"), bool) and v["after_review_count"] >= req_cnt)
-        ]
-        if not any(_is_passing_verification(v) and v.get("file_check_passed") is True for v in rel_v):
+        if not any(_is_passing_verification(v) and v.get("file_check_passed") is True for v in fresh_verifs):
             errors.append(
                 f"Task '{tid}' requires passing git file-scope proof (file_check_passed) for bound repo_dir. "
                 "Run 'run-verify --check-files', 'complete-task --check-files', or pass '--skip-file-check --reason <text>'."
             )
 
     return errors
-
-
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _url_host(locator: str) -> str:
-    parsed = urlparse(str(locator or "").strip())
-    if parsed.scheme.lower() not in ("http", "https"):
-        return ""
-    return (parsed.hostname or "").strip().lower().rstrip(".")
-
-
-def _blocked_domain_match(host: str, blocked_domains: list[str]) -> str | None:
-    if not host or not isinstance(blocked_domains, list):
-        return None
-    for raw_d in blocked_domains:
-        dom = str(raw_d or "").strip().lower().lstrip(".").rstrip(".")
-        if dom and (host == dom or host.endswith("." + dom)):
-            return dom
-    return None
 
 
 def check_anchor_mirror(data: dict[str, Any], state_path: Path | None) -> list[str]:
@@ -600,7 +701,10 @@ def check_anchor_mirror(data: dict[str, Any], state_path: Path | None) -> list[s
 
 
 def validate_schedule(
-    data: dict[str, Any], check_completion: bool = False, state_path: Path | None = None
+    data: dict[str, Any],
+    check_completion: bool = False,
+    state_path: Path | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     """Validate all schedule invariants and return a list of error strings."""
     errors: list[str] = []
@@ -715,12 +819,12 @@ def validate_schedule(
         if t.get("status") == "in_review"
         and t.get("milestone") not in dropped_milestones
     )
-    if len(in_progress_tasks) > wip_author:
+    if wip_author > 0 and len(in_progress_tasks) > wip_author:
         errors.append(
             f"[wip] Authoring WIP exceeded: {len(in_progress_tasks)}/{wip_author} "
             f"({', '.join(in_progress_tasks)})."
         )
-    if len(in_review_tasks) > wip_review:
+    if wip_review > 0 and len(in_review_tasks) > wip_review:
         errors.append(
             f"[wip] Review WIP exceeded: {len(in_review_tasks)}/{wip_review} "
             f"({', '.join(in_review_tasks)})."
@@ -755,10 +859,10 @@ def validate_schedule(
             if (
                 item.get("milestone") == mid
                 and item.get("status") == "open"
-                and item.get("severity") == "high"
+                and bool(item.get("blocking"))
             ):
                 errors.append(
-                    f"[milestone] Closed milestone '{mid}' has open high-severity issue '{iid}': "
+                    f"[milestone] Closed milestone '{mid}' has open blocking issue '{iid}': "
                     f"{item.get('title', '')}."
                 )
 
@@ -855,7 +959,7 @@ def validate_schedule(
             if not req_path.is_file():
                 errors.append(f"[request] Locked request file '{req_file}' not found.")
             elif expected_sha:
-                actual_sha = _file_sha256(req_path)
+                actual_sha = compute_file_sha256(req_path)
                 if actual_sha != expected_sha:
                     errors.append(
                         f"[request] Locked request file '{req_file}' SHA-256 mismatch "
@@ -871,8 +975,8 @@ def validate_schedule(
         src = sources[sid]
         if not isinstance(src, dict):
             continue
-        host = _url_host(str(src.get("locator") or ""))
-        matched_dom = _blocked_domain_match(host, blocked_domains)
+        host = extract_url_host(str(src.get("locator") or ""))
+        matched_dom = host_matches_blocked(host, blocked_domains)
         if matched_dom is not None:
             errors.append(
                 f"[sources] Source '{sid}' locator host '{host}' matches blocked domain '{matched_dom}'."
@@ -968,5 +1072,30 @@ def validate_schedule(
         for rid in active_must_ids:
             if not req_done_links.get(rid):
                 errors.append(f"[completion] Active 'must' requirement '{rid}' has no done task.")
+        non_inactive_tasks = [
+            t for t in tasks.values() if isinstance(t, dict) and not is_task_inactive(t)
+        ]
+        if len(non_inactive_tasks) >= 2:
+            has_project_adv = False
+            for t in non_inactive_tasks:
+                if t.get("status") != "done":
+                    continue
+                t_verifs = t.get("verifications", [])
+                min_v = t.get("reopened_at_verify_count")
+                slice_v = (
+                    t_verifs[min_v:]
+                    if isinstance(min_v, int) and not isinstance(min_v, bool)
+                    else t_verifs
+                )
+                if any(_is_passing_verification(v) and v.get("adversarial") is True for v in slice_v):
+                    has_project_adv = True
+                    break
+            if not has_project_adv:
+                errors.append(
+                    "[completion] Multi-task project (>= 2 active tasks) requires at least one "
+                    "passing adversarial verification run before completion."
+                )
+        if warnings is not None:
+            warnings.extend(find_open_assumption_warnings(data))
 
     return errors
