@@ -13,6 +13,7 @@ from .storage import (
     is_task_retired,
     is_valid_worker_name,
     normalize_path,
+    scopes_overlap,
 )
 
 
@@ -83,6 +84,22 @@ def detect_cycles_kahn(
     cycle_nodes = sorted(remaining - pruned)
     blocked_nodes = sorted(pruned)
     return topo_order, cycle_nodes, blocked_nodes
+
+
+def compute_dag_ancestors(
+    task_ids: list[str], deps_map: dict[str, list[str]]
+) -> dict[str, set[str]]:
+    """Compute transitive ancestor task IDs for every acyclic node in task_ids."""
+    topo_order, _, _ = detect_cycles_kahn(task_ids, deps_map)
+    anc: dict[str, set[str]] = {tid: set() for tid in task_ids}
+    for tid in topo_order:
+        parents = set(deps_map.get(tid, []))
+        full_anc = set(parents)
+        for dep in parents:
+            if dep in anc:
+                full_anc.update(anc[dep])
+        anc[tid] = full_anc
+    return anc
 
 
 def _is_passing_verification(v: Any) -> bool:
@@ -167,6 +184,28 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
             f"Task '{tid}' latest sign-off is not a passing independent sign-off."
         )
 
+    min_v = task.get("reopened_at_verify_count")
+    if isinstance(min_v, int) and not isinstance(min_v, bool):
+        if not any(_is_passing_verification(v) for v in verifications[min_v:]):
+            errors.append(
+                f"Task '{tid}' was reopened and lacks a fresh passing verification run after reopen."
+            )
+
+    min_s = task.get("reopened_at_signoff_count")
+    if isinstance(min_s, int) and not isinstance(min_s, bool):
+        has_fresh_signoff = any(
+            isinstance(s, dict)
+            and s.get("verdict") == "pass"
+            and isinstance(s.get("verifier"), str)
+            and s["verifier"].strip() != ""
+            and s["verifier"] != owner
+            for s in signoffs[min_s:]
+        )
+        if not has_fresh_signoff:
+            errors.append(
+                f"Task '{tid}' was reopened and lacks a fresh passing independent sign-off after reopen."
+            )
+
     tasks = data.get("tasks", {})
     for dep_id in task.get("deps", []):
         dep_task = tasks.get(dep_id)
@@ -231,22 +270,51 @@ def validate_schedule(data: dict[str, Any]) -> list[str]:
                     "must be a relative path inside the repository without '..' or drive prefixes."
                 )
 
-    file_owners: dict[str, list[str]] = {}
-    for tid in sorted(tasks):
-        task = tasks[tid]
-        if task.get("status") == "done" or is_task_retired(task):
+    anc = compute_dag_ancestors(non_retired_ids, deps_map)
+    active_ownership_ids = sorted(
+        tid
+        for tid, t in tasks.items()
+        if t.get("status") != "done"
+        and not is_task_retired(t)
+        and t.get("milestone") not in dropped_milestones
+    )
+    task_scopes: dict[str, list[str]] = {
+        tid: [
+            norm
+            for raw in tasks[tid].get("files", [])
+            if (norm := normalize_path(str(raw)))
+        ]
+        for tid in active_ownership_ids
+    }
+    for i in range(len(active_ownership_ids)):
+        t1 = active_ownership_ids[i]
+        scopes1 = task_scopes[t1]
+        if not scopes1:
             continue
-        for raw_file in task.get("files", []):
-            norm = normalize_path(str(raw_file))
-            if not norm:
+        anc1 = anc.get(t1, set())
+        for j in range(i + 1, len(active_ownership_ids)):
+            t2 = active_ownership_ids[j]
+            scopes2 = task_scopes[t2]
+            if not scopes2:
                 continue
-            file_owners.setdefault(norm, []).append(tid)
-    for norm_path in sorted(file_owners):
-        owners = file_owners[norm_path]
-        if len(owners) > 1:
-            errors.append(
-                f"[ownership] Overlapping non-done ownership for '{norm_path}': {', '.join(owners)}."
-            )
+            if t1 in anc.get(t2, set()) or t2 in anc1:
+                continue
+            seen_pair_reports: set[tuple[str, str]] = set()
+            for s1 in scopes1:
+                for s2 in scopes2:
+                    if scopes_overlap(s1, s2):
+                        key = (s1, s2)
+                        if key in seen_pair_reports:
+                            continue
+                        seen_pair_reports.add(key)
+                        if s1 == s2:
+                            errors.append(
+                                f"[ownership] Overlapping non-done ownership for '{s1}': {t1}, {t2}."
+                            )
+                        else:
+                            errors.append(
+                                f"[ownership] Overlapping non-done ownership between '{s1}' and '{s2}': {t1}, {t2}."
+                            )
 
     wip_author = int(data.get("wip_author", 3))
     wip_review = int(data.get("wip_review", 2))

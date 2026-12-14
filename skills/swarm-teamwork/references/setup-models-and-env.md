@@ -6,6 +6,8 @@ Read this playbook ONCE at startup as `coordinator` (or as a Block A Step 3 `exp
 
 Never hardcode model names, rankings, or defaults because available models and quotas change across environments. Run Block A Step 2 directly in `coordinator`, even with `[skip-interview]`, and never spawn a swarm worker before models are confirmed. Call `swarm{action:"models", all:true}` first to inspect live model IDs, discrete effort variants, and remaining quota.
 
+When remaining quotas are low (`<= 5%`) or any vendor is in HTTP 429 cooldown, run `pm_track.py check-quota --models-json <json-or-file>` on the `swarm{action:"models", all:true}` output. That updates `vendor_cooldowns` in `schedule.json` and syncs `~/.gemini/config/swarm-teamwork/runtime-guards.json` so `hooks.json` blocks cooled vendors automatically.
+
 Read `~/.gemini/config/swarm-teamwork/model-catalog.json` (Windows: `%USERPROFILE%\.gemini\config\swarm-teamwork\model-catalog.json`) before any web lookup so repeated runs avoid redundant web latency. Reuse cached entries with zero web calls when `confidence` is `user_confirmed`, or when `last_verified` is within 30 days (including `unverified` private models).
 
 ```json
@@ -53,7 +55,7 @@ Match roles to the Thinking Effort Ladder instead of defaulting to maximum effor
 
 Present a concise live table (`Model ID | Variant | Live Quota | Capability | Cost Tier | Confidence / Evidence | Suggested Roles`). Ask via `ask_question` to confirm tiers and choose cost posture (`quality-first`, `balanced`, `quota-saving`, plus a plain escape option). Skip only if the user gave exact model IDs for every role upfront. Save confirmed edits as `user_confirmed` and pair each role with a fallback model.
 
-After models are confirmed, `coordinator` may spawn a temporary read-only `explorer` on a confirmed low cost model for broad codebase or environment discovery. This helps on large repos or `[skip-interview]` runs. Have it write a brief factual summary under `<artifact_dir>/tmp/`, then kill it once read so raw scan output stays out of `coordinator` context.
+After models are confirmed, `coordinator` may spawn a temporary read-only `explorer` on a confirmed low cost model for broad codebase or environment discovery. This helps on large repos or `[skip-interview]` runs. Have it write a short factual summary under `<artifact_dir>/tmp/`, then kill it once read so raw output stays out of `coordinator` context.
 
 ## 3. Plain Brief Layout
 

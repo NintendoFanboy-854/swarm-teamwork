@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -34,8 +36,14 @@ class PmTrackTestCase(unittest.TestCase):
         self.state_file = self.root / "schedule.json"
         self.log_dir = self.root / "logs"
         self.progress_file = self.root / "PROGRESS.md"
+        self._prev_guards_path = os.environ.get("SWARM_TEAMWORK_GUARDS_PATH")
+        os.environ["SWARM_TEAMWORK_GUARDS_PATH"] = str(self.root / "runtime-guards.json")
 
     def tearDown(self) -> None:
+        if self._prev_guards_path is None:
+            os.environ.pop("SWARM_TEAMWORK_GUARDS_PATH", None)
+        else:
+            os.environ["SWARM_TEAMWORK_GUARDS_PATH"] = self._prev_guards_path
         self._tmp.cleanup()
 
     def run_cli(self, *args: str, file_after: bool = False) -> tuple[int, str, str]:
@@ -1300,12 +1308,36 @@ class PmTrackTestCase(unittest.TestCase):
         self.assertNotEqual(code_cyc, 0)
         self.assertIn("cycle", err_cyc.lower())
 
-        # Reject file overlap with active task T-01, but allow taking retired T-03's file
+        # DAG-ordered task T-02 (depends on T-01) may touch src/base.py sequentially,
+        # while a concurrent task without a DAG link to T-01 must still be rejected.
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-04",
+            "--milestone",
+            "M1",
+            "--title",
+            "Concurrent",
+            "--owner-worker",
+            "impl-4",
+            "--files",
+            "src/concurrent.py",
+        )
         code_ov, _, err_ov = self.run_cli(
-            "update-task", "--id", "T-02", "--files", "./src/base.py"
+            "update-task", "--id", "T-04", "--files", "./src/base.py"
         )
         self.assertNotEqual(code_ov, 0)
         self.assertIn("overlap", err_ov.lower())
+        code_seq_ok, _, err_seq_ok = self.run_cli(
+            "update-task", "--id", "T-02", "--files", "./src/base.py"
+        )
+        self.assertEqual(code_seq_ok, 0, err_seq_ok)
+        # Removing the dependency from T-02 to T-01 while both share src/base.py must fail
+        code_dep_rm, _, err_dep_rm = self.run_cli(
+            "update-task", "--id", "T-02", "--deps", ""
+        )
+        self.assertNotEqual(code_dep_rm, 0)
+        self.assertIn("overlap", err_dep_rm.lower())
 
         # Reject invalid PERT ordering
         self.assertNotEqual(
@@ -5388,6 +5420,1631 @@ class PmTrackTestCase(unittest.TestCase):
         uni_rec = json.loads(out_uni)
         self.assertFalse(uni_rec["file_check_passed"])
         self.assertIn("old café.txt".encode("utf-8"), Path(uni_rec["log_path"]).read_bytes())
+
+    def test_dag_aware_overlap_directory_and_glob_scopes(self) -> None:
+        # Unit checks on scope matching and overlap helpers
+        self.assertFalse(pm_track.is_glob_pattern("shaders/sky.vert"))
+        self.assertTrue(pm_track.is_glob_pattern("shaders/*.frag"))
+        self.assertTrue(pm_track.path_matches_scope("shaders/sub/sky.frag", "shaders"))
+        self.assertTrue(pm_track.path_matches_scope("assets/models/tree/oak.obj", "assets/models/"))
+        self.assertFalse(pm_track.path_matches_scope("shaders_extra/sky.frag", "shaders"))
+        self.assertTrue(pm_track.path_matches_scope("a/b.py", "a/**/b.py"))
+        self.assertTrue(pm_track.path_matches_scope("a/x/y/b.py", "a/**/b.py"))
+        self.assertTrue(pm_track.path_matches_scope("assets/models/sub/mesh.obj", "assets/models/**"))
+        self.assertTrue(pm_track.path_matches_scope("shaders/sky.frag", "shaders/*.frag"))
+        self.assertFalse(pm_track.path_matches_scope("shaders/sub/sky.frag", "shaders/*.frag"))
+        self.assertTrue(pm_track.path_matches_scope("shaders/s1.frag", "shaders/s?.frag"))
+        self.assertTrue(pm_track.path_matches_scope("shaders/s2.frag", "shaders/s[12].frag"))
+        self.assertFalse(pm_track.path_matches_scope("shaders/s3.frag", "shaders/s[12].frag"))
+
+        self.assertFalse(pm_track.scopes_overlap("shaders/sky.vert", "shaders/*.frag"))
+        self.assertTrue(pm_track.scopes_overlap("shaders", "shaders/*.frag"))
+        self.assertFalse(pm_track.scopes_overlap("shaders/*.vert", "shaders/*.frag"))
+        self.assertTrue(pm_track.scopes_overlap("shaders/*.vert", "shaders/sky*.vert"))
+        self.assertTrue(pm_track.scopes_overlap("assets/**", "assets/models/*.obj"))
+        self.assertFalse(pm_track.scopes_overlap("assets/*.obj", "shaders/*.obj"))
+        self.assertTrue(pm_track.scopes_overlap("assets/models", "assets/models/hero.glb"))
+
+        # DAG ancestors
+        anc = pm_track.compute_dag_ancestors(
+            ["T-01", "T-02", "T-03", "T-04"],
+            {"T-01": [], "T-02": ["T-01"], "T-03": ["T-02"], "T-04": []},
+        )
+        self.assertEqual(anc["T-01"], set())
+        self.assertEqual(anc["T-02"], {"T-01"})
+        self.assertEqual(anc["T-03"], {"T-01", "T-02"})
+        self.assertEqual(anc["T-04"], set())
+
+        # Schedule-level DAG-aware concurrent ownership checks
+        self.init_default(depth=1, wip_author=4, wip_review=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Shaders", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Vertex pass",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "shaders/*.vert",
+        )
+        # Sequential dependent task owning same glob is valid
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Vertex optimize",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "shaders/sky.vert",
+            "--deps",
+            "T-01",
+        )
+        # Disjoint sibling glob is valid concurrently
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-03",
+            "--milestone",
+            "M1",
+            "--title",
+            "Fragment pass",
+            "--owner-worker",
+            "impl-3",
+            "--files",
+            "shaders/*.frag",
+        )
+        c_val_ok, _, e_val_ok = self.run_cli("validate")
+        self.assertEqual(c_val_ok, 0, e_val_ok)
+
+        # Concurrent task owning directory "shaders" overlaps both T-01 and T-03
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-04",
+            "--milestone",
+            "M1",
+            "--title",
+            "All shaders",
+            "--owner-worker",
+            "impl-4",
+            "--files",
+            "shaders",
+        )
+        c_val_bad, _, e_val_bad = self.run_cli("validate")
+        self.assertNotEqual(c_val_bad, 0)
+        self.assertIn("[ownership]", e_val_bad)
+        self.assertIn("T-04", e_val_bad)
+
+        # Active in_progress overlap check blocks T-04 while T-03 is in_progress
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-03", "--status", "in_progress")[0], 0
+        )
+        c_act_ov, _, e_act_ov = self.run_cli(
+            "set-task-status", "--id", "T-04", "--status", "in_progress"
+        )
+        self.assertNotEqual(c_act_ov, 0)
+        self.assertIn("overlap", e_act_ov.lower())
+
+        # Large files update (>8 paths combined) records compact summary in replan_log
+        many_files = ",".join(f"src/mod_{i:02d}.py" for i in range(10))
+        c_big, _, e_big = self.run_cli(
+            "update-task",
+            "--id",
+            "T-04",
+            "--files",
+            many_files,
+            "--reason",
+            "expand module scope",
+        )
+        self.assertEqual(c_big, 0, e_big)
+        detail = self.load_state()["replan_log"][-1]["detail"]
+        self.assertIn("files: +10 / -1 path(s) (total 10; sample:", detail)
+
+    def test_reopen_cascade_and_post_reopen_freshness(self) -> None:
+        self.init_default(depth=1, wip_author=3, wip_review=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-1",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+        )
+        for tid, dep in (("T-01", ""), ("T-02", "T-01"), ("T-03", "T-02")):
+            args = [
+                "add-task",
+                "--id",
+                tid,
+                "--milestone",
+                "M1",
+                "--title",
+                f"Task {tid}",
+                "--owner-worker",
+                "impl-1",
+                "--files",
+                f"src/{tid.lower()}.py",
+            ]
+            if dep:
+                args.extend(["--deps", dep])
+            self.assertEqual(self.run_cli(*args)[0], 0)
+            self.complete_task(tid)
+
+        # Reopening T-01 without --cascade fails and suggests --cascade
+        c_no_cas, _, e_no_cas = self.run_cli(
+            "set-task-status",
+            "--id",
+            "T-01",
+            "--status",
+            "todo",
+            "--reopen",
+            "--reason",
+            "bug found",
+        )
+        self.assertNotEqual(c_no_cas, 0)
+        self.assertIn("--cascade", e_no_cas)
+        self.assertIn("T-02", e_no_cas)
+        self.assertIn("T-03", e_no_cas)
+
+        # Reopening T-01 with --cascade resets T-02 and T-03 to todo and sets freshness counts
+        c_cas, _, e_cas = self.run_cli(
+            "set-task-status",
+            "--id",
+            "T-01",
+            "--status",
+            "in_progress",
+            "--reopen",
+            "--cascade",
+            "--reason",
+            "contract fix",
+        )
+        self.assertEqual(c_cas, 0, e_cas)
+        state = self.load_state()
+        self.assertEqual(state["tasks"]["T-01"]["status"], "in_progress")
+        self.assertEqual(state["tasks"]["T-02"]["status"], "todo")
+        self.assertEqual(state["tasks"]["T-03"]["status"], "todo")
+        for tid in ("T-01", "T-02", "T-03"):
+            self.assertNotIn("completed_model", state["tasks"][tid])
+            self.assertEqual(state["tasks"][tid]["reopened_at_verify_count"], 1)
+            self.assertEqual(state["tasks"][tid]["reopened_at_signoff_count"], 1)
+            self.assertTrue(state["tasks"][tid]["reopened_at"])
+        self.assertEqual(state["replan_log"][-1]["action"], "reopen-cascade")
+
+        # Cannot mark T-01 done without BOTH fresh verification AND fresh sign-off
+        c_stale, _, e_stale = self.run_cli("set-task-status", "--id", "T-01", "--status", "done")
+        self.assertNotEqual(c_stale, 0)
+        self.assertIn("fresh passing verification run after reopen", e_stale)
+        self.assertIn("fresh passing independent sign-off after reopen", e_stale)
+
+        # Add fresh verification only -> still blocked on fresh sign-off
+        pass_cmd = f'"{sys.executable}" -c "print(\'fresh-ok\')"'
+        self.assertEqual(
+            self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--cmd",
+                pass_cmd,
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "fresh",
+            )[0],
+            0,
+        )
+        c_nosign, _, e_nosign = self.run_cli("set-task-status", "--id", "T-01", "--status", "done")
+        self.assertNotEqual(c_nosign, 0)
+        self.assertIn("fresh passing independent sign-off after reopen", e_nosign)
+
+        # Add fresh independent sign-off -> T-01 completes cleanly
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-fresh",
+                "--verdict",
+                "pass",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-01", "--status", "done")[0], 0
+        )
+
+        # Transitive active downstream task blocks reopen even with --cascade
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-02", "--status", "in_progress")[0], 0
+        )
+        c_blk, _, e_blk = self.run_cli(
+            "set-task-status",
+            "--id",
+            "T-01",
+            "--status",
+            "todo",
+            "--reopen",
+            "--cascade",
+            "--reason",
+            "blocked by active child",
+        )
+        self.assertNotEqual(c_blk, 0)
+        self.assertIn("T-02", e_blk)
+
+    def test_verify_log_standalone_check_files_and_complete_task_verify_log(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Verify", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Shader work",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "shaders/*.frag",
+        )
+
+        # Reject run-verify with none of --cmd, --verify-log, or --check-files
+        c_none, _, e_none = self.run_cli("run-verify", "--task", "T-01")
+        self.assertNotEqual(c_none, 0)
+        self.assertIn("--verify-log", e_none)
+
+        # Missing and empty --verify-log rejected
+        c_miss, _, _ = self.run_cli(
+            "run-verify", "--task", "T-01", "--verify-log", str(self.root / "missing.log")
+        )
+        self.assertNotEqual(c_miss, 0)
+        empty_log = self.root / "empty.log"
+        empty_log.write_bytes(b"")
+        c_emp, _, e_emp = self.run_cli(
+            "run-verify", "--task", "T-01", "--verify-log", str(empty_log)
+        )
+        self.assertNotEqual(c_emp, 0)
+        self.assertIn("empty", e_emp.lower())
+
+        # Record a failed sign-off, then verify stale --verify-log is rejected
+        self.assertEqual(
+            self.run_cli(
+                "record-signoff",
+                "--task",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verdict",
+                "fail",
+            )[0],
+            0,
+        )
+        stale_log = self.root / "stale.log"
+        stale_log.write_text("old remote output\n", encoding="utf-8")
+        old_epoch = time.time() - 3600.0
+        os.utime(stale_log, (old_epoch, old_epoch))
+        c_stale, _, e_stale = self.run_cli(
+            "run-verify", "--task", "T-01", "--verify-log", str(stale_log)
+        )
+        self.assertNotEqual(c_stale, 0)
+        self.assertIn("stale", e_stale.lower())
+
+        # Fresh --verify-log succeeds and records real SHA-256
+        fresh_log = self.root / "remote_gpu.log"
+        fresh_bytes = b"ALL 42 GPU TESTS PASSED\n"
+        fresh_log.write_bytes(fresh_bytes)
+        c_ok, out_ok, e_ok = self.run_cli(
+            "run-verify",
+            "--task",
+            "T-01",
+            "--verify-log",
+            str(fresh_log),
+            "--cmd",
+            "pytest tests/gpu",
+        )
+        self.assertEqual(c_ok, 0, e_ok)
+        rec = json.loads(out_ok)
+        self.assertEqual(rec["cmd"], "pytest tests/gpu")
+        self.assertEqual(rec["log_sha256"], hashlib.sha256(fresh_bytes).hexdigest())
+        self.assertEqual(rec["exit_code"], 0)
+
+        # Standalone --check-files and complete-task --verify-log with git repo
+        if shutil.which("git") is not None:
+            repo = self.root / "repo"
+            repo.mkdir()
+            for gcmd in (
+                ["git", "-C", str(repo), "init"],
+                ["git", "-C", str(repo), "config", "user.email", "t@example.com"],
+                ["git", "-C", str(repo), "config", "user.name", "Tester"],
+            ):
+                subprocess.run(gcmd, check=True, capture_output=True)
+            (repo / "shaders").mkdir()
+            (repo / "shaders" / "sky.frag").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True
+            )
+            (repo / "shaders" / "sky.frag").write_text("v2\n", encoding="utf-8")
+
+            c_cf, out_cf, e_cf = self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--check-files",
+                "--repo-dir",
+                str(repo),
+                "--log-dir",
+                str(self.log_dir),
+                "--label",
+                "scope",
+            )
+            self.assertEqual(c_cf, 0, e_cf)
+            cf_rec = json.loads(out_cf)
+            self.assertEqual(cf_rec["cmd"], "[pm_track --check-files]")
+            self.assertTrue(cf_rec["file_check_passed"])
+
+            # Add unauthorized file and verify complete-task --verify-log --check-files rolls back
+            (repo / "shaders" / "bad.vert").write_text("oops\n", encoding="utf-8")
+            state_before = self.state_file.read_text(encoding="utf-8")
+            c_fail_comp, _, e_fail_comp = self.run_cli(
+                "complete-task",
+                "--id",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verify-log",
+                str(fresh_log),
+                "--verify-cmd",
+                "ssh gpu pytest",
+                "--check-files",
+                "--repo-dir",
+                str(repo),
+            )
+            self.assertNotEqual(c_fail_comp, 0)
+            self.assertIn("bad.vert", e_fail_comp)
+            self.assertEqual(self.state_file.read_text(encoding="utf-8"), state_before)
+
+            # Remove unauthorized file -> complete-task --verify-log --check-files succeeds atomically
+            (repo / "shaders" / "bad.vert").unlink()
+            c_good_comp, out_good_comp, e_good_comp = self.run_cli(
+                "complete-task",
+                "--id",
+                "T-01",
+                "--verifier",
+                "crit-1",
+                "--verify-log",
+                str(fresh_log),
+                "--verify-cmd",
+                "ssh gpu pytest",
+                "--check-files",
+                "--repo-dir",
+                str(repo),
+            )
+            self.assertEqual(c_good_comp, 0, e_good_comp)
+            self.assertEqual(json.loads(out_good_comp)["status"], "done")
+            self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_remote_ssh_git_init_verify_and_gc(self) -> None:
+        code, _, err = self.run_cli(
+            "init",
+            "--project",
+            "RemoteProj",
+            "--profile",
+            "Focused",
+            "--depth",
+            "1",
+            "--ssh-host",
+            "gpu-node",
+            "--repo-dir",
+            "/srv/work/demo repo",
+        )
+        self.assertEqual(code, 0, err)
+        state = self.load_state()
+        self.assertEqual(state["ssh_host"], "gpu-node")
+        self.assertEqual(state["repo_dir"], "/srv/work/demo repo")
+
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Remote", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Kernel",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "kernels/*.cu",
+        )
+
+        captured_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            captured_cmds.append(list(cmd))
+            remote_str = cmd[-1]
+            if "rev-parse" in remote_str:
+                return subprocess.CompletedProcess(cmd, 0, b"/srv/work/demo repo\n", b"")
+            if "status" in remote_str:
+                return subprocess.CompletedProcess(cmd, 0, b" M kernels/step.cu\x00", b"")
+            if "diff" in remote_str:
+                return subprocess.CompletedProcess(cmd, 0, b"kernels/step.cu\x00", b"")
+            if "worktree prune" in remote_str:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if "worktree list" in remote_str:
+                out = (
+                    b"worktree /srv/work/demo repo\n"
+                    b"HEAD 1111111\n\n"
+                    b"worktree /srv/work/wt-impl-1\n"
+                    b"HEAD 2222222\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, out, b"")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/ssh"), mock.patch(
+            "subprocess.run", side_effect=fake_run
+        ):
+            c_v, out_v, e_v = self.run_cli(
+                "run-verify",
+                "--task",
+                "T-01",
+                "--check-files",
+                "--base",
+                "HEAD~1",
+                "--log-dir",
+                str(self.log_dir),
+            )
+            self.assertEqual(c_v, 0, e_v)
+            self.assertTrue(json.loads(out_v)["file_check_passed"])
+
+            art = self.root / "art"
+            art.mkdir()
+            c_gc, out_gc, _ = self.run_cli("gc", "--artifact-dir", str(art))
+            self.assertEqual(c_gc, 0)
+            gc_payload = json.loads(out_gc)
+            self.assertEqual(gc_payload["linked_worktrees"], ["/srv/work/wt-impl-1"])
+
+        self.assertGreaterEqual(len(captured_cmds), 5)
+        for cmd in captured_cmds:
+            self.assertEqual(cmd[:4], ["ssh", "-o", "BatchMode=yes", "gpu-node"])
+            self.assertIn("'/srv/work/demo repo'", cmd[4])
+            self.assertNotIn("\\", cmd[4])
+
+    def test_vendor_cooldown_guards_switch_noop_and_check_quota(self) -> None:
+        # Unit checks on vendor inference and expiry parsing
+        self.assertEqual(pm_track.infer_model_vendor("claude-sonnet-4-6"), "anthropic")
+        self.assertEqual(pm_track.infer_model_vendor("gemini-3.1-pro-high"), "google")
+        self.assertEqual(pm_track.infer_model_vendor("gpt-5.4"), "openai")
+        self.assertEqual(pm_track.infer_model_vendor("o3-mini"), "openai")
+        self.assertEqual(
+            pm_track.infer_model_vendor("custom-model", {"custom-model": {"vendor": "custom"}}),
+            "custom",
+        )
+        from datetime import datetime, timezone
+
+        base_dt = datetime(2026, 12, 14, 0, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            pm_track.parse_cooldown_expiry("2h30m", now_dt=base_dt),
+            "2026-12-14T02:30:00Z",
+        )
+        self.assertEqual(
+            pm_track.parse_cooldown_expiry("152h43m6s", now_dt=base_dt),
+            "2026-12-20T08:43:06Z",
+        )
+        self.assertEqual(
+            pm_track.parse_cooldown_expiry("2099-01-01T00:00:00Z"),
+            "2099-01-01T00:00:00Z",
+        )
+        self.assertTrue(
+            pm_track.is_cooldown_active(
+                {"until": "2099-01-01T00:00:00Z"}, now_iso="2026-12-14T00:00:00Z"
+            )
+        )
+        self.assertFalse(
+            pm_track.is_cooldown_active(
+                {"until": "2020-01-01T00:00:00Z"}, now_iso="2026-12-14T00:00:00Z"
+            )
+        )
+
+        self.init_default(depth=1)
+        self.assertEqual(
+            self.run_cli(
+                "vendor-cooldown",
+                "--vendor",
+                "anthropic",
+                "--until",
+                "2099-01-01T00:00:00Z",
+                "--reason",
+                "quota depleted",
+            )[0],
+            0,
+        )
+        guards_file = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"])
+        self.assertTrue(guards_file.exists())
+
+        # add-worker blocked for anthropic model unless --force
+        c_blk, _, e_blk = self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-c",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "claude-sonnet-4-6",
+            "--workspace",
+            "share",
+        )
+        self.assertNotEqual(c_blk, 0)
+        self.assertIn("cooldown", e_blk.lower())
+
+        # Adding non-cooled-down vendor works
+        self.assertEqual(
+            self.run_cli(
+                "add-worker",
+                "--name",
+                "impl-g",
+                "--parent",
+                "coordinator",
+                "--tier",
+                "1",
+                "--role",
+                "implementer",
+                "--model",
+                "gemini-3.1-pro-high",
+                "--workspace",
+                "share",
+            )[0],
+            0,
+        )
+
+        # switch-model rejects no-op and rejects cooled-down vendor unless --force
+        c_noop, _, e_noop = self.run_cli(
+            "switch-model",
+            "--name",
+            "impl-g",
+            "--model",
+            "gemini-3.1-pro-high",
+            "--reason",
+            "same",
+        )
+        self.assertNotEqual(c_noop, 0)
+        self.assertIn("already using", e_noop.lower())
+
+        c_sw_blk, _, _ = self.run_cli(
+            "switch-model",
+            "--name",
+            "impl-g",
+            "--model",
+            "claude-opus-4-6",
+            "--reason",
+            "try blocked",
+        )
+        self.assertNotEqual(c_sw_blk, 0)
+        self.assertEqual(
+            self.run_cli(
+                "switch-model",
+                "--name",
+                "impl-g",
+                "--model",
+                "claude-opus-4-6",
+                "--reason",
+                "forced override",
+                "--force",
+            )[0],
+            0,
+        )
+
+        # check-quota: does not shorten existing anthropic 2099 cooldown, adds google + openai -> all exhausted
+        models_payload = {
+            "models": [
+                {"model": "claude-sonnet-4-6", "quota_remaining_pct": 0, "quota_resets": "1h"},
+                {"model": "gemini-3.1-pro-high", "quota_remaining_pct": 2, "quota_resets": "30m"},
+                {"model": "gpt-5.4", "quota_remaining_pct": 5, "quota_resets": "45m"},
+            ]
+        }
+        c_q1, out_q1, e_q1 = self.run_cli(
+            "check-quota", "--models-json", json.dumps(models_payload)
+        )
+        self.assertEqual(c_q1, 0, e_q1)
+        q1 = json.loads(out_q1)
+        self.assertTrue(q1["all_vendors_exhausted"])
+        self.assertIsNotNone(q1["paused_until"])
+        self.assertIsNotNone(q1["sleep_seconds"])
+        state = self.load_state()
+        # Anthropic kept its later 2099 expiry (never shortened!)
+        self.assertEqual(state["vendor_cooldowns"]["anthropic"]["expires_at"], "2099-01-01T00:00:00Z")
+        self.assertIn("google", state["vendor_cooldowns"])
+        self.assertIn("openai", state["vendor_cooldowns"])
+        self.assertEqual(state["paused_until"], q1["paused_until"])
+
+        # Add an expired cooldown and verify --clear-recovered clears only expired entries
+        state["vendor_cooldowns"]["legacy"] = {
+            "until": "2020-01-01T00:00:00Z",
+            "expires_at": "2020-01-01T00:00:00Z",
+            "reason": "old",
+            "updated_at": "2020-01-01T00:00:00Z",
+        }
+        self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+        models_file = self.root / "models.json"
+        models_file.write_text(
+            json.dumps(
+                {
+                    "models": ["claude-sonnet-4-6", "gemini-3.1-pro-high"],
+                    "quotas": {
+                        "claude-sonnet-4-6": {"remaining_pct": 0, "quota_resets": "2h"},
+                        "gemini-3.1-pro-high": {"remaining_pct": 80},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Clear google first so google is open
+        self.assertEqual(
+            self.run_cli("vendor-cooldown", "--vendor", "google", "--clear")[0], 0
+        )
+        c_q2, out_q2, e_q2 = self.run_cli(
+            "check-quota", "--models-json", str(models_file), "--clear-recovered"
+        )
+        self.assertEqual(c_q2, 0, e_q2)
+        q2 = json.loads(out_q2)
+        self.assertFalse(q2["all_vendors_exhausted"])
+        self.assertIn("legacy", q2["cleared_vendors"])
+        self.assertNotIn("anthropic", q2["cleared_vendors"])
+        self.assertIsNone(q2["paused_until"])
+        self.assertNotIn("paused_until", self.load_state())
+
+    def test_monotonic_seq_burnup_dedup_and_progress_compaction(self) -> None:
+        self.init_default(depth=2)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "ClosedWave", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "OpenWave", "--active")
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "lead-old",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "lead",
+            "--model",
+            "model-a",
+            "--workspace",
+            "inherit",
+            "--milestone",
+            "M1",
+        )
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-old",
+            "--parent",
+            "lead-old",
+            "--tier",
+            "2",
+            "--role",
+            "implementer",
+            "--model",
+            "model-a",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M1",
+        )
+        self.run_cli(
+            "add-worker",
+            "--name",
+            "impl-live",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "model-b",
+            "--workspace",
+            "share",
+            "--milestone",
+            "M2",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Old task",
+            "--owner-worker",
+            "impl-old",
+            "--files",
+            "src/old.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M2",
+            "--title",
+            "Live task",
+            "--owner-worker",
+            "impl-live",
+            "--files",
+            "src/live.py",
+        )
+        self.complete_task("T-01")
+        self.run_cli("kill-worker", "--name", "impl-old")
+        self.run_cli("kill-worker", "--name", "lead-old")
+
+        # Set seq=10, then verify decreasing seq is rejected across set-seq, close-milestone, complete-task, gc
+        self.assertEqual(self.run_cli("set-seq", "--seq", "10")[0], 0)
+        self.assertEqual(self.run_cli("set-seq", "--seq", "10")[0], 0)
+        self.assertEqual(len(self.load_state()["burnup_history"]), 1)
+
+        self.assertNotEqual(self.run_cli("set-seq", "--seq", "9")[0], 0)
+        self.assertNotEqual(
+            self.run_cli("close-milestone", "--id", "M1", "--seq", "5")[0], 0
+        )
+        art = self.root / "art"
+        art.mkdir()
+        self.assertNotEqual(
+            self.run_cli("gc", "--artifact-dir", str(art), "--seq", "8")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("close-milestone", "--id", "M1", "--seq", "12")[0], 0
+        )
+
+        # Inject legacy out-of-order + flat burnup points and 25 non-gc + 3 gc replan_log rows
+        state = self.load_state()
+        state["burnup_history"] = [
+            {"seq": 1, "timestamp": "2026-01-01T00:00:00Z", "total_tasks": 5, "done_tasks": 0},
+            {"seq": 2, "timestamp": "2026-01-01T00:01:00Z", "total_tasks": 5, "done_tasks": 1},
+            {"seq": 2, "timestamp": "2026-01-01T00:02:00Z", "total_tasks": 5, "done_tasks": 1},
+            {"seq": 1, "timestamp": "2026-01-01T00:03:00Z", "total_tasks": 5, "done_tasks": 0},
+            {"seq": 3, "timestamp": "2026-01-01T00:04:00Z", "total_tasks": 5, "done_tasks": 1},
+            {"seq": 4, "timestamp": "2026-01-01T00:05:00Z", "total_tasks": 5, "done_tasks": 1},
+            {"seq": 5, "timestamp": "2026-01-01T00:06:00Z", "total_tasks": 5, "done_tasks": 2},
+        ]
+        state["replan_log"] = [
+            {
+                "timestamp": f"2026-01-01T00:{i:02d}:00Z",
+                "action": "gc" if i in (1, 5, 10) else "update-task",
+                "target": f"T-{i:02d}",
+                "detail": ("x" * 300) if i == 25 else f"change {i}",
+                "reason": ("r" * 280) if i == 25 else f"reason {i}",
+            }
+            for i in range(1, 29)
+        ]
+        self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+        c_ren, _, e_ren = self.run_cli("render", "--out", str(self.progress_file))
+        self.assertEqual(c_ren, 0, e_ren)
+        md = self.progress_file.read_text(encoding="utf-8")
+
+        # Section 4: seq-1, seq-2, seq-4, seq-5 (dup seq-2 collapsed, out-of-order seq-1 dropped, interior flat seq-3 dropped)
+        sec4 = md[md.index("## 4. Scope vs Completion Burnup") : md.index("## 5. Worker Hierarchy")]
+        self.assertIn('x-axis ["seq-1", "seq-2", "seq-4", "seq-5"]', sec4)
+
+        # Section 5: killed M1 workers omitted, impl-live kept
+        sec5 = md[md.index("## 5. Worker Hierarchy") : md.index("## 6. RAID Register")]
+        self.assertIn("impl-live", sec5)
+        self.assertNotIn("impl-old", sec5)
+        self.assertNotIn("lead-old", sec5)
+        self.assertIn(
+            "Historical killed workers from closed or dropped milestones omitted: 2.", sec5
+        )
+
+        # Section 8: 3 gc rows omitted, 25 non-gc rows -> latest 20 shown + 5 older omitted + 240-char cap
+        sec8 = md[md.index("## 8. Plan Evolution Log") :]
+        self.assertIn("Omitted 3 routine gc log entries.", sec8)
+        self.assertIn(
+            "Omitted 5 older evolution entries recorded in schedule.json.", sec8
+        )
+        self.assertNotIn("| `gc` |", sec8)
+        self.assertNotIn("x" * 250, sec8)
+        self.assertIn("...", sec8)
+        self.assertNotIn("\x21", md)
+        self.assertNotIn("\u2014", md)
+
+    def test_gc_expanded_wave_reviews_recursive_logs_and_doc_archiving(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "WaveOne", "--active")
+        self.run_cli("add-milestone", "--id", "M10", "--title", "WaveTen", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Closed task",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/m1.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M10",
+            "--title",
+            "Open task",
+            "--owner-worker",
+            "impl-2",
+            "--files",
+            "src/m10.py",
+        )
+        self.complete_task("T-01")
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "10")[0], 0)
+
+        art = self.root / "artifacts"
+        for sub in ("reviews", "briefs", "logs/m1_captures", "logs/m10_captures"):
+            (art / sub).mkdir(parents=True, exist_ok=True)
+
+        # Non-task milestone-prefixed reviews & briefs
+        (art / "reviews" / "M1-wave-review.md").write_text("m1 rev", encoding="utf-8")
+        (art / "reviews" / "M10-wave-review.md").write_text("m10 rev", encoding="utf-8")
+        (art / "briefs" / "m1_handoff.md").write_text("m1 handoff", encoding="utf-8")
+        (art / "briefs" / "M10_handoff.md").write_text("m10 handoff", encoding="utf-8")
+
+        # Multi-extension logs and log subdirectories
+        (art / "logs" / "T-01-frame.png").write_bytes(b"PNGDATA")
+        (art / "logs" / "M1_metrics.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+        (art / "logs" / "m1_captures" / "shot.png").write_bytes(b"SHOT")
+        (art / "logs" / "m10_captures" / "live.png").write_bytes(b"LIVE")
+
+        # Tagged sections in DECISIONS.md and CONTRACTS.md
+        decisions_text = (
+            "# Decisions\n\n"
+            "## General Policy\n"
+            "Keep untagged section.\n\n"
+            "## [M1] Initial Renderer\n"
+            "Closed M1 decision body.\n\n"
+            "## Wave M1 Extra\n"
+            "Closed wave M1 body.\n\n"
+            "## M10: Active Plan\n"
+            "Keep open M10 body.\n\n"
+            "<!-- wave: M1 -->\n"
+            "Closed HTML block for M1.\n"
+            "<!-- /wave: M1 -->\n"
+        )
+        contracts_text = (
+            "# Contracts\n\n"
+            "## M1: Legacy API\n"
+            "Old M1 contract.\n\n"
+            "## Shared Invariants\n"
+            "Keep untagged contract.\n"
+        )
+        (art / "DECISIONS.md").write_text(decisions_text, encoding="utf-8")
+        (art / "CONTRACTS.md").write_text(contracts_text, encoding="utf-8")
+
+        # First run archives everything closed
+        c1, out1, e1 = self.run_cli(
+            "gc", "--artifact-dir", str(art), "--archive-closed-milestones", "--seq", "12"
+        )
+        self.assertEqual(c1, 0, e1)
+        p1 = json.loads(out1)
+        self.assertTrue((art / "archive" / "M1" / "reviews" / "M1-wave-review.md").exists())
+        self.assertTrue((art / "reviews" / "M10-wave-review.md").exists())
+        self.assertTrue((art / "archive" / "M1" / "briefs" / "m1_handoff.md").exists())
+        self.assertTrue((art / "briefs" / "M10_handoff.md").exists())
+        self.assertTrue((art / "archive" / "M1" / "logs" / "T-01-frame.png").exists())
+        self.assertTrue((art / "archive" / "M1" / "logs" / "M1_metrics.csv").exists())
+        self.assertTrue((art / "archive" / "M1" / "logs" / "m1_captures" / "shot.png").exists())
+        self.assertTrue((art / "logs" / "m10_captures" / "live.png").exists())
+
+        # Verify DECISIONS.md and CONTRACTS.md compacted and archived
+        self.assertEqual(len(p1["docs_compacted"]), 2)
+        new_dec = (art / "DECISIONS.md").read_text(encoding="utf-8")
+        self.assertIn("Keep untagged section.", new_dec)
+        self.assertIn("Keep open M10 body.", new_dec)
+        self.assertIn("> Archived M1 section to archive/M1/DECISIONS.md.", new_dec)
+        self.assertNotIn("Closed M1 decision body.", new_dec)
+        self.assertNotIn("Closed HTML block for M1.", new_dec)
+        arch_dec = (art / "archive" / "M1" / "DECISIONS.md").read_text(encoding="utf-8")
+        self.assertIn("Closed M1 decision body.", arch_dec)
+        self.assertIn("Closed wave M1 body.", arch_dec)
+        self.assertIn("Closed HTML block for M1.", arch_dec)
+
+        new_con = (art / "CONTRACTS.md").read_text(encoding="utf-8")
+        self.assertIn("Keep untagged contract.", new_con)
+        self.assertIn("> Archived M1 section to archive/M1/CONTRACTS.md.", new_con)
+        self.assertNotIn("Old M1 contract.", new_con)
+
+        # Second run is idempotent AND skips appending a no-op gc entry to replan_log
+        replan_len_before = len(self.load_state()["replan_log"])
+        c2, out2, e2 = self.run_cli(
+            "gc", "--artifact-dir", str(art), "--archive-closed-milestones"
+        )
+        self.assertEqual(c2, 0, e2)
+        p2 = json.loads(out2)
+        self.assertEqual(p2["removed"], [])
+        self.assertEqual(p2["archived"], [])
+        self.assertEqual(p2["docs_compacted"], [])
+        self.assertEqual(len(self.load_state()["replan_log"]), replan_len_before)
+
+    def test_prepare_isolated_review_and_swarm_guard_hook(self) -> None:
+        # Validate hooks.json exists, parses cleanly, and matches IDE write tools and run_workflow
+        plugin_root = SCRIPT_DIR.parent.parent.parent
+        hooks_path = plugin_root / "hooks.json"
+        self.assertTrue(hooks_path.exists())
+        hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertIn("swarm-teamwork-guard", hooks_data)
+        hook_entries = hooks_data["swarm-teamwork-guard"]["PreToolUse"]
+        matcher = hook_entries[0]["matcher"]
+        for expected_tool in (
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "run_workflow",
+        ):
+            self.assertIn(expected_tool, matcher.split("|"))
+        hook_command = hook_entries[0]["hooks"][0]["command"]
+
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Review", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Visual render",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/render.py",
+        )
+        art = self.root / "artifacts"
+        (art / "briefs").mkdir(parents=True, exist_ok=True)
+        (art / "reviews").mkdir(parents=True, exist_ok=True)
+        (art / "briefs" / "T-01.md").write_text("Review rubric", encoding="utf-8")
+
+        deliverables = self.root / "deliverables"
+        deliverables.mkdir()
+        img_file = deliverables / "secret_project_render_v2.png"
+        csv_file = deliverables / "secret_metrics.csv"
+        py_file = deliverables / "engine.py"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\nFAKEIMG")
+        csv_file.write_text("fps,ms\n60,16.6\n", encoding="utf-8")
+        py_file.write_text("print('code')\n", encoding="utf-8")
+
+        # Disallowed source/control files rejected
+        c_dis, _, e_dis = self.run_cli(
+            "prepare-isolated-review",
+            "--task",
+            "T-01",
+            "--artifact-dir",
+            str(art),
+            "--sources",
+            str(py_file),
+        )
+        self.assertNotEqual(c_dis, 0)
+        self.assertIn("Disallowed", e_dis)
+
+        # Valid prepare-isolated-review anonymizes files, includes verifier-playbook.md, and registers session
+        c_iso, out_iso, e_iso = self.run_cli(
+            "prepare-isolated-review",
+            "--task",
+            "T-01",
+            "--artifact-dir",
+            str(art),
+            "--sources",
+            f"{img_file},{csv_file}",
+            "--worker",
+            "crit-blind",
+            "--conversation-id",
+            "conv-blind-1",
+        )
+        self.assertEqual(c_iso, 0, e_iso)
+        iso_res = json.loads(out_iso)
+        self.assertEqual(iso_res["item_count"], 2)
+        self.assertTrue(iso_res["registered_session"])
+        manifest_text = Path(iso_res["manifest_path"]).read_text(encoding="utf-8")
+        self.assertNotIn("secret_project_render_v2", manifest_text)
+        self.assertNotIn("secret_metrics", manifest_text)
+        self.assertIn("item_01.png", manifest_text)
+        self.assertIn("item_02.csv", manifest_text)
+
+        verifier_pb = (
+            SCRIPT_DIR.parent / "references" / "verifier-playbook.md"
+        ).resolve()
+        self.assertTrue(verifier_pb.exists())
+        state_after_iso = self.load_state()
+        self.assertIn("T-01", state_after_iso.get("isolated_reviews", {}))
+        self.assertIn(
+            verifier_pb.as_posix(),
+            state_after_iso["isolated_sessions"]["conv-blind-1"]["allowed_read_paths"],
+        )
+
+        # Also add vendor cooldown + paused_until for hook Rule 2 and Rule 3 tests
+        self.assertEqual(
+            self.run_cli(
+                "vendor-cooldown",
+                "--vendor",
+                "anthropic",
+                "--until",
+                "2099-01-01T00:00:00Z",
+            )[0],
+            0,
+        )
+        state = self.load_state()
+        state["paused_until"] = "2099-01-01T00:00:00Z"
+        self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        pm_track.sync_runtime_guards(self.state_file, state)
+
+        def make_pre_tool_event(
+            tool_name: str,
+            tool_args: dict,
+            conversation_id: str,
+            step_idx: int = 5,
+        ) -> dict:
+            return {
+                "toolCall": {
+                    "id": f"toolu_{step_idx:02d}",
+                    "name": tool_name,
+                    "args": tool_args,
+                },
+                "stepIdx": step_idx,
+                "conversationId": conversation_id,
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.root),
+                "artifactDirectoryPath": str(art),
+                "modelName": "gemini-3.1-pro-high",
+            }
+
+        def run_guard(event: dict | str) -> dict:
+            raw_in = event if isinstance(event, str) else json.dumps(event)
+            env = dict(os.environ)
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
+                input=raw_in,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            if "reason" in parsed:
+                self.assertNotIn("\x21", parsed["reason"])
+                self.assertNotIn("\u2014", parsed["reason"])
+            return parsed
+
+        # End-to-end subprocess test running exact hooks.json command from plugin root
+        shell_cmd = (
+            ["cmd", "/c", hook_command]
+            if sys.platform == "win32"
+            else ["sh", "-c", hook_command]
+        )
+        hook_proc = subprocess.run(
+            shell_cmd,
+            cwd=str(plugin_root),
+            input=json.dumps(
+                make_pre_tool_event(
+                    "swarm",
+                    {"action": "add", "name": "w1", "model": "claude-sonnet-4-6"},
+                    "conv-coord",
+                )
+            ),
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        self.assertEqual(hook_proc.returncode, 0, hook_proc.stderr)
+        self.assertEqual(json.loads(hook_proc.stdout)["decision"], "deny")
+
+        # Fail open on malformed input
+        self.assertEqual(run_guard("not-json")["decision"], "allow")
+        self.assertEqual(run_guard("")["decision"], "allow")
+
+        # Non-isolated conversation fast-path allows run_command, run_workflow, and IDE write tools
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "run_command", {"CommandLine": "echo hi"}, "conv-normal"
+                )
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "run_workflow", {"Script": "print(1)"}, "conv-normal"
+                )
+            )["decision"],
+            "allow",
+        )
+        for ide_write_tool in (
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+        ):
+            self.assertEqual(
+                run_guard(
+                    make_pre_tool_event(
+                        ide_write_tool, {"TargetFile": str(py_file)}, "conv-normal"
+                    )
+                )["decision"],
+                "allow",
+            )
+
+        # Rule 1: Isolated review session enforcement
+        for denied_tool in (
+            "read_board",
+            "run_command",
+            "run_workflow",
+            "grep_search",
+            "find_by_name",
+            "search_web",
+            "view_code_item",
+            "view_file_outline",
+        ):
+            res = run_guard(make_pre_tool_event(denied_tool, {}, "conv-blind-1"))
+            self.assertEqual(res["decision"], "deny", f"Expected deny for {denied_tool}")
+
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "swarm",
+                    {"action": "add", "name": "helper", "model": "gemini-3.1-pro-high"},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "deny",
+        )
+        # Allowed read inside isolated dir, task brief, and verifier-playbook.md; denied outside
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "read_file",
+                    {"Path": str(art / "isolated" / "T-01" / "item_01.png")},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "view_file",
+                    {"AbsolutePath": str(art / "briefs" / "T-01.md")},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "list_dir",
+                    {"DirectoryPath": str(art / "isolated" / "T-01")},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "read_file",
+                    {"Path": str(verifier_pb)},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "read_file",
+                    {"Path": str(self.state_file)},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "deny",
+        )
+        # Allowed write inside reviews/; denied outside (including IDE write tools via TargetFile)
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "write_file",
+                    {"Path": str(art / "reviews" / "T-01-r1.md")},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "write_file",
+                    {"Path": str(py_file)},
+                    "conv-blind-1",
+                )
+            )["decision"],
+            "deny",
+        )
+        for ide_write_tool in (
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+        ):
+            self.assertEqual(
+                run_guard(
+                    make_pre_tool_event(
+                        ide_write_tool,
+                        {"TargetFile": str(art / "reviews" / "T-01-r1.md")},
+                        "conv-blind-1",
+                    )
+                )["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                run_guard(
+                    make_pre_tool_event(
+                        ide_write_tool,
+                        {"TargetFile": str(py_file)},
+                        "conv-blind-1",
+                    )
+                )["decision"],
+                "deny",
+            )
+
+        # Rule 2: Vendor cooldown deny on swarm add / model; allow other vendor
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "swarm",
+                    {"action": "add", "name": "w1", "model": "claude-sonnet-4-6"},
+                    "conv-coord",
+                )
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "swarm",
+                    {"action": "model", "name": "w1", "model": "claude-opus-4-6"},
+                    "conv-coord",
+                )
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "swarm",
+                    {"action": "add", "name": "w2", "model": "gemini-3.1-pro-high"},
+                    "conv-coord",
+                )
+            )["decision"],
+            "allow",
+        )
+
+        # Rule 3: [stall] post denied while paused_until > utc_now(); non-stall allowed
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "post_message",
+                    {"text": "@coordinator [stall] no posts for 20m"},
+                    "conv-mon",
+                )
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            run_guard(
+                make_pre_tool_event(
+                    "post_message",
+                    {"text": "@coordinator [done] task finished"},
+                    "conv-mon",
+                )
+            )["decision"],
+            "allow",
+        )
+
+        # add-worker --isolated-review requires --conversation-id, registers session, kill-worker cleans it
+        c_no_cid, _, _ = self.run_cli(
+            "add-worker",
+            "--name",
+            "crit-iso2",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "critic",
+            "--model",
+            "gemini-3.1-pro-high",
+            "--workspace",
+            "inherit",
+            "--isolated-review",
+        )
+        self.assertNotEqual(c_no_cid, 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker",
+                "--name",
+                "crit-iso2",
+                "--parent",
+                "coordinator",
+                "--tier",
+                "1",
+                "--role",
+                "critic",
+                "--model",
+                "gemini-3.1-pro-high",
+                "--workspace",
+                "inherit",
+                "--isolated-review",
+                "--conversation-id",
+                "conv-iso2",
+                "--allow-read",
+                str(art / "isolated" / "T-01"),
+                "--allow-write",
+                str(art / "reviews"),
+            )[0],
+            0,
+        )
+        self.assertIn("conv-iso2", self.load_state()["isolated_sessions"])
+        self.assertIn(
+            verifier_pb.as_posix(),
+            self.load_state()["isolated_sessions"]["conv-iso2"]["allowed_read_paths"],
+        )
+        self.assertEqual(self.run_cli("kill-worker", "--name", "crit-iso2")[0], 0)
+        self.assertNotIn("conv-iso2", self.load_state().get("isolated_sessions", {}))
+
+    def test_isolated_review_staging_merge_and_empty_allowlist_rejection(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Review", "--active")
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-01",
+            "--milestone",
+            "M1",
+            "--title",
+            "Output check",
+            "--owner-worker",
+            "impl-1",
+            "--files",
+            "src/out.py",
+        )
+        self.run_cli(
+            "add-task",
+            "--id",
+            "T-02",
+            "--milestone",
+            "M1",
+            "--title",
+            "Owned review task",
+            "--owner-worker",
+            "crit-owned",
+            "--files",
+            "docs/review.md",
+        )
+
+        # 1. Bare add-worker --isolated-review without staging or --allow-read must fail
+        c_empty, _, e_empty = self.run_cli(
+            "add-worker",
+            "--name",
+            "crit-empty",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "isolated-reviewer",
+            "--model",
+            "gemini-3.1-pro-high",
+            "--workspace",
+            "inherit",
+            "--isolated-review",
+            "--conversation-id",
+            "conv-empty",
+        )
+        self.assertNotEqual(c_empty, 0)
+        self.assertIn("prepare-isolated-review", e_empty)
+        self.assertNotIn("conv-empty", self.load_state().get("isolated_sessions", {}))
+
+        art = self.root / "artifacts"
+        (art / "briefs").mkdir(parents=True, exist_ok=True)
+        (art / "reviews").mkdir(parents=True, exist_ok=True)
+        (art / "briefs" / "T-01.md").write_text("Rubric 1", encoding="utf-8")
+        (art / "briefs" / "T-02.md").write_text("Rubric 2", encoding="utf-8")
+        extra_rubric = art / "rubric_extra.md"
+        extra_rubric.write_text("Extra criteria", encoding="utf-8")
+        img_file = self.root / "render.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\nDATA")
+        verifier_pb = (
+            SCRIPT_DIR.parent / "references" / "verifier-playbook.md"
+        ).resolve()
+
+        # 2. prepare-isolated-review WITHOUT --conversation-id persists isolated_reviews[T-01]
+        c_stage1, out_stage1, e_stage1 = self.run_cli(
+            "prepare-isolated-review",
+            "--task",
+            "T-01",
+            "--artifact-dir",
+            str(art),
+            "--sources",
+            str(img_file),
+            "--worker",
+            "crit-staged",
+        )
+        self.assertEqual(c_stage1, 0, e_stage1)
+        self.assertFalse(json.loads(out_stage1)["registered_session"])
+        staged_map = self.load_state().get("isolated_reviews", {})
+        self.assertIn("T-01", staged_map)
+        self.assertIn(verifier_pb.as_posix(), staged_map["T-01"]["allowed_read_paths"])
+
+        # Documented sequence: add-worker --isolated-review binds staged T-01 automatically
+        c_add1, _, e_add1 = self.run_cli(
+            "add-worker",
+            "--name",
+            "crit-staged",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "isolated-reviewer",
+            "--model",
+            "gemini-3.1-pro-high",
+            "--workspace",
+            "inherit",
+            "--isolated-review",
+            "--conversation-id",
+            "conv-staged-1",
+        )
+        self.assertEqual(c_add1, 0, e_add1)
+        sess1 = self.load_state()["isolated_sessions"]["conv-staged-1"]
+        self.assertIn(
+            (art / "isolated" / "T-01").resolve().as_posix(), sess1["allowed_read_paths"]
+        )
+        self.assertIn(verifier_pb.as_posix(), sess1["allowed_read_paths"])
+        self.assertIn(
+            (art / "reviews").resolve().as_posix(), sess1["allowed_write_paths"]
+        )
+        self.assertIn(
+            (art / "tmp" / "crit-staged").resolve().as_posix(),
+            sess1["allowed_write_paths"],
+        )
+
+        # 3. Staged review without --worker binds to task owner_worker (T-02 -> crit-owned)
+        c_stage2, _, e_stage2 = self.run_cli(
+            "prepare-isolated-review",
+            "--task",
+            "T-02",
+            "--artifact-dir",
+            str(art),
+            "--sources",
+            str(img_file),
+        )
+        self.assertEqual(c_stage2, 0, e_stage2)
+        c_add2, _, e_add2 = self.run_cli(
+            "add-worker",
+            "--name",
+            "crit-owned",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "isolated-reviewer",
+            "--model",
+            "gemini-3.1-pro-high",
+            "--workspace",
+            "inherit",
+            "--isolated-review",
+            "--conversation-id",
+            "conv-owned-2",
+        )
+        self.assertEqual(c_add2, 0, e_add2)
+        sess2 = self.load_state()["isolated_sessions"]["conv-owned-2"]
+        self.assertIn(
+            (art / "isolated" / "T-02").resolve().as_posix(), sess2["allowed_read_paths"]
+        )
+        self.assertIn(verifier_pb.as_posix(), sess2["allowed_read_paths"])
+
+        # 4. Existing isolated_sessions[conv_id] preserved and merged instead of overwritten with []
+        c_pre, _, e_pre = self.run_cli(
+            "prepare-isolated-review",
+            "--task",
+            "T-01",
+            "--artifact-dir",
+            str(art),
+            "--sources",
+            str(img_file),
+            "--worker",
+            "crit-merge",
+            "--conversation-id",
+            "conv-merge-3",
+        )
+        self.assertEqual(c_pre, 0, e_pre)
+        c_add3, _, e_add3 = self.run_cli(
+            "add-worker",
+            "--name",
+            "crit-merge",
+            "--parent",
+            "coordinator",
+            "--tier",
+            "1",
+            "--role",
+            "isolated-reviewer",
+            "--model",
+            "gemini-3.1-pro-high",
+            "--workspace",
+            "inherit",
+            "--isolated-review",
+            "--conversation-id",
+            "conv-merge-3",
+            "--allow-read",
+            str(extra_rubric),
+        )
+        self.assertEqual(c_add3, 0, e_add3)
+        sess3 = self.load_state()["isolated_sessions"]["conv-merge-3"]
+        self.assertIn(
+            (art / "isolated" / "T-01").resolve().as_posix(), sess3["allowed_read_paths"]
+        )
+        self.assertIn(extra_rubric.resolve().as_posix(), sess3["allowed_read_paths"])
+        self.assertIn(verifier_pb.as_posix(), sess3["allowed_read_paths"])
+        self.assertIn(
+            (art / "reviews").resolve().as_posix(), sess3["allowed_write_paths"]
+        )
+
+    def test_cli_help_strings_reflect_current_capabilities(self) -> None:
+        parser = pm_track.build_parser()
+        subparsers_action = next(
+            a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+        )
+        add_task_help = " ".join(subparsers_action.choices["add-task"].format_help().split())
+        self.assertIn("directory prefixes", add_task_help)
+        self.assertIn("glob patterns", add_task_help)
+
+        update_task_help = " ".join(
+            subparsers_action.choices["update-task"].format_help().split()
+        )
+        self.assertIn("directory prefixes", update_task_help)
+        self.assertIn("glob patterns", update_task_help)
+
+        add_worker_help = " ".join(
+            subparsers_action.choices["add-worker"].format_help().split()
+        )
+        self.assertIn("active parent at tier - 1", add_worker_help)
+
+        gc_help = " ".join(subparsers_action.choices["gc"].format_help().split())
+        self.assertIn("log subdirectories", gc_help)
+        self.assertIn("wave reviews and briefs", gc_help)
+        self.assertIn("DECISIONS.md/CONTRACTS.md", gc_help)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,17 @@ def escape_md_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ").replace("\r", " ").strip()
 
 
+def _truncate_md_cell(text: str, limit: int = 240) -> str:
+    """Escape and cap Markdown table cell text to at most limit characters."""
+    escaped = escape_md_cell(text)
+    if len(escaped) <= limit:
+        return escaped
+    prefix = escaped[: max(0, limit - 3)].rstrip()
+    if prefix.endswith("\\"):
+        prefix = prefix[:-1].rstrip()
+    return f"{prefix}..."
+
+
 def format_md_code(text: str) -> str:
     """Format text as a Markdown inline code span safe inside table cells."""
     escaped = escape_md_cell(text)
@@ -380,9 +391,9 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     # 4. Plain Mermaid xychart-beta burnup chart
     lines.append("## 4. Scope vs Completion Burnup")
     lines.append("")
-    points = list(burnup_history)
-    if not points:
-        points = [
+    raw_points = list(burnup_history)
+    if not raw_points:
+        raw_points = [
             {
                 "seq": last_seq,
                 "timestamp": utc_now(),
@@ -390,6 +401,47 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
                 "done_tasks": done_tasks,
             }
         ]
+    monotonic_points: list[dict[str, Any]] = []
+    running_max_seq: int | None = None
+    for idx, pt in enumerate(raw_points):
+        if not isinstance(pt, dict):
+            continue
+        seq_val = int(pt.get("seq", idx))
+        if running_max_seq is not None:
+            if seq_val < running_max_seq:
+                continue
+            if seq_val == running_max_seq and monotonic_points:
+                monotonic_points[-1] = pt
+                continue
+        running_max_seq = seq_val
+        monotonic_points.append(pt)
+    if not monotonic_points:
+        monotonic_points = [
+            {
+                "seq": last_seq,
+                "timestamp": utc_now(),
+                "total_tasks": total_tasks,
+                "done_tasks": done_tasks,
+            }
+        ]
+    points: list[dict[str, Any]] = []
+    for idx, pt in enumerate(monotonic_points):
+        if 0 < idx < len(monotonic_points) - 1:
+            prev_pair = (
+                int(monotonic_points[idx - 1].get("total_tasks", 0)),
+                int(monotonic_points[idx - 1].get("done_tasks", 0)),
+            )
+            curr_pair = (
+                int(pt.get("total_tasks", 0)),
+                int(pt.get("done_tasks", 0)),
+            )
+            next_pair = (
+                int(monotonic_points[idx + 1].get("total_tasks", 0)),
+                int(monotonic_points[idx + 1].get("done_tasks", 0)),
+            )
+            if prev_pair == curr_pair == next_pair:
+                continue
+        points.append(pt)
     x_labels = [f'"seq-{p.get("seq", idx)}"' for idx, p in enumerate(points)]
     scope_series = [int(p.get("total_tasks", 0)) for p in points]
     done_series = [int(p.get("done_tasks", 0)) for p in points]
@@ -410,17 +462,74 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     # 5. Worker hierarchy tree
     lines.append("## 5. Worker Hierarchy")
     lines.append("")
+    visible_workers = dict(workers)
+    omitted_workers_count = 0
+    if inactive_milestones and workers:
+        children_by_parent: dict[str, list[str]] = {}
+        for wname, w in workers.items():
+            parent_name = str(w.get("parent", ""))
+            children_by_parent.setdefault(parent_name, []).append(wname)
+        open_ms_task_owners = {
+            str(t.get("owner_worker", "")).strip()
+            for t in tasks.values()
+            if not is_task_retired(t)
+            and t.get("milestone") not in inactive_milestones
+            and str(t.get("owner_worker", "")).strip()
+        }
+        visibility_cache: dict[str, bool] = {}
+
+        def _is_worker_visible(wname: str, visiting: set[str]) -> bool:
+            if wname in visibility_cache:
+                return visibility_cache[wname]
+            if wname in visiting:
+                return True
+            visiting.add(wname)
+            w = workers[wname]
+            if w.get("status") != "killed":
+                visiting.remove(wname)
+                visibility_cache[wname] = True
+                return True
+            has_visible_child = any(
+                _is_worker_visible(child, visiting)
+                for child in children_by_parent.get(wname, [])
+                if child in workers
+            )
+            visiting.remove(wname)
+            if has_visible_child:
+                visibility_cache[wname] = True
+                return True
+            w_ms = w.get("milestone")
+            if w_ms in inactive_milestones:
+                visibility_cache[wname] = False
+                return False
+            if w_ms is None and wname not in open_ms_task_owners:
+                visibility_cache[wname] = False
+                return False
+            visibility_cache[wname] = True
+            return True
+
+        visible_workers = {
+            wname: w
+            for wname, w in workers.items()
+            if _is_worker_visible(wname, set())
+        }
+        omitted_workers_count = len(workers) - len(visible_workers)
+
     lines.append("```text")
-    lines.extend(build_worker_tree_lines(workers))
+    lines.extend(build_worker_tree_lines(visible_workers))
     lines.append("```")
     lines.append("")
     if not workers:
         lines.append("No workers registered.")
+    elif not visible_workers:
+        lines.append("No active or open-milestone workers registered.")
     else:
         lines.append("| Worker | Tier | Parent | Role | Model | Workspace | Status |")
         lines.append("| :--- | :---: | :--- | :--- | :--- | :--- | :--- |")
-        for wname in sorted(workers, key=lambda n: (int(workers[n].get("tier", 9)), n)):
-            w = workers[wname]
+        for wname in sorted(
+            visible_workers, key=lambda n: (int(visible_workers[n].get("tier", 9)), n)
+        ):
+            w = visible_workers[wname]
             lines.append(
                 f"| {format_md_code(wname)} "
                 f"| {w.get('tier')} "
@@ -430,6 +539,11 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
                 f"| {format_md_code(str(w.get('workspace', '')))} "
                 f"| {format_md_code(str(w.get('status', 'active')))} |"
             )
+    if omitted_workers_count > 0:
+        lines.append("")
+        lines.append(
+            f"Historical killed workers from closed or dropped milestones omitted: {omitted_workers_count}."
+        )
     lines.append("")
 
     # 6. RAID register table
@@ -527,15 +641,39 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     if not replan_log:
         lines.append("No plan changes recorded.")
     else:
-        lines.append("| Timestamp | Action | Target | Change | Reason |")
-        lines.append("| :--- | :--- | :--- | :--- | :--- |")
-        for entry in replan_log:
+        non_gc_entries = [
+            entry
+            for entry in replan_log
+            if not (isinstance(entry, dict) and entry.get("action") == "gc")
+        ]
+        omitted_gc_count = len(replan_log) - len(non_gc_entries)
+        omitted_older_count = 0
+        if inactive_milestones and len(non_gc_entries) > 20:
+            omitted_older_count = len(non_gc_entries) - 20
+            displayed_entries = non_gc_entries[-20:]
+        else:
+            displayed_entries = non_gc_entries
+
+        if displayed_entries:
+            lines.append("| Timestamp | Action | Target | Change | Reason |")
+            lines.append("| :--- | :--- | :--- | :--- | :--- |")
+            for entry in displayed_entries:
+                lines.append(
+                    f"| {format_md_code(str(entry.get('timestamp', '-')))} "
+                    f"| {format_md_code(str(entry.get('action', '-')))} "
+                    f"| {format_md_code(str(entry.get('target', '-')))} "
+                    f"| {_truncate_md_cell(str(entry.get('detail', '-')), 240)} "
+                    f"| {_truncate_md_cell(str(entry.get('reason', '-')), 240)} |"
+                )
+        else:
+            lines.append("No non-gc plan changes recorded.")
+        if omitted_gc_count > 0:
+            lines.append("")
+            lines.append(f"Omitted {omitted_gc_count} routine gc log entries.")
+        if omitted_older_count > 0:
+            lines.append("")
             lines.append(
-                f"| {format_md_code(str(entry.get('timestamp', '-')))} "
-                f"| {format_md_code(str(entry.get('action', '-')))} "
-                f"| {format_md_code(str(entry.get('target', '-')))} "
-                f"| {escape_md_cell(str(entry.get('detail', '-')))} "
-                f"| {escape_md_cell(str(entry.get('reason', '-')))} |"
+                f"Omitted {omitted_older_count} older evolution entries recorded in schedule.json."
             )
     lines.append("")
 

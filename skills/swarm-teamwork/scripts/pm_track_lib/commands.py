@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -23,21 +24,29 @@ from .storage import (
     append_replan_log,
     atomic_write_text,
     file_lock,
+    infer_model_vendor,
+    is_cooldown_active,
     is_milestone_closed,
     is_milestone_dropped,
     is_safe_repo_relpath,
     is_task_retired,
     is_valid_worker_name,
+    load_local_catalog_models,
     load_schedule,
     normalize_path,
     parse_csv_list,
+    path_matches_scope,
     record_seq_snapshot,
+    run_git_cmd,
     sanitize_filename_part,
     save_schedule,
+    scopes_overlap,
+    sync_runtime_guards,
     utc_now,
 )
 from .validation import (
     check_task_done_requirements,
+    compute_dag_ancestors,
     detect_cycles_kahn,
     validate_schedule,
 )
@@ -257,20 +266,62 @@ def _parse_git_status_z(raw: bytes) -> list[str]:
     return paths
 
 
+def _parse_iso_epoch(raw_ts: Any) -> float | None:
+    """Parse an ISO-8601 timestamp string into a UTC epoch float."""
+    if not isinstance(raw_ts, str):
+        return None
+    cleaned = raw_ts.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.timestamp()
+
+
+def _check_verify_log_freshness(task: dict[str, Any], mtime: float) -> str | None:
+    """Return an error string if mtime is older than the latest fail sign-off or reopen."""
+    thresholds: list[float] = []
+    for s in task.get("signoffs", []):
+        if isinstance(s, dict) and s.get("verdict") == "fail":
+            ep = _parse_iso_epoch(s.get("timestamp"))
+            if ep is not None:
+                thresholds.append(ep)
+    reopen_ep = _parse_iso_epoch(task.get("reopened_at"))
+    if reopen_ep is not None:
+        thresholds.append(reopen_ep)
+    if thresholds:
+        latest_threshold = max(thresholds)
+        if mtime < latest_threshold - 1.0:
+            return (
+                "Verification log file is stale relative to the latest failed sign-off "
+                "or reopen timestamp."
+            )
+    return None
+
+
 def _run_verify_file_check(
     *,
-    allowed_files: set[str],
-    repo_path: Path,
+    allowed_scopes: list[str] | set[str],
+    repo_dir: str | Path,
     base_ref: str | None,
     patch_file: str | None,
     state_path: Path,
-    log_dir: Path,
+    log_dir: Path | None,
+    ssh_host: str | None = None,
 ) -> tuple[bool, str]:
     """Check modified files against task ownership via git and return (passed, report)."""
-    if shutil.which("git") is None:
-        return False, "[pm_track --check-files] FAILED: git executable not found on PATH."
-
+    host = str(ssh_host).strip() if ssh_host else ""
     if patch_file is not None:
+        if shutil.which("git") is None:
+            return False, "[pm_track --check-files] FAILED: git executable not found on PATH."
         patch_path = Path(patch_file)
         if not patch_path.exists() or not patch_path.is_file():
             return (
@@ -278,8 +329,9 @@ def _run_verify_file_check(
                 f"[pm_track --check-files] FAILED: patch file not found: {patch_file}",
             )
         cmd = ["git"]
-        if repo_path.exists() and repo_path.is_dir():
-            cmd.extend(["-C", str(repo_path)])
+        repo_path_local = Path(str(repo_dir)) if not host else None
+        if repo_path_local is not None and repo_path_local.exists() and repo_path_local.is_dir():
+            cmd.extend(["-C", str(repo_path_local)])
         cmd.extend(["apply", "--numstat", "-z", str(patch_path.resolve())])
         proc = subprocess.run(
             cmd,
@@ -304,35 +356,29 @@ def _run_verify_file_check(
             )
         raw_paths.extend(_parse_patch_header_paths(patch_bytes))
     else:
-        rev_proc = subprocess.run(
-            ["git", "-C", str(repo_path), "rev-parse", "--show-toplevel"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
+        if host:
+            if shutil.which("ssh") is None:
+                return False, "[pm_track --check-files] FAILED: ssh executable not found on PATH."
+            repo_display = str(repo_dir).replace("\\", "/")
+        else:
+            if shutil.which("git") is None:
+                return False, "[pm_track --check-files] FAILED: git executable not found on PATH."
+            repo_display = Path(str(repo_dir)).as_posix()
+
+        rev_proc = run_git_cmd(repo_dir, ["rev-parse", "--show-toplevel"], ssh_host=host or None)
         if rev_proc.returncode != 0:
             err_msg = rev_proc.stderr.decode("utf-8", errors="replace").strip()
             return (
                 False,
-                f"[pm_track --check-files] FAILED: git rev-parse failed in '{repo_path.as_posix()}': {err_msg}",
+                f"[pm_track --check-files] FAILED: git rev-parse failed in '{repo_display}': {err_msg}",
             )
-        git_root = Path(rev_proc.stdout.decode("utf-8", errors="replace").strip()).resolve()
+        git_root_raw = rev_proc.stdout.decode("utf-8", errors="replace").strip()
+        git_root_arg: str | Path = git_root_raw if host else Path(git_root_raw).resolve()
 
-        status_proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(git_root),
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
+        status_proc = run_git_cmd(
+            git_root_arg,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            ssh_host=host or None,
         )
         if status_proc.returncode != 0:
             err_msg = status_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -343,12 +389,10 @@ def _run_verify_file_check(
         candidate_paths = _parse_git_status_z(status_proc.stdout or b"")
 
         if base_ref:
-            diff_proc = subprocess.run(
-                ["git", "-C", str(git_root), "diff", "--name-only", "--no-renames", "-z", base_ref],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
+            diff_proc = run_git_cmd(
+                git_root_arg,
+                ["diff", "--name-only", "--no-renames", "-z", base_ref],
+                ssh_host=host or None,
             )
             if diff_proc.returncode != 0:
                 err_msg = diff_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -360,24 +404,37 @@ def _run_verify_file_check(
                 if token:
                     candidate_paths.append(token.decode("utf-8", errors="replace"))
 
-        resolved_state = state_path.resolve()
-        resolved_lock = (state_path.parent / f"{state_path.name}.lock").resolve()
-        resolved_log_dir = log_dir.resolve()
-        raw_paths = []
-        for rel_p in candidate_paths:
-            try:
-                abs_p = (git_root / rel_p).resolve()
-            except OSError:
-                abs_p = None
-            if abs_p is not None:
-                if abs_p == resolved_state or abs_p == resolved_lock:
-                    continue
-                if abs_p == resolved_log_dir or abs_p.is_relative_to(resolved_log_dir):
-                    continue
-            raw_paths.append(rel_p)
+        if host:
+            raw_paths = candidate_paths
+        else:
+            git_root_local = Path(git_root_raw).resolve()
+            resolved_state = state_path.resolve()
+            resolved_lock = (state_path.parent / f"{state_path.name}.lock").resolve()
+            resolved_log_dir = log_dir.resolve() if log_dir is not None else None
+            raw_paths = []
+            for rel_p in candidate_paths:
+                try:
+                    abs_p = (git_root_local / rel_p).resolve()
+                except OSError:
+                    abs_p = None
+                if abs_p is not None:
+                    if abs_p == resolved_state or abs_p == resolved_lock:
+                        continue
+                    if resolved_log_dir is not None and (
+                        abs_p == resolved_log_dir or abs_p.is_relative_to(resolved_log_dir)
+                    ):
+                        continue
+                raw_paths.append(rel_p)
 
+    normalized_scopes = [
+        norm for s in allowed_scopes if (norm := normalize_path(str(s)))
+    ]
     touched_norm = sorted({norm for p in raw_paths if (norm := normalize_path(p))})
-    unauthorized = [p for p in touched_norm if p not in allowed_files]
+    unauthorized = [
+        p
+        for p in touched_norm
+        if not any(path_matches_scope(p, scope) for scope in normalized_scopes)
+    ]
     if unauthorized:
         return (
             False,
@@ -394,6 +451,10 @@ def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
     if args.wip_author < 1 or args.wip_review < 1:
         print("Error: --wip-author and --wip-review must be at least 1.", file=sys.stderr)
         return 1
+    raw_ssh = getattr(args, "ssh_host", None)
+    ssh_host = str(raw_ssh).strip() if raw_ssh and str(raw_ssh).strip() else None
+    raw_repo = getattr(args, "repo_dir", None)
+    repo_dir = str(raw_repo).strip() if raw_repo and str(raw_repo).strip() else None
     data: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "project": args.project,
@@ -411,6 +472,10 @@ def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
         "replan_log": [],
         "vendor_cooldowns": {},
     }
+    if ssh_host is not None:
+        data["ssh_host"] = ssh_host
+    if repo_dir is not None:
+        data["repo_dir"] = repo_dir
     with file_lock(state_path):
         save_schedule(state_path, data)
     print(f"Initialized schedule at {state_path} for project '{args.project}'.")
@@ -450,6 +515,13 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
     stale_seq_warning = False
     with file_lock(state_path):
         data = load_schedule(state_path)
+        current_seq = int(data.get("last_milestone_seq", 0))
+        if args.seq is not None and args.seq < current_seq:
+            print(
+                f"Error: --seq {args.seq} cannot be less than current last_milestone_seq ({current_seq}).",
+                file=sys.stderr,
+            )
+            return 1
         milestones = data.get("milestones", {})
         if args.id not in milestones:
             print(f"Error: Milestone '{args.id}' not found.", file=sys.stderr)
@@ -825,6 +897,7 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
 
         reopened = False
         reopen_reason = ""
+        cascade_reset_ids: list[str] = []
         if current_status == "done" and new_status != "done":
             reopen_reason = args.reason.strip() if args.reason else ""
             if not getattr(args, "reopen", False) or not reopen_reason:
@@ -834,21 +907,45 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            blocked_downstream = sorted(
+            dependents_map: dict[str, list[str]] = {}
+            for tid, t in tasks.items():
+                if is_task_retired(t):
+                    continue
+                for dep_id in t.get("deps", []):
+                    dependents_map.setdefault(dep_id, []).append(tid)
+            downstream_ids: set[str] = set()
+            stack = list(dependents_map.get(args.id, []))
+            while stack:
+                curr = stack.pop()
+                if curr == args.id or curr in downstream_ids:
+                    continue
+                downstream_ids.add(curr)
+                stack.extend(dependents_map.get(curr, []))
+
+            active_downstream = sorted(
                 tid
-                for tid, t in tasks.items()
-                if tid != args.id
-                and not is_task_retired(t)
-                and args.id in t.get("deps", [])
-                and t.get("status") in ("in_progress", "in_review", "done")
+                for tid in downstream_ids
+                if tasks[tid].get("status") in ("in_progress", "in_review")
             )
-            if blocked_downstream:
+            if active_downstream:
                 print(
                     f"Error: Cannot reopen task '{args.id}' because downstream dependent "
-                    f"task(s) are already in_progress, in_review, or done: {', '.join(blocked_downstream)}.",
+                    f"task(s) are currently in_progress or in_review: {', '.join(active_downstream)}.",
                     file=sys.stderr,
                 )
                 return 1
+            done_downstream = sorted(
+                tid for tid in downstream_ids if tasks[tid].get("status") == "done"
+            )
+            if done_downstream and not getattr(args, "cascade", False):
+                print(
+                    f"Error: Cannot reopen task '{args.id}' because downstream dependent "
+                    f"task(s) are already done: {', '.join(done_downstream)}. "
+                    "Pass --cascade to reset downstream done tasks to todo.",
+                    file=sys.stderr,
+                )
+                return 1
+            cascade_reset_ids = done_downstream
             reopened = True
 
         dropped_milestones = {
@@ -873,11 +970,11 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                     )
                     return 1
 
-            my_files = {
+            my_files = [
                 norm
                 for raw in task.get("files", [])
                 if (norm := normalize_path(str(raw)))
-            }
+            ]
             if my_files:
                 active_overlaps: list[str] = []
                 for other_id, other in sorted(tasks.items()):
@@ -889,15 +986,21 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                         continue
                     if other.get("status") not in ("in_progress", "in_review"):
                         continue
-                    other_files = {
+                    other_files = [
                         norm
                         for raw in other.get("files", [])
                         if (norm := normalize_path(str(raw)))
-                    }
-                    shared = sorted(my_files & other_files)
-                    if shared:
+                    ]
+                    shared_pairs: list[str] = []
+                    for s1 in my_files:
+                        for s2 in other_files:
+                            if scopes_overlap(s1, s2):
+                                label = s1 if s1 == s2 else f"{s1} <-> {s2}"
+                                if label not in shared_pairs:
+                                    shared_pairs.append(label)
+                    if shared_pairs:
                         active_overlaps.append(
-                            f"{other_id} ({other.get('status')}): {', '.join(shared)}"
+                            f"{other_id} ({other.get('status')}): {', '.join(shared_pairs)}"
                         )
                 if active_overlaps:
                     print(
@@ -972,6 +1075,7 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                         "remote or linked git worktree."
                     )
 
+        now = utc_now()
         task["status"] = new_status
         if new_status == "done":
             owner_name = str(task.get("owner_worker", "")).strip()
@@ -982,16 +1086,36 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                     task["completed_model"] = str(raw_model).strip()
         if reopened:
             task.pop("completed_model", None)
-            append_replan_log(
-                data,
-                "reopen-task",
-                args.id,
-                f"done -> {new_status}",
-                reopen_reason,
-            )
+            task["reopened_at_verify_count"] = len(task.get("verifications", []))
+            task["reopened_at_signoff_count"] = len(task.get("signoffs", []))
+            task["reopened_at"] = now
+            for dtid in cascade_reset_ids:
+                dt = tasks[dtid]
+                dt["status"] = "todo"
+                dt.pop("completed_model", None)
+                dt["reopened_at_verify_count"] = len(dt.get("verifications", []))
+                dt["reopened_at_signoff_count"] = len(dt.get("signoffs", []))
+                dt["reopened_at"] = now
+                dt["updated_at"] = now
+            if cascade_reset_ids:
+                append_replan_log(
+                    data,
+                    "reopen-cascade",
+                    args.id,
+                    f"done -> {new_status}; cascade reset to todo: {', '.join(cascade_reset_ids)}",
+                    reopen_reason,
+                )
+            else:
+                append_replan_log(
+                    data,
+                    "reopen-task",
+                    args.id,
+                    f"done -> {new_status}",
+                    reopen_reason,
+                )
         if args.commit is not None:
             task["commit"] = args.commit
-        task["updated_at"] = utc_now()
+        task["updated_at"] = now
         save_schedule(state_path, data)
     if inherit_warning:
         print(inherit_warning, file=sys.stderr)
@@ -1066,24 +1190,31 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
             if args.deps is not None
             else list(task.get("deps", []))
         )
-        if args.deps is not None:
-            if args.id in new_deps:
-                print(f"Error: Task '{args.id}' cannot depend on itself.", file=sys.stderr)
-                return 1
-            for dep_id in new_deps:
-                if dep_id not in tasks:
-                    print(
-                        f"Error: Dependency task '{dep_id}' does not exist.",
-                        file=sys.stderr,
-                    )
+        new_files = (
+            parse_csv_list(args.files, normalize_paths=True)
+            if args.files is not None
+            else list(task.get("files", []))
+        )
+
+        if args.deps is not None or args.files is not None:
+            if args.deps is not None:
+                if args.id in new_deps:
+                    print(f"Error: Task '{args.id}' cannot depend on itself.", file=sys.stderr)
                     return 1
-                if is_task_retired(tasks[dep_id]):
-                    print(
-                        f"Error: Cannot depend on retired task '{dep_id}' "
-                        f"(status '{tasks[dep_id].get('status')}').",
-                        file=sys.stderr,
-                    )
-                    return 1
+                for dep_id in new_deps:
+                    if dep_id not in tasks:
+                        print(
+                            f"Error: Dependency task '{dep_id}' does not exist.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    if is_task_retired(tasks[dep_id]):
+                        print(
+                            f"Error: Cannot depend on retired task '{dep_id}' "
+                            f"(status '{tasks[dep_id].get('status')}').",
+                            file=sys.stderr,
+                        )
+                        return 1
 
             non_retired_ids = sorted(tid for tid, t in tasks.items() if not is_task_retired(t))
             non_retired_set = set(non_retired_ids)
@@ -1095,36 +1226,46 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
                 )
                 for tid in non_retired_ids
             }
-            _, cycle_nodes, _ = detect_cycles_kahn(non_retired_ids, candidate_deps_map)
-            if cycle_nodes:
-                print(
-                    f"Error: Updating dependencies on '{args.id}' introduces a DAG cycle "
-                    f"involving: {', '.join(cycle_nodes)}.",
-                    file=sys.stderr,
-                )
-                return 1
+            if args.deps is not None:
+                _, cycle_nodes, _ = detect_cycles_kahn(non_retired_ids, candidate_deps_map)
+                if cycle_nodes:
+                    print(
+                        f"Error: Updating dependencies on '{args.id}' introduces a DAG cycle "
+                        f"involving: {', '.join(cycle_nodes)}.",
+                        file=sys.stderr,
+                    )
+                    return 1
 
-        new_files = (
-            parse_csv_list(args.files, normalize_paths=True)
-            if args.files is not None
-            else list(task.get("files", []))
-        )
-        if args.files is not None:
-            other_file_owners: dict[str, list[str]] = {}
+            dropped_milestones = {
+                mid for mid, m in milestones.items() if is_milestone_dropped(m)
+            }
+            anc = compute_dag_ancestors(non_retired_ids, candidate_deps_map)
+            my_anc = anc.get(args.id, set())
+            overlaps: list[str] = []
             for tid, other in sorted(tasks.items()):
                 if tid == args.id:
                     continue
                 if other.get("status") == "done" or is_task_retired(other):
                     continue
-                for raw_file in other.get("files", []):
-                    norm = normalize_path(str(raw_file))
-                    if norm:
-                        other_file_owners.setdefault(norm, []).append(tid)
-            overlaps = [
-                f"'{path_str}' (owned by {', '.join(other_file_owners[path_str])})"
-                for path_str in new_files
-                if path_str in other_file_owners
-            ]
+                if other.get("milestone") in dropped_milestones:
+                    continue
+                if tid in my_anc or args.id in anc.get(tid, set()):
+                    continue
+                other_scopes = [
+                    norm
+                    for raw_file in other.get("files", [])
+                    if (norm := normalize_path(str(raw_file)))
+                ]
+                for s1 in new_files:
+                    for s2 in other_scopes:
+                        if scopes_overlap(s1, s2):
+                            label = (
+                                f"'{s1}' (owned by {tid})"
+                                if s1 == s2
+                                else f"'{s1}' overlaps '{s2}' (owned by {tid})"
+                            )
+                            if label not in overlaps:
+                                overlaps.append(label)
             if overlaps:
                 print(
                     f"Error: File ownership overlap for task '{args.id}': {'; '.join(overlaps)}.",
@@ -1143,7 +1284,19 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
             changes.append(f"owner_worker: {task.get('owner_worker')} -> {args.owner_worker}")
             task["owner_worker"] = args.owner_worker
         if args.files is not None and new_files != task.get("files", []):
-            changes.append(f"files: {task.get('files', [])} -> {new_files}")
+            old_files = list(task.get("files", []))
+            if len(old_files) + len(new_files) > 8:
+                old_set = set(old_files)
+                new_set = set(new_files)
+                added = [p for p in new_files if p not in old_set]
+                removed = [p for p in old_files if p not in new_set]
+                sample = ", ".join((added + removed)[:5]) or "reordered"
+                changes.append(
+                    f"files: +{len(added)} / -{len(removed)} path(s) "
+                    f"(total {len(new_files)}; sample: {sample})"
+                )
+            else:
+                changes.append(f"files: {old_files} -> {new_files}")
             task["files"] = new_files
         if args.deps is not None and new_deps != task.get("deps", []):
             changes.append(f"deps: {task.get('deps', [])} -> {new_deps}")
@@ -1332,10 +1485,171 @@ def cmd_set_profile(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
+def _allocate_verify_log_file(log_dir: Path, task_id: str, label: str) -> Path:
+    """Allocate a unique log file path under log_dir using exclusive creation."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    safe_task = sanitize_filename_part(task_id)
+    safe_label = sanitize_filename_part(label)
+    attempt = 1
+    while True:
+        suffix = "" if attempt == 1 else f"-{attempt}"
+        candidate = log_dir / f"{safe_task}-{safe_label}{suffix}.log"
+        try:
+            with candidate.open("xb"):
+                pass
+            return candidate
+        except FileExistsError:
+            attempt += 1
+
+
+def _build_verify_log_record(
+    *,
+    verify_log_raw: str,
+    task: dict[str, Any],
+    data: dict[str, Any],
+    state_path: Path,
+    label: str,
+    cmd_override: str | None,
+    check_files: bool,
+    repo_dir_arg: str | None,
+    base_ref: str | None,
+    patch_file: str | None,
+    ssh_host_arg: str | None,
+    cwd: str | None,
+    log_dir: Path | None,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Validate an existing verification log file and build a verification record.
+
+    Returns (record, file_check_report, error_message).
+    """
+    verify_log_path = Path(verify_log_raw)
+    if not verify_log_path.exists() or not verify_log_path.is_file():
+        return None, None, f"Verification log file not found: {verify_log_raw}"
+    try:
+        st = verify_log_path.stat()
+    except OSError as exc:
+        return None, None, f"Could not inspect verification log '{verify_log_raw}': {exc}"
+    if st.st_size <= 0:
+        return None, None, f"Verification log file is empty: {verify_log_raw}"
+
+    stale_err = _check_verify_log_freshness(task, st.st_mtime)
+    if stale_err is not None:
+        return None, None, stale_err
+
+    try:
+        raw_bytes = verify_log_path.read_bytes()
+    except OSError as exc:
+        return None, None, f"Could not read verification log '{verify_log_raw}': {exc}"
+
+    log_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    exit_code = 0
+    file_check_passed: bool | None = None
+    file_check_report: str | None = None
+
+    if check_files:
+        eff_ssh = (
+            str(ssh_host_arg).strip()
+            if ssh_host_arg and str(ssh_host_arg).strip()
+            else str(data.get("ssh_host") or "").strip()
+        ) or None
+        eff_repo = (
+            str(repo_dir_arg).strip()
+            if repo_dir_arg and str(repo_dir_arg).strip()
+            else str(data.get("repo_dir") or "").strip()
+        )
+        if not eff_repo:
+            if eff_ssh and patch_file is None:
+                return (
+                    None,
+                    None,
+                    "--repo-dir (or schedule repo_dir) is required when using --ssh-host.",
+                )
+            eff_repo = cwd if cwd else str(Path.cwd())
+        allowed_scopes = [
+            norm
+            for raw in task.get("files", [])
+            if (norm := normalize_path(str(raw)))
+        ]
+        passed, report = _run_verify_file_check(
+            allowed_scopes=allowed_scopes,
+            repo_dir=eff_repo,
+            base_ref=base_ref,
+            patch_file=patch_file,
+            state_path=state_path,
+            log_dir=log_dir,
+            ssh_host=eff_ssh,
+        )
+        file_check_passed = passed
+        file_check_report = report
+        if not passed:
+            exit_code = 1
+
+    now = utc_now()
+    cmd_text = (
+        str(cmd_override).strip()
+        if cmd_override and str(cmd_override).strip()
+        else f"[verified-log] {verify_log_path.name}"
+    )
+    record: dict[str, Any] = {
+        "label": label,
+        "cmd": cmd_text,
+        "exit_code": int(exit_code),
+        "log_path": verify_log_path.as_posix(),
+        "log_sha256": log_sha256,
+        "timestamp": now,
+        "after_signoff_count": len(task.get("signoffs", [])),
+    }
+    if file_check_passed is not None:
+        record["file_check_passed"] = file_check_passed
+    workers = data.get("workers", {})
+    owner_name = str(task.get("owner_worker", "")).strip()
+    owner_w = workers.get(owner_name) if owner_name else None
+    if isinstance(owner_w, dict):
+        raw_model = owner_w.get("model")
+        if raw_model and str(raw_model).strip():
+            record["owner_model"] = str(raw_model).strip()
+    return record, file_check_report, None
+
+
+def _remove_worker_isolated_sessions(
+    data: dict[str, Any],
+    worker_name: str,
+    worker_dict: dict[str, Any] | None = None,
+) -> bool:
+    """Remove any isolated_sessions entries bound to worker_name."""
+    sessions = data.get("isolated_sessions")
+    if not isinstance(sessions, dict):
+        return False
+    conv_id = (
+        str(worker_dict.get("conversation_id") or "").strip()
+        if isinstance(worker_dict, dict)
+        else ""
+    )
+    removed = False
+    for key in list(sessions.keys()):
+        entry = sessions.get(key)
+        if (isinstance(entry, dict) and entry.get("worker") == worker_name) or (
+            conv_id and key == conv_id
+        ):
+            sessions.pop(key, None)
+            removed = True
+    return removed
+
+
 def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
     timeout_val = float(getattr(args, "timeout", 300.0))
     if timeout_val < 0:
         print("Error: --timeout must be non-negative.", file=sys.stderr)
+        return 1
+
+    cmd_arg = getattr(args, "cmd", None)
+    verify_log_arg = getattr(args, "verify_log", None)
+    check_files_flag = bool(getattr(args, "check_files", False))
+    if not cmd_arg and not verify_log_arg and not check_files_flag:
+        print(
+            "Error: run-verify requires at least one of --cmd, --verify-log, or --check-files.",
+            file=sys.stderr,
+        )
         return 1
 
     with file_lock(state_path):
@@ -1344,29 +1658,123 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         if args.task not in tasks_check:
             print(f"Error: Task '{args.task}' not found.", file=sys.stderr)
             return 1
-        allowed_files = {
+        task_snapshot = dict(tasks_check[args.task])
+        allowed_scopes = [
             norm
-            for raw in tasks_check[args.task].get("files", [])
+            for raw in task_snapshot.get("files", [])
             if (norm := normalize_path(str(raw)))
-        }
-
-    log_dir = Path(args.log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    safe_task = sanitize_filename_part(args.task)
-    safe_label = sanitize_filename_part(args.label)
-    attempt = 1
-    while True:
-        suffix = "" if attempt == 1 else f"-{attempt}"
-        candidate = log_dir / f"{safe_task}-{safe_label}{suffix}.log"
-        try:
-            with candidate.open("xb"):
-                pass
-            log_file = candidate
-            break
-        except FileExistsError:
-            attempt += 1
+        ]
+        default_ssh_host = str(data_check.get("ssh_host") or "").strip() or None
+        default_repo_dir = str(data_check.get("repo_dir") or "").strip() or None
 
     cwd = args.cwd if args.cwd else None
+    log_dir = Path(args.log_dir)
+    ssh_host_arg = getattr(args, "ssh_host", None)
+    eff_ssh_host = (
+        str(ssh_host_arg).strip()
+        if ssh_host_arg and str(ssh_host_arg).strip()
+        else default_ssh_host
+    )
+    repo_dir_arg = getattr(args, "repo_dir", None)
+    eff_repo_dir = (
+        str(repo_dir_arg).strip()
+        if repo_dir_arg and str(repo_dir_arg).strip()
+        else default_repo_dir
+    )
+
+    if verify_log_arg:
+        with file_lock(state_path):
+            data = load_schedule(state_path)
+            tasks = data.get("tasks", {})
+            if args.task not in tasks:
+                print(f"Error: Task '{args.task}' not found.", file=sys.stderr)
+                return 1
+            task = tasks[args.task]
+            record, fc_report, err_msg = _build_verify_log_record(
+                verify_log_raw=str(verify_log_arg),
+                task=task,
+                data=data,
+                state_path=state_path,
+                label=args.label,
+                cmd_override=cmd_arg,
+                check_files=check_files_flag,
+                repo_dir_arg=repo_dir_arg,
+                base_ref=getattr(args, "base", None),
+                patch_file=getattr(args, "patch", None),
+                ssh_host_arg=ssh_host_arg,
+                cwd=cwd,
+                log_dir=log_dir,
+            )
+            if err_msg is not None or record is None:
+                print(f"Error: {err_msg}", file=sys.stderr)
+                return 1
+            task.setdefault("verifications", []).append(record)
+            task["updated_at"] = record["timestamp"]
+            save_schedule(state_path, data)
+        if fc_report and record.get("exit_code", 0) != 0:
+            print(fc_report, file=sys.stderr)
+        summary = {"task": args.task, **record}
+        print(json.dumps(summary, indent=2))
+        return int(record["exit_code"])
+
+    if not cmd_arg and check_files_flag:
+        if not eff_repo_dir:
+            if eff_ssh_host and getattr(args, "patch", None) is None:
+                print(
+                    "Error: --repo-dir (or schedule repo_dir) is required when using --ssh-host.",
+                    file=sys.stderr,
+                )
+                return 1
+            eff_repo_dir = cwd if cwd else str(Path.cwd())
+        log_file = _allocate_verify_log_file(log_dir, args.task, args.label)
+        passed, report = _run_verify_file_check(
+            allowed_scopes=allowed_scopes,
+            repo_dir=eff_repo_dir,
+            base_ref=getattr(args, "base", None),
+            patch_file=getattr(args, "patch", None),
+            state_path=state_path,
+            log_dir=log_dir,
+            ssh_host=eff_ssh_host,
+        )
+        raw_output = f"{report}\n".encode("utf-8")
+        with log_file.open("wb") as handle:
+            handle.write(raw_output)
+        exit_code = 0 if passed else 1
+        log_sha256 = hashlib.sha256(raw_output).hexdigest()
+        now = utc_now()
+        record = {
+            "label": args.label,
+            "cmd": "[pm_track --check-files]",
+            "exit_code": int(exit_code),
+            "log_path": log_file.as_posix(),
+            "log_sha256": log_sha256,
+            "timestamp": now,
+            "file_check_passed": passed,
+        }
+        with file_lock(state_path):
+            data = load_schedule(state_path)
+            tasks = data.get("tasks", {})
+            if args.task not in tasks:
+                print(f"Error: Task '{args.task}' not found.", file=sys.stderr)
+                return 1
+            task = tasks[args.task]
+            record["after_signoff_count"] = len(task.get("signoffs", []))
+            workers = data.get("workers", {})
+            owner_name = str(task.get("owner_worker", "")).strip()
+            owner_w = workers.get(owner_name) if owner_name else None
+            if isinstance(owner_w, dict):
+                raw_model = owner_w.get("model")
+                if raw_model and str(raw_model).strip():
+                    record["owner_model"] = str(raw_model).strip()
+            task.setdefault("verifications", []).append(record)
+            task["updated_at"] = now
+            save_schedule(state_path, data)
+        summary = {"task": args.task, **record}
+        print(json.dumps(summary, indent=2))
+        return int(exit_code)
+
+    log_file = _allocate_verify_log_file(log_dir, args.task, args.label)
+
     popen_kwargs: dict[str, Any] = {
         "shell": True,
         "cwd": cwd,
@@ -1380,7 +1788,7 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         popen_kwargs["start_new_session"] = True
 
     timed_out = False
-    proc = subprocess.Popen(args.cmd, **popen_kwargs)
+    proc = subprocess.Popen(cmd_arg, **popen_kwargs)
     effective_timeout = None if timeout_val == 0 else timeout_val
     try:
         stdout_bytes, _ = proc.communicate(timeout=effective_timeout)
@@ -1423,16 +1831,16 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         exit_code = 124
 
     file_check_passed: bool | None = None
-    if getattr(args, "check_files", False):
-        repo_dir_arg = getattr(args, "repo_dir", None)
-        repo_path = Path(repo_dir_arg) if repo_dir_arg else (Path(cwd) if cwd else Path.cwd())
+    if check_files_flag:
+        target_repo = eff_repo_dir or (cwd if cwd else str(Path.cwd()))
         passed, report = _run_verify_file_check(
-            allowed_files=allowed_files,
-            repo_path=repo_path,
+            allowed_scopes=allowed_scopes,
+            repo_dir=target_repo,
             base_ref=getattr(args, "base", None),
             patch_file=getattr(args, "patch", None),
             state_path=state_path,
             log_dir=log_dir,
+            ssh_host=eff_ssh_host,
         )
         file_check_passed = passed
         raw_output = raw_output + f"\n{report}\n".encode("utf-8")
@@ -1444,9 +1852,9 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
 
     log_sha256 = hashlib.sha256(raw_output).hexdigest()
     now = utc_now()
-    record: dict[str, Any] = {
+    record = {
         "label": args.label,
-        "cmd": args.cmd,
+        "cmd": cmd_arg,
         "exit_code": int(exit_code),
         "log_path": log_file.as_posix(),
         "log_sha256": log_sha256,
@@ -1579,6 +1987,13 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
 
     with file_lock(state_path):
         data = load_schedule(state_path)
+        current_seq = int(data.get("last_milestone_seq", 0))
+        if args.seq is not None and args.seq < current_seq:
+            print(
+                f"Error: --seq {args.seq} cannot be less than current last_milestone_seq ({current_seq}).",
+                file=sys.stderr,
+            )
+            return 1
         milestones = data.get("milestones", {})
         tasks = data.get("tasks", {})
         workers = data.get("workers", {})
@@ -1603,6 +2018,70 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
                 file=sys.stderr,
             )
             return 1
+
+        verify_log_arg = getattr(args, "verify_log", None)
+        check_files_flag = bool(getattr(args, "check_files", False))
+        if verify_log_arg:
+            v_record, fc_report, err_msg = _build_verify_log_record(
+                verify_log_raw=str(verify_log_arg),
+                task=task,
+                data=data,
+                state_path=state_path,
+                label="complete",
+                cmd_override=getattr(args, "verify_cmd", None),
+                check_files=check_files_flag,
+                repo_dir_arg=getattr(args, "repo_dir", None),
+                base_ref=getattr(args, "base", None),
+                patch_file=getattr(args, "patch", None),
+                ssh_host_arg=getattr(args, "ssh_host", None),
+                cwd=None,
+                log_dir=None,
+            )
+            if err_msg is not None or v_record is None:
+                print(f"Error: {err_msg}", file=sys.stderr)
+                return 1
+            if v_record.get("exit_code", 0) != 0:
+                print(
+                    f"Error: Verification failed for task '{args.id}': {fc_report or 'check-files failed'}",
+                    file=sys.stderr,
+                )
+                return 1
+            task.setdefault("verifications", []).append(v_record)
+        elif check_files_flag:
+            eff_ssh = (
+                str(getattr(args, "ssh_host", None) or "").strip()
+                or str(data.get("ssh_host") or "").strip()
+                or None
+            )
+            eff_repo = (
+                str(getattr(args, "repo_dir", None) or "").strip()
+                or str(data.get("repo_dir") or "").strip()
+            )
+            if not eff_repo:
+                if eff_ssh and getattr(args, "patch", None) is None:
+                    print(
+                        "Error: --repo-dir (or schedule repo_dir) is required when using --ssh-host.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                eff_repo = str(Path.cwd())
+            allowed_scopes = [
+                norm
+                for raw in task.get("files", [])
+                if (norm := normalize_path(str(raw)))
+            ]
+            passed, report = _run_verify_file_check(
+                allowed_scopes=allowed_scopes,
+                repo_dir=eff_repo,
+                base_ref=getattr(args, "base", None),
+                patch_file=getattr(args, "patch", None),
+                state_path=state_path,
+                log_dir=None,
+                ssh_host=eff_ssh,
+            )
+            if not passed:
+                print(f"Error: {report}", file=sys.stderr)
+                return 1
 
         signoffs = task.setdefault("signoffs", [])
         round_num = args.round if args.round is not None else len(signoffs) + 1
@@ -1694,6 +2173,7 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
                     owner_w["killed_at"] = now
                     worker_killed = True
                     worker_kill_skipped_reason = None
+                    _remove_worker_isolated_sessions(data, owner_name, owner_w)
 
         if args.seq is not None:
             record_seq_snapshot(data, args.seq)
@@ -1707,6 +2187,8 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
                 return 1
 
         save_schedule(state_path, data)
+        if worker_killed:
+            sync_runtime_guards(state_path, data)
         if args.render_out and markdown is not None:
             atomic_write_text(Path(args.render_out), markdown)
 
@@ -1727,6 +2209,33 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
+def _bundled_verifier_playbook_path() -> str | None:
+    """Return resolved POSIX path to bundled verifier-playbook.md if present."""
+    candidate = Path(__file__).resolve().parents[2] / "references" / "verifier-playbook.md"
+    if candidate.exists() and candidate.is_file():
+        return candidate.resolve().as_posix()
+    return None
+
+
+def _merge_unique_paths(*groups: list[str]) -> list[str]:
+    """Resolve and deduplicate path lists while preserving order."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for raw in group:
+            cleaned = str(raw or "").strip()
+            if not cleaned:
+                continue
+            try:
+                resolved = Path(cleaned).resolve().as_posix()
+            except OSError:
+                resolved = cleaned
+            if resolved not in seen:
+                seen.add(resolved)
+                merged.append(resolved)
+    return merged
+
+
 def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
     if not is_valid_worker_name(args.name):
         print(
@@ -1744,6 +2253,18 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
             file=sys.stderr,
         )
         return 1
+
+    isolated_review = bool(getattr(args, "isolated_review", False))
+    raw_conv_id = getattr(args, "conversation_id", None)
+    conv_id = str(raw_conv_id).strip() if raw_conv_id and str(raw_conv_id).strip() else None
+    if isolated_review and not conv_id:
+        print(
+            "Error: --isolated-review requires a non-empty --conversation-id.",
+            file=sys.stderr,
+        )
+        return 1
+    allow_read = parse_csv_list(getattr(args, "allow_read", ""), normalize_paths=False)
+    allow_write = parse_csv_list(getattr(args, "allow_write", ""), normalize_paths=False)
 
     with file_lock(state_path):
         data = load_schedule(state_path)
@@ -1774,7 +2295,149 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
             print(f"Error: Milestone '{args.milestone}' does not exist.", file=sys.stderr)
             return 1
 
-        workers[args.name] = {
+        if not getattr(args, "force", False):
+            catalog_models = load_local_catalog_models()
+            vendor = infer_model_vendor(args.model, catalog_models)
+            cooldowns = data.get("vendor_cooldowns", {})
+            if vendor and isinstance(cooldowns, dict) and vendor in cooldowns:
+                cd_entry = cooldowns[vendor]
+                if is_cooldown_active(cd_entry):
+                    until_desc = cd_entry.get("expires_at") or cd_entry.get("until") or "unknown"
+                    print(
+                        f"Error: Cannot add worker '{args.name}' with model '{args.model}': "
+                        f"vendor '{vendor}' is in active cooldown until {until_desc}. "
+                        "Select another vendor model or pass --force.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+        resolved_read_paths: list[str] = []
+        resolved_write_paths: list[str] = []
+        session_task_id: str | None = None
+        if isolated_review and conv_id is not None:
+            existing_sessions = data.get("isolated_sessions", {})
+            existing_session = (
+                existing_sessions.get(conv_id)
+                if isinstance(existing_sessions, dict)
+                else None
+            )
+            existing_reads: list[str] = []
+            existing_writes: list[str] = []
+            if isinstance(existing_session, dict):
+                raw_er = existing_session.get("allowed_read_paths")
+                if isinstance(raw_er, list):
+                    existing_reads = [
+                        str(p) for p in raw_er if isinstance(p, str) and p.strip()
+                    ]
+                raw_ew = existing_session.get("allowed_write_paths")
+                if isinstance(raw_ew, list):
+                    existing_writes = [
+                        str(p) for p in raw_ew if isinstance(p, str) and p.strip()
+                    ]
+                raw_task = existing_session.get("task")
+                if isinstance(raw_task, str) and raw_task.strip():
+                    session_task_id = raw_task.strip()
+
+            resolved_read_paths = _merge_unique_paths(existing_reads, allow_read)
+            resolved_write_paths = _merge_unique_paths(existing_writes, allow_write)
+
+            if not existing_reads:
+                isolated_reviews = data.get("isolated_reviews", {})
+                tasks_map = data.get("tasks", {})
+                matched_reviews: list[tuple[str, dict[str, Any]]] = []
+                if isinstance(isolated_reviews, dict):
+                    for tid, rev in sorted(isolated_reviews.items()):
+                        if not isinstance(rev, dict):
+                            continue
+                        rev_worker = str(rev.get("worker") or "").strip()
+                        task_rec = (
+                            tasks_map.get(tid) if isinstance(tasks_map, dict) else None
+                        )
+                        task_owner = (
+                            str(task_rec.get("owner_worker") or "").strip()
+                            if isinstance(task_rec, dict)
+                            else ""
+                        )
+                        if rev_worker == args.name or (
+                            not rev_worker and task_owner == args.name
+                        ):
+                            matched_reviews.append((str(tid), rev))
+                    if not matched_reviews and not allow_read:
+                        bound_tasks = {
+                            str(s.get("task")).strip()
+                            for s in (
+                                existing_sessions.values()
+                                if isinstance(existing_sessions, dict)
+                                else ()
+                            )
+                            if isinstance(s, dict) and s.get("task")
+                        }
+                        unbound_active: list[tuple[str, dict[str, Any]]] = []
+                        for tid, rev in sorted(isolated_reviews.items()):
+                            if not isinstance(rev, dict):
+                                continue
+                            rev_worker = str(rev.get("worker") or "").strip()
+                            if rev_worker or str(tid) in bound_tasks:
+                                continue
+                            task_rec = (
+                                tasks_map.get(tid)
+                                if isinstance(tasks_map, dict)
+                                else None
+                            )
+                            if isinstance(task_rec, dict) and (
+                                task_rec.get("status") == "done"
+                                or is_task_retired(task_rec)
+                            ):
+                                continue
+                            unbound_active.append((str(tid), rev))
+                        if len(unbound_active) == 1:
+                            matched_reviews = unbound_active
+
+                if matched_reviews:
+                    safe_worker = sanitize_filename_part(args.name)
+                    staged_reads: list[str] = []
+                    staged_writes: list[str] = []
+                    for tid, rev in matched_reviews:
+                        raw_sr = rev.get("allowed_read_paths")
+                        if isinstance(raw_sr, list):
+                            staged_reads.extend(
+                                str(p)
+                                for p in raw_sr
+                                if isinstance(p, str) and p.strip()
+                            )
+                        reviews_dir = str(rev.get("reviews_dir") or "").strip()
+                        if reviews_dir:
+                            staged_writes.append(reviews_dir)
+                        tmp_root = str(rev.get("tmp_root") or "").strip()
+                        if tmp_root:
+                            staged_writes.append(
+                                (Path(tmp_root) / safe_worker).resolve().as_posix()
+                            )
+                    if len(matched_reviews) == 1 and session_task_id is None:
+                        session_task_id = matched_reviews[0][0]
+                    resolved_read_paths = _merge_unique_paths(
+                        staged_reads, resolved_read_paths
+                    )
+                    resolved_write_paths = _merge_unique_paths(
+                        staged_writes, resolved_write_paths
+                    )
+
+            if not resolved_read_paths:
+                print(
+                    "Error: --isolated-review requires prior prepare-isolated-review "
+                    "for a task owned by this worker or explicit --allow-read paths.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            verifier_playbook = _bundled_verifier_playbook_path()
+            if verifier_playbook:
+                resolved_read_paths = _merge_unique_paths(
+                    resolved_read_paths, [verifier_playbook]
+                )
+
+        now = utc_now()
+        worker_entry: dict[str, Any] = {
             "name": args.name,
             "parent": args.parent,
             "tier": int(args.tier),
@@ -1783,10 +2446,28 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
             "workspace": args.workspace,
             "milestone": args.milestone,
             "status": "active",
-            "added_at": utc_now(),
+            "added_at": now,
             "killed_at": None,
         }
+        if conv_id is not None:
+            worker_entry["conversation_id"] = conv_id
+        if isolated_review and conv_id is not None:
+            worker_entry["isolated_review"] = True
+            worker_entry["allowed_read_paths"] = resolved_read_paths
+            worker_entry["allowed_write_paths"] = resolved_write_paths
+            session_entry: dict[str, Any] = {
+                "worker": args.name,
+                "allowed_read_paths": resolved_read_paths,
+                "allowed_write_paths": resolved_write_paths,
+                "updated_at": now,
+            }
+            if session_task_id is not None:
+                session_entry["task"] = session_task_id
+            data.setdefault("isolated_sessions", {})[conv_id] = session_entry
+        workers[args.name] = worker_entry
         save_schedule(state_path, data)
+        if isolated_review:
+            sync_runtime_guards(state_path, data)
     print(f"Added worker '{args.name}' (tier {args.tier}, parent '{args.parent}').")
     return 0
 
@@ -1819,7 +2500,9 @@ def cmd_kill_worker(args: argparse.Namespace, state_path: Path) -> int:
 
         worker["status"] = "killed"
         worker["killed_at"] = utc_now()
+        _remove_worker_isolated_sessions(data, args.name, worker)
         save_schedule(state_path, data)
+        sync_runtime_guards(state_path, data)
     if active_children:
         print(
             f"Force-killed worker '{args.name}'. Remaining active child workers requiring "
@@ -1879,6 +2562,13 @@ def cmd_set_seq(args: argparse.Namespace, state_path: Path) -> int:
         return 1
     with file_lock(state_path):
         data = load_schedule(state_path)
+        current_seq = int(data.get("last_milestone_seq", 0))
+        if args.seq < current_seq:
+            print(
+                f"Error: --seq {args.seq} cannot be less than current last_milestone_seq ({current_seq}).",
+                file=sys.stderr,
+            )
+            return 1
         snapshot = record_seq_snapshot(data, args.seq)
         save_schedule(state_path, data)
     print(json.dumps(snapshot, indent=2))

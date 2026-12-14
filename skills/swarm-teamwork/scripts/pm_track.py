@@ -43,6 +43,7 @@ from pm_track_lib import (  # noqa: E402
     cmd_add_raid,
     cmd_add_task,
     cmd_add_worker,
+    cmd_check_quota,
     cmd_close_milestone,
     cmd_close_raid,
     cmd_complete_task,
@@ -51,6 +52,7 @@ from pm_track_lib import (  # noqa: E402
     cmd_init,
     cmd_kill_worker,
     cmd_model_stats,
+    cmd_prepare_isolated_review,
     cmd_record_signoff,
     cmd_render,
     cmd_run_verify,
@@ -63,6 +65,7 @@ from pm_track_lib import (  # noqa: E402
     cmd_validate,
     cmd_vendor_cooldown,
     compute_cpm,
+    compute_dag_ancestors,
     compute_model_stats,
     compute_pert,
     detect_cycles_kahn,
@@ -71,6 +74,10 @@ from pm_track_lib import (  # noqa: E402
     escape_mermaid_label,
     file_lock,
     format_md_code,
+    get_guards_path,
+    infer_model_vendor,
+    is_cooldown_active,
+    is_glob_pattern,
     is_milestone_closed,
     is_milestone_dropped,
     is_safe_repo_relpath,
@@ -79,15 +86,21 @@ from pm_track_lib import (  # noqa: E402
     is_unsafe_root_dir,
     is_valid_worker_name,
     list_linked_worktrees,
+    load_local_catalog_models,
     load_schedule,
     mermaid_node_id,
     normalize_path,
+    parse_cooldown_expiry,
     parse_csv_list,
+    path_matches_scope,
     record_seq_snapshot,
     render_progress_markdown,
     resolve_worker_model,
+    run_git_cmd,
     sanitize_filename_part,
     save_schedule,
+    scopes_overlap,
+    sync_runtime_guards,
     utc_now,
     validate_schedule,
 )
@@ -127,6 +140,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_INTEGRITY_MODES,
         default="development",
         help="Verification strictness mode (default: development).",
+    )
+    p_init.add_argument(
+        "--ssh-host",
+        default=None,
+        help="Optional default SSH host for remote git verification and gc checks.",
+    )
+    p_init.add_argument(
+        "--repo-dir",
+        default=None,
+        help="Optional default repository directory for git verification and gc checks.",
     )
     p_init.set_defaults(handler=cmd_init)
 
@@ -173,7 +196,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_task.add_argument("--milestone", required=True, help="Milestone ID.")
     p_task.add_argument("--title", required=True, help="Task title.")
     p_task.add_argument("--owner-worker", required=True, help="Owning worker name.")
-    p_task.add_argument("--files", default="", help="Comma-separated relative file paths.")
+    p_task.add_argument(
+        "--files",
+        default="",
+        help="Comma-separated relative file paths, directory prefixes, or glob patterns.",
+    )
     p_task.add_argument("--deps", default="", help="Comma-separated dependency task IDs.")
     p_task.add_argument("--optimistic", type=float, default=1.0, help="PERT optimistic duration (O).")
     p_task.add_argument("--likely", type=float, default=2.0, help="PERT most likely duration (M).")
@@ -186,7 +213,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_utask.add_argument("--title", default=None, help="New task title.")
     p_utask.add_argument("--milestone", default=None, help="New milestone ID.")
     p_utask.add_argument("--owner-worker", default=None, help="New owning worker name.")
-    p_utask.add_argument("--files", default=None, help="Comma-separated relative file paths (replaces existing list).")
+    p_utask.add_argument(
+        "--files",
+        default=None,
+        help="Comma-separated relative file paths, directory prefixes, or glob patterns (replaces existing list).",
+    )
     p_utask.add_argument("--deps", default=None, help="Comma-separated dependency task IDs (replaces existing list).")
     p_utask.add_argument("--optimistic", type=float, default=None, help="New PERT optimistic duration (O).")
     p_utask.add_argument("--likely", type=float, default=None, help="New PERT most likely duration (M).")
@@ -241,11 +272,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Reason for reopening a done task (required with --reopen).",
     )
+    p_status.add_argument(
+        "--cascade",
+        action="store_true",
+        help="When reopening a done task, also reset transitive done downstream tasks to todo.",
+    )
     p_status.set_defaults(handler=cmd_set_task_status)
 
-    p_verify = sub.add_parser("run-verify", parents=[file_parent], help="Run a verification command and capture SHA-256 log.")
+    p_verify = sub.add_parser("run-verify", parents=[file_parent], help="Run or record verification evidence with SHA-256 log.")
     p_verify.add_argument("--task", required=True, help="Task ID.")
-    p_verify.add_argument("--cmd", required=True, help="Shell command to execute.")
+    p_verify.add_argument("--cmd", default=None, help="Optional shell command to execute (or label when used with --verify-log).")
+    p_verify.add_argument("--verify-log", default=None, help="Optional path to an existing non-empty verification log file to hash and record.")
     p_verify.add_argument("--log-dir", default="logs", help="Directory to store verification logs (default: logs).")
     p_verify.add_argument("--cwd", default=None, help="Optional working directory for command execution.")
     p_verify.add_argument("--label", default="check", help="Check label used in log filename (default: check).")
@@ -263,6 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--repo-dir", default=None, help="Optional git repository directory for --check-files.")
     p_verify.add_argument("--base", default=None, help="Optional git base ref for --check-files diff.")
     p_verify.add_argument("--patch", default=None, help="Optional patch file to inspect for --check-files.")
+    p_verify.add_argument("--ssh-host", default=None, help="Optional SSH host for remote git --check-files.")
     p_verify.set_defaults(handler=cmd_run_verify)
 
     p_sign = sub.add_parser("record-signoff", parents=[file_parent], help="Record independent verifier sign-off.")
@@ -296,16 +334,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_comp.add_argument("--seq", type=int, default=None, help="Optional board sequence number to update burnup history.")
     p_comp.add_argument("--render-out", default=None, help="Optional output path to render PROGRESS.md atomically.")
+    p_comp.add_argument("--verify-log", default=None, help="Optional path to an existing verification log file to record atomically.")
+    p_comp.add_argument("--verify-cmd", default=None, help="Optional command label recorded with --verify-log.")
+    p_comp.add_argument(
+        "--check-files",
+        action="store_true",
+        help="Verify modified files stay within task file ownership via git before completing.",
+    )
+    p_comp.add_argument("--repo-dir", default=None, help="Optional git repository directory for --check-files.")
+    p_comp.add_argument("--base", default=None, help="Optional git base ref for --check-files diff.")
+    p_comp.add_argument("--patch", default=None, help="Optional patch file to inspect for --check-files.")
+    p_comp.add_argument("--ssh-host", default=None, help="Optional SSH host for remote git --check-files.")
     p_comp.set_defaults(handler=cmd_complete_task)
 
     p_worker = sub.add_parser("add-worker", parents=[file_parent], help="Register a swarm worker.")
     p_worker.add_argument("--name", required=True, help="Worker name (<=24 chars, lowercase).")
-    p_worker.add_argument("--parent", required=True, help="Parent name ('coordinator' for tier 1, or active tier-1 parent).")
+    p_worker.add_argument("--parent", required=True, help="Parent name ('coordinator' for tier 1, or active parent at tier - 1).")
     p_worker.add_argument("--tier", type=int, choices=(1, 2, 3), required=True, help="Hierarchy tier (1, 2, or 3).")
     p_worker.add_argument("--role", required=True, help="Worker role description.")
     p_worker.add_argument("--model", required=True, help="Assigned model name.")
     p_worker.add_argument("--workspace", choices=VALID_WORKSPACES, required=True, help="Workspace mode.")
     p_worker.add_argument("--milestone", default=None, help="Optional milestone ID this worker is assigned to.")
+    p_worker.add_argument("--force", action="store_true", help="Override active vendor cooldown check.")
+    p_worker.add_argument("--conversation-id", default=None, help="Optional worker conversation ID.")
+    p_worker.add_argument("--isolated-review", action="store_true", help="Register worker as an isolated review session.")
+    p_worker.add_argument("--allow-read", default="", help="Comma-separated paths readable by an isolated review worker.")
+    p_worker.add_argument("--allow-write", default="", help="Comma-separated paths writable by an isolated review worker.")
     p_worker.set_defaults(handler=cmd_add_worker)
 
     p_kill = sub.add_parser("kill-worker", parents=[file_parent], help="Mark a worker killed with orphan guard.")
@@ -317,6 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_switch.add_argument("--name", required=True, help="Worker name.")
     p_switch.add_argument("--model", required=True, help="New assigned model name.")
     p_switch.add_argument("--reason", required=True, help="Reason for switching model.")
+    p_switch.add_argument("--force", action="store_true", help="Override active vendor cooldown check.")
     p_switch.set_defaults(handler=cmd_switch_model)
 
     p_cd = sub.add_parser("vendor-cooldown", parents=[file_parent], help="Set or clear a vendor quota cooldown.")
@@ -357,13 +412,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument(
         "--archive-closed-milestones",
         action="store_true",
-        help="Archive logs, stage reports, and snapshots for closed, completed, or dropped milestones into archive/<milestone>/.",
+        help="Archive logs and log subdirectories, stage reports, snapshots, wave reviews and briefs, and tagged DECISIONS.md/CONTRACTS.md sections for closed or dropped milestones into archive/<milestone>/.",
     )
     p_gc.add_argument("--seq", type=int, default=None, help="Optional board sequence number to update burnup history.")
     p_gc.add_argument(
         "--repo-dir",
         default=None,
         help="Optional git repository path to prune stale git worktrees (unless --dry-run is set) and check for leftover linked worktrees.",
+    )
+    p_gc.add_argument(
+        "--ssh-host",
+        default=None,
+        help="Optional SSH host for remote git worktree pruning and listing.",
     )
     p_gc.set_defaults(handler=cmd_gc)
 
@@ -380,6 +440,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output format (default: json).",
     )
     p_ms_stats.set_defaults(handler=cmd_model_stats)
+
+    p_quota = sub.add_parser(
+        "check-quota",
+        parents=[file_parent],
+        help="Inspect model quotas by vendor, update cooldowns, and compute pause window.",
+    )
+    p_quota.add_argument("--models-json", required=True, help="JSON string or file path with swarm models and quotas.")
+    p_quota.add_argument(
+        "--min-pct",
+        type=float,
+        default=5.0,
+        help="Threshold remaining percentage at or below which a vendor enters cooldown (default: 5.0).",
+    )
+    p_quota.add_argument("--catalog", default=None, help="Optional path to model-catalog.json for vendor mapping.")
+    p_quota.add_argument(
+        "--clear-recovered",
+        action="store_true",
+        help="Remove expired vendor cooldown entries.",
+    )
+    p_quota.set_defaults(handler=cmd_check_quota)
+
+    p_iso = sub.add_parser(
+        "prepare-isolated-review",
+        parents=[file_parent],
+        help="Copy anonymized deliverable artifacts for an isolated review worker and register session rules.",
+    )
+    p_iso.add_argument("--task", required=True, help="Task ID.")
+    p_iso.add_argument("--artifact-dir", required=True, help="Artifact root directory.")
+    p_iso.add_argument("--sources", required=True, help="Comma-separated deliverable file paths to copy and anonymize.")
+    p_iso.add_argument("--worker", default=None, help="Optional worker name to register as an isolated review session.")
+    p_iso.add_argument("--conversation-id", default=None, help="Optional conversation ID for isolated review session.")
+    p_iso.add_argument("--extra-allow-read", default="", help="Optional comma-separated extra readable paths.")
+    p_iso.set_defaults(handler=cmd_prepare_isolated_review)
 
     return parser
 
