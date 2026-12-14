@@ -89,22 +89,54 @@ def find_unconfirmed_user_check_milestones(
     )
 
 
+def has_unconfirmed_user_check(data: dict[str, Any]) -> bool:
+    """Return True if any non-dropped milestone has needs_user_check=True and intent_confirmed=False."""
+    milestones = data.get("milestones", {})
+    if not isinstance(milestones, dict):
+        return False
+    return any(
+        isinstance(ms, dict)
+        and not is_milestone_dropped(ms)
+        and ms.get("needs_user_check") is True
+        and not ms.get("intent_confirmed")
+        for ms in milestones.values()
+    )
+
+
+def snapshot_active_must_baseline(data: dict[str, Any]) -> dict[str, str]:
+    """Return sorted mapping of active 'must' requirement IDs to their titles."""
+    reqs = data.get("requirements", {})
+    if not isinstance(reqs, dict):
+        return {}
+    return {
+        rid: str(r.get("title", ""))
+        for rid, r in sorted(reqs.items())
+        if isinstance(r, dict) and r.get("status") == "active" and r.get("kind") == "must"
+    }
+
+
 def default_request_anchor() -> dict[str, Any]:
     return {
-        "locked": False, "core_goal": "", "request_file": None,
-        "request_sha256": None, "locked_at": None, "updated_at": None,
+        "locked": False, "provisional": False, "core_goal": "",
+        "request_file": None, "request_sha256": None,
+        "baseline_must": {}, "cumulative_rework_load": 0, "peak_done_load": 0,
+        "locked_at": None, "updated_at": None,
     }
 
 
 def write_anchor_mirror(state_path: Path, anchor: dict[str, Any]) -> Path:
     """Atomically write the locked request anchor mirror under <guards_dir>/anchors/."""
     mirror_path = get_anchor_mirror_path(state_path)
+    raw_bm = anchor.get("baseline_must")
+    baseline_must = dict(raw_bm) if isinstance(raw_bm, dict) else {}
     payload = {
         "schema_version": SCHEMA_VERSION,
         "schedule_path": state_path.resolve().as_posix(),
+        "provisional": bool(anchor.get("provisional", False)),
         "core_goal": str(anchor.get("core_goal") or "").strip(),
         "request_file": anchor.get("request_file"),
         "request_sha256": anchor.get("request_sha256"),
+        "baseline_must": baseline_must,
         "updated_at": anchor.get("updated_at") or utc_now(),
     }
     atomic_write_text(mirror_path, json.dumps(payload, indent=2) + "\n")
@@ -205,9 +237,13 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                 if not req_path.is_file():
                     return _err(f"Request file not found: {raw_req_file}")
                 req_file_posix, req_sha = req_path.resolve().as_posix(), compute_file_sha256(req_path)
+            provisional = has_unconfirmed_user_check(data)
+            baseline_must = {} if provisional else snapshot_active_must_baseline(data)
             data["request_anchor"] = {
-                "locked": True, "core_goal": goal, "request_file": req_file_posix,
-                "request_sha256": req_sha, "locked_at": now, "updated_at": now,
+                "locked": True, "provisional": provisional, "core_goal": goal,
+                "request_file": req_file_posix, "request_sha256": req_sha,
+                "baseline_must": baseline_must, "cumulative_rework_load": 0,
+                "peak_done_load": 0, "locked_at": now, "updated_at": now,
             }
             append_replan_log(
                 data, "lock-request", "request_anchor", f"locked core goal: {goal}",
@@ -215,7 +251,43 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             )
             save_schedule(state_path, data)
             write_anchor_mirror(state_path, data["request_anchor"])
-            print(f"Locked request anchor: '{goal}'.")
+            suffix = " (provisional pending user-check)" if provisional else ""
+            print(f"Locked request anchor{suffix}: '{goal}'.")
+            return 0
+
+        if bool(anchor.get("provisional", False)):
+            if not reason:
+                return _err(
+                    "Provisional request anchor is locked. Pass a non-empty --reason to revise "
+                    "the core goal or refresh the request hash."
+                )
+            if raw_req_file and str(raw_req_file).strip():
+                req_path = Path(str(raw_req_file).strip())
+                if not req_path.is_file():
+                    return _err(f"Request file not found: {raw_req_file}")
+                anchor["request_file"] = req_path.resolve().as_posix()
+                anchor["request_sha256"] = compute_file_sha256(req_path)
+            elif refresh_hash:
+                target_raw = str(anchor.get("request_file") or "").strip()
+                if not target_raw:
+                    return _err("No request file path configured. Pass --request-file <path>.")
+                req_path = Path(target_raw)
+                if not req_path.is_file():
+                    return _err(f"Request file not found: {target_raw}")
+                anchor["request_file"] = req_path.resolve().as_posix()
+                anchor["request_sha256"] = compute_file_sha256(req_path)
+            anchor["core_goal"] = goal
+            anchor["updated_at"] = now
+            finalized = not has_unconfirmed_user_check(data)
+            if finalized:
+                anchor["provisional"] = False
+                anchor["baseline_must"] = snapshot_active_must_baseline(data)
+            detail = f"provisional core goal -> {goal}" + ("; finalized" if finalized else "")
+            append_replan_log(data, "revise-provisional-goal", "request_anchor", detail, reason)
+            save_schedule(state_path, data)
+            write_anchor_mirror(state_path, anchor)
+            state_label = "finalized" if finalized else "updated provisional"
+            print(f"Request anchor {state_label}: '{goal}'.")
             return 0
 
         existing_goal = str(anchor.get("core_goal") or "").strip()
@@ -295,10 +367,18 @@ def cmd_add_req(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
-def compute_req_change_cost(data: dict[str, Any], req_id: str) -> dict[str, Any]:
+def compute_req_change_cost(
+    data: dict[str, Any],
+    req_id: str,
+    new_kind: str | None = None,
+    new_status: str | None = None,
+    title_changed: bool = False,
+) -> dict[str, Any]:
     """Compute affected tasks, closed milestones, rework load, and cost tier for a requirement."""
     tasks: dict[str, Any] = data.get("tasks", {})
     milestones: dict[str, Any] = data.get("milestones", {})
+    reqs: dict[str, Any] = data.get("requirements", {}) if isinstance(data.get("requirements"), dict) else {}
+    anchor: dict[str, Any] = data.get("request_anchor", {}) if isinstance(data.get("request_anchor"), dict) else {}
 
     direct_set: set[str] = set()
     dependents: dict[str, list[str]] = {}
@@ -336,6 +416,8 @@ def compute_req_change_cost(data: dict[str, Any], req_id: str) -> dict[str, Any]
 
     rework_load = sum(_weight(tasks[tid]) for tid in affected_done_or_review)
     total_done_load = sum(_weight(t) for t in tasks.values() if isinstance(t, dict) and t.get("status") == "done")
+    peak_done_load = max(int(anchor.get("peak_done_load", 0)), total_done_load)
+    cumulative_rework_load = int(anchor.get("cumulative_rework_load", 0))
 
     if len(affected_done_or_review) == 0 and len(affected_closed_milestones) == 0:
         cost_tier = "low"
@@ -344,11 +426,50 @@ def compute_req_change_cost(data: dict[str, Any], req_id: str) -> dict[str, Any]
     else:
         cost_tier = "medium"
 
+    baseline_must_total = 0
+    baseline_must_remaining = 0
+    if bool(anchor.get("locked", False)) and not bool(anchor.get("provisional", False)):
+        req_rec = reqs.get(req_id) if isinstance(reqs.get(req_id), dict) else {}
+        old_kind = str(req_rec.get("kind") or "must")
+        old_status = str(req_rec.get("status") or "active")
+        eff_kind = str(new_kind) if new_kind is not None else old_kind
+        eff_status = str(new_status) if new_status is not None else old_status
+
+        baseline_must = anchor.get("baseline_must") if isinstance(anchor.get("baseline_must"), dict) else {}
+        baseline_must_total = len(baseline_must)
+        for bid in baseline_must:
+            if bid == req_id:
+                b_status, b_kind = eff_status, eff_kind
+            else:
+                brec = reqs.get(bid)
+                b_status = str(brec.get("status") or "") if isinstance(brec, dict) else ""
+                b_kind = str(brec.get("kind") or "") if isinstance(brec, dict) else ""
+            if b_status == "active" and b_kind == "must":
+                baseline_must_remaining += 1
+        baseline_eroded_ratio = (
+            (baseline_must_total - baseline_must_remaining) / baseline_must_total
+            if baseline_must_total > 0
+            else 0.0
+        )
+        if (
+            baseline_must_total > 0
+            and baseline_eroded_ratio >= 0.5
+            and req_id in baseline_must
+            and (eff_kind != old_kind or eff_status != old_status or title_changed)
+        ) or (
+            peak_done_load >= 4
+            and (cumulative_rework_load + rework_load) > 0.5 * peak_done_load
+            and rework_load > 0
+        ):
+            cost_tier = "high"
+
     return {
         "req_id": req_id, "cost_tier": cost_tier, "direct_tasks": sorted(direct_set),
         "impacted_tasks": sorted(impacted_set), "affected_done_or_review": affected_done_or_review,
         "affected_in_progress": affected_in_progress, "affected_closed_milestones": affected_closed_milestones,
         "rework_load": rework_load, "total_done_load": total_done_load,
+        "baseline_must_total": baseline_must_total, "baseline_must_remaining": baseline_must_remaining,
+        "cumulative_rework_load": cumulative_rework_load, "peak_done_load": peak_done_load,
     }
 
 
@@ -395,10 +516,29 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
             if sid not in sources:
                 return _err(f"Source '{sid}' does not exist.")
 
-        cost = compute_req_change_cost(data, req_id)
+        new_title = str(args.title).strip() if args.title is not None else str(req.get("title", ""))
+        title_changed = args.title is not None and new_title != str(req.get("title", ""))
+        new_kind = str(args.kind) if args.kind is not None else str(req.get("kind", "must"))
+        new_status = str(args.status) if args.status is not None else str(req.get("status", "active"))
+
+        cost = compute_req_change_cost(
+            data, req_id, new_kind=new_kind, new_status=new_status, title_changed=title_changed
+        )
         if dry_run:
             print(json.dumps(cost, indent=2))
             return 0
+
+        anchor = data.setdefault("request_anchor", default_request_anchor())
+        if (
+            bool(anchor.get("locked", False))
+            and not bool(anchor.get("provisional", False))
+            and cost["baseline_must_total"] > 0
+            and cost["baseline_must_remaining"] == 0
+        ):
+            return _err(
+                "Cannot drop or demote all baseline 'must' requirements locked with the project anchor. "
+                "Open a new project artifact directory if the project direction changed."
+            )
 
         cost_tier = cost["cost_tier"]
         if cost_tier == "medium" and confirm_cost not in ("medium", "high"):
@@ -417,11 +557,6 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
                 "Recommend finishing current scope or opening a new project directory instead, "
                 "or re-run with --confirm-cost high after explicit user approval."
             )
-
-        new_title = str(args.title).strip() if args.title is not None else str(req.get("title", ""))
-        title_changed = args.title is not None and new_title != str(req.get("title", ""))
-        new_kind = str(args.kind) if args.kind is not None else str(req.get("kind", "must"))
-        new_status = str(args.status) if args.status is not None else str(req.get("status", "active"))
 
         affected_done_or_review: list[str] = cost["affected_done_or_review"]
         if cost_tier in ("medium", "high") and affected_done_or_review:
@@ -470,7 +605,7 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
                 ms_obj["reopened_at"], ms_obj["reopened_reason"] = now, reason
                 reopened_milestones.append(mid_reset)
 
-        if (new_kind == "wont" or new_status == "dropped") and (reopen_affected or keep_done):
+        if (new_kind == "wont" or new_status == "dropped") and (reopen_affected or keep_done or not affected_done_or_review):
             for task_obj in tasks.values():
                 if not isinstance(task_obj, dict) or is_task_inactive(task_obj):
                     continue
@@ -498,11 +633,15 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
         if reopened_milestones:
             changes.append(f"reopened milestones: {', '.join(reopened_milestones)}")
 
+        anchor["peak_done_load"] = max(int(anchor.get("peak_done_load", 0)), int(cost["total_done_load"]))
+        if reopen_affected and int(cost["rework_load"]) > 0:
+            anchor["cumulative_rework_load"] = int(anchor.get("cumulative_rework_load", 0)) + int(cost["rework_load"])
+
         detail = "; ".join(changes)
         append_replan_log(data, "update-req", req_id, detail, reason)
         save_schedule(state_path, data)
-        if raw_req_file and str(raw_req_file).strip() and bool(data.get("request_anchor", {}).get("locked", False)):
-            write_anchor_mirror(state_path, data["request_anchor"])
+        if bool(anchor.get("locked", False)):
+            write_anchor_mirror(state_path, anchor)
         sync_runtime_guards(state_path, data)
     print(f"Updated requirement '{req_id}' ({detail}).")
     return 0
@@ -516,6 +655,13 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
     if not note:
         return _err("--note must be non-empty.")
     raw_req_file = getattr(args, "request_file", None)
+    raw_goal = getattr(args, "goal", None)
+    new_goal = ""
+    if raw_goal is not None:
+        new_goal = str(raw_goal).strip()
+        if not new_goal:
+            return _err("--goal must be non-empty when provided.")
+    reason = str(getattr(args, "reason", None) or "").strip()
 
     with file_lock(state_path):
         data = load_schedule(state_path)
@@ -526,15 +672,42 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
         if ms.get("needs_user_check") is not True:
             return _err(f"Milestone '{mid}' is not marked with --user-check and does not require intent confirmation.")
         now = utc_now()
+        anchor = data.setdefault("request_anchor", default_request_anchor())
+        is_locked = bool(anchor.get("locked", False))
+        is_prov = bool(anchor.get("provisional", False))
+        if new_goal:
+            existing_goal = str(anchor.get("core_goal") or "").strip()
+            if is_locked and not is_prov and new_goal != existing_goal:
+                return _err(
+                    "Core one-sentence goal is already permanently locked and cannot be changed in this project. "
+                    "Close this project and start a new project directory if the core goal itself changed."
+                )
+            if not is_locked or is_prov:
+                anchor["core_goal"] = new_goal
+                anchor["updated_at"] = now
         file_err = _refresh_request_anchor_file(data, raw_req_file, now)
         if file_err is not None:
             return _err(file_err)
         ms["intent_confirmed"], ms["intent_confirmed_at"], ms["intent_note"] = True, now, note
-        append_replan_log(data, "confirm-intent", mid, "intent_confirmed=True", note)
+        detail = "intent_confirmed=True" + (f"; core_goal -> {new_goal}" if new_goal else "")
+        append_replan_log(data, "confirm-intent", mid, detail, reason or note)
+
+        promoted = False
+        if is_locked and is_prov and not has_unconfirmed_user_check(data):
+            anchor["provisional"] = False
+            anchor["baseline_must"] = snapshot_active_must_baseline(data)
+            anchor["updated_at"] = now
+            promoted = True
+            append_replan_log(
+                data, "finalize-request-anchor", "request_anchor",
+                f"provisional -> False; baseline_must={len(anchor['baseline_must'])}",
+                reason or note,
+            )
         save_schedule(state_path, data)
-        if raw_req_file and str(raw_req_file).strip() and bool(data.get("request_anchor", {}).get("locked", False)):
-            write_anchor_mirror(state_path, data["request_anchor"])
-    print(f"Confirmed user intent for milestone '{mid}'.")
+        if is_locked and (promoted or bool(new_goal) or (raw_req_file and str(raw_req_file).strip())):
+            write_anchor_mirror(state_path, anchor)
+    suffix = " (request anchor finalized)" if promoted else ""
+    print(f"Confirmed user intent for milestone '{mid}'{suffix}.")
     return 0
 
 

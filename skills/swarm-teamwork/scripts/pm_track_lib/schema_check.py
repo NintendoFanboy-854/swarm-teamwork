@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 from .storage import (
@@ -17,6 +20,9 @@ from .storage import (
     VALID_DIMENSION_TIERS,
     VALID_RECALL_TIERS,
     VALID_SOURCE_TIERS,
+    atomic_write_text,
+    get_guards_path,
+    utc_now,
 )
 
 REQUIRED_SCHEDULE_V2_KEYS = (
@@ -473,9 +479,55 @@ def _run_hook_probe(
     return result
 
 
+_VERIFY_HOOKS_CACHE_TTL_SEC = 86400.0
+
+
+def _sha256_if_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_verify_hooks_fingerprint(hooks_file: Path) -> str:
+    """Compute a SHA-256 environment and file fingerprint for verify-hooks caching."""
+    root = hooks_file.parent
+    py_bins: dict[str, Any] = {}
+    for cand in ("python", "python3", "py"):
+        located = shutil.which(cand)
+        if not located:
+            py_bins[cand] = None
+            continue
+        try:
+            resolved = Path(located).resolve()
+            st = resolved.stat()
+            py_bins[cand] = {
+                "resolved": resolved.as_posix(),
+                "mtime_ns": st.st_mtime_ns,
+                "size": st.st_size,
+            }
+        except OSError:
+            py_bins[cand] = {"resolved": located}
+    payload = {
+        "hooks_sha256": _sha256_if_file(hooks_file),
+        "swarm_guard_sha256": _sha256_if_file(root / "skills" / "swarm-teamwork" / "scripts" / "swarm_guard.py"),
+        "storage_sha256": _sha256_if_file(root / "skills" / "swarm-teamwork" / "scripts" / "pm_track_lib" / "storage.py"),
+        "platform": sys.platform,
+        "path": os.environ.get("PATH", ""),
+        "conda_prefix": os.environ.get("CONDA_PREFIX", ""),
+        "python_bins": py_bins,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
     """Verify hooks.json matcher and PreToolUse command against four isolated probe payloads."""
     del state_path
+    use_cache = bool(getattr(args, "use_cache", False))
     raw_plugin_dir = getattr(args, "plugin_dir", None)
     if raw_plugin_dir and str(raw_plugin_dir).strip():
         hooks_file = (Path(str(raw_plugin_dir).strip()) / "hooks.json").resolve()
@@ -495,6 +547,37 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
             )
         )
         return 1
+
+    guards_dir = get_guards_path().parent
+    cache_path = guards_dir / "verify-hooks-cache.json"
+    fp = _compute_verify_hooks_fingerprint(hooks_file)
+    if use_cache and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cached = None
+        if isinstance(cached, dict) and cached.get("fingerprint") == fp and cached.get("passed") is True:
+            checked_epoch = cached.get("checked_epoch")
+            err_log_live = guards_dir / "hook-errors.log"
+            live_errors_empty = (not err_log_live.exists()) or (err_log_live.stat().st_size == 0)
+            if (
+                live_errors_empty
+                and isinstance(checked_epoch, (int, float))
+                and not isinstance(checked_epoch, bool)
+                and 0.0 <= (time.time() - float(checked_epoch)) < _VERIFY_HOOKS_CACHE_TTL_SEC
+            ):
+                print(
+                    json.dumps(
+                        {
+                            "passed": True,
+                            "cached": True,
+                            "hooks_file": hooks_file.as_posix(),
+                            "fingerprint": fp[:16],
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
 
     try:
         raw_hooks = json.loads(hooks_file.read_text(encoding="utf-8"))
@@ -693,9 +776,23 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
         errors_empty = (not err_log.exists()) or (err_log.stat().st_size == 0)
 
     all_passed = matcher_ok and errors_empty and all(p["passed"] for p in probes)
+    if all_passed and errors_empty:
+        cache_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "fingerprint": fp,
+            "passed": True,
+            "checked_at": utc_now(),
+            "checked_epoch": time.time(),
+        }
+        try:
+            atomic_write_text(cache_path, json.dumps(cache_payload, indent=2) + "\n")
+        except OSError:
+            pass
     report: dict[str, Any] = {
         "passed": all_passed,
+        "cached": False,
         "hooks_file": hooks_file.as_posix(),
+        "fingerprint": fp[:16],
         "matcher_ok": matcher_ok,
         "hook_errors_empty": errors_empty,
         "probes": probes,

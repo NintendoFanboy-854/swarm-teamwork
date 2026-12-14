@@ -586,9 +586,16 @@ def check_anchor_mirror(data: dict[str, Any], state_path: Path | None) -> list[s
         return [f"{prefix} (anchor is not locked)."]
     if str(anchor.get("core_goal") or "").strip() != str(mirror.get("core_goal") or "").strip():
         return [f"{prefix} (core_goal mismatch)."]
+    if bool(anchor.get("provisional", False)) != bool(mirror.get("provisional", False)):
+        return [f"{prefix} (provisional flag mismatch)."]
     exp_sha = str(mirror.get("request_sha256") or "").strip()
     if exp_sha and str(anchor.get("request_sha256") or "").strip() != exp_sha:
         return [f"{prefix} (request_sha256 mismatch)."]
+    if "baseline_must" in mirror:
+        a_bm = anchor.get("baseline_must") if isinstance(anchor.get("baseline_must"), dict) else {}
+        m_bm = mirror.get("baseline_must") if isinstance(mirror.get("baseline_must"), dict) else {}
+        if a_bm != m_bm:
+            return [f"{prefix} (baseline_must mismatch)."]
     return []
 
 
@@ -942,31 +949,24 @@ def validate_schedule(
 
     if check_completion:
         if not (isinstance(anchor, dict) and anchor.get("locked") is True):
-            errors.append(
-                "[completion] Request anchor is not locked. Run 'lock-request --goal <text>' first."
-            )
+            errors.append("[completion] Request anchor is not locked. Run 'lock-request --goal <text>' first.")
+        elif anchor.get("provisional") is True:
+            errors.append("[completion] Request anchor is still provisional. Confirm all --user-check milestones first.")
         for mid in sorted(milestones):
             ms = milestones[mid]
-            if (
-                isinstance(ms, dict)
-                and not is_milestone_dropped(ms)
-                and ms.get("needs_user_check") is True
-                and not ms.get("intent_confirmed")
-            ):
+            if isinstance(ms, dict) and not is_milestone_dropped(ms) and ms.get("needs_user_check") is True and not ms.get("intent_confirmed"):
                 errors.append(
                     f"[completion] Milestone '{mid}' has unconfirmed --user-check intent. "
                     f"Run 'confirm-intent --milestone {mid} --note <text>' first."
                 )
-        for rid in sorted(requirements):
-            rec = requirements[rid]
-            if (
-                isinstance(rec, dict)
-                and rec.get("status") == "active"
-                and rec.get("kind") == "must"
-                and not req_done_links.get(rid)
-            ):
-                errors.append(
-                    f"[completion] Active 'must' requirement '{rid}' has no done task."
-                )
+        active_must_ids = [
+            rid for rid in sorted(requirements)
+            if isinstance(requirements[rid], dict) and requirements[rid].get("status") == "active" and requirements[rid].get("kind") == "must"
+        ]
+        if not active_must_ids:
+            errors.append("[completion] At least one active 'must' requirement must be registered and completed.")
+        for rid in active_must_ids:
+            if not req_done_links.get(rid):
+                errors.append(f"[completion] Active 'must' requirement '{rid}' has no done task.")
 
     return errors

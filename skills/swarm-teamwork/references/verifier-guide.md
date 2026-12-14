@@ -5,7 +5,7 @@ Read this guide for `verifier`, `critic`, `challenger`, `sec-auditor`, `final-au
 ## 1. Independence and Hook Enforcement
 
 - Never edit author files, target repo code, or protected docs (`schedule.json`, `PROGRESS.md`, `CONTRACTS.md`, `CODEBASE_MAP.md`, `DECISIONS.md`, `PLAN.md`, `REQUEST.md`, `HANDOFF.md`), never approve your own work, and never spawn child workers.
-- `swarm_guard.py` enforces leaf verifier boundaries via `PreToolUse` hooks. It blocks `invoke_subagent`, `define_subagent`, `manage_subagents`, `run_workflow`, `swarm` (`add`, `kill`, `model`, `title`), mutating `pm_track.py` shell calls, `<guards_dir>` (`runtime-guards.json`, `anchors/`, `hook-errors.log`) access, reads in `archive/`, writes to `REQUEST.md`, and writes outside `<artifact_dir>/{reviews,logs,tmp/<your-worker-name>}/`.
+- `swarm_guard.py` enforces leaf verifier boundaries via `PreToolUse` hooks scoped to the matching conversation and project schedule. It blocks `invoke_subagent`, `define_subagent`, `manage_subagents`, `run_workflow`, `swarm` (`add`, `kill`, `model`, `title`), mutating `pm_track.py` shell calls, `<guards_dir>` (`runtime-guards.json`, `anchors/`, `hook-errors.log`) access, reads in `archive/`, writes to `REQUEST.md`, and writes outside `<artifact_dir>/{reviews,logs,tmp/<your-worker-name>}/`.
 - Cite commands, exit codes, and log paths, run numeric checks in code, write `"cannot be confirmed"` when unverified, and use zero exclamation marks.
 
 ## 2. Independent Verification, Sources, Code Checks, and Bugfixes
@@ -50,12 +50,13 @@ Checks: verify exit 1
 
 ## 4. Final Auditor Only (Block C Convergence Audit)
 
-Follow this section ONLY as `final-auditor` spawned directly under `coordinator` (`workspace: "inherit"`, never `fork`):
+Follow this section ONLY as `final-auditor` spawned directly under `coordinator` (`workspace: "inherit"`, never `fork`). In **Lightweight Single Wave Mode** (`--depth 1`, `1` milestone, `<= 2` active tasks, and not packaging a plugin, compiler, or developer tool), verification finishes through the independent leaf `verifier` (Sections 1 to 3, checking both code or tests and `REQUEST.md`) plus `validate --check-completion` without spawning a second `final-auditor`.
 
 1. **Integrated verification and completion check:** Run build, unit, integration, metric baseline, `check-code`, and `pm_track.py validate --check-completion` on the integrated workspace against `REQUEST.md`, contracts, integrity mode, and security checks. Reject external API, protocol, or numerical claims backed only by unverified Tier 3 links.
-2. **Clean tree audit:** Run `git status --short`; flag untracked files, leftover patches, debug scripts, `__pycache__`, or `.orig`/`.rej` files.
-3. **Isolated packaging test (tools, compilers, linters, harnesses, plugins):** Copy the deliverable into a temporary folder outside the repo, verify realistic runs and packaging checks (manifest schema, valid links, zero personal leaks, zero missing dependencies), save logs under `<artifact_dir>/logs/`, and delete staging.
-4. **Result and reopening Block B:** Post `@coordinator [done]` with commands, exit codes, log paths, and one result: **PASS**, **Localized defects** (file, line, repro for Block C), or **Structural flaws** (recommend a Block B wave).
+2. **Semantic drift check:** Compare current `REQUEST.md` and the delivered code against the original locked `core_goal` and `baseline_must` requirement titles stored in `schedule.json["request_anchor"]`. Flag any silent reinterpretation, dropped baseline behavior, or unmet `baseline_must` item.
+3. **Clean tree audit:** Run `git status --short`; flag untracked files, leftover patches, debug scripts, `__pycache__`, or `.orig`/`.rej` files.
+4. **Isolated packaging test (tools, compilers, linters, harnesses, plugins):** Copy the deliverable into a temporary folder outside the repo, verify realistic runs and packaging checks (manifest schema, valid links, zero personal leaks, zero missing dependencies), save logs under `<artifact_dir>/logs/`, and delete staging.
+5. **Result and reopening Block B:** Post `@coordinator [done]` with commands, exit codes, log paths, and one result: **PASS**, **Localized defects** (file, line, repro for Block C), or **Structural flaws** (recommend a Block B wave).
 
 ## 5. Isolated Output Review Only
 

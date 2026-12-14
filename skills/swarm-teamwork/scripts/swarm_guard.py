@@ -50,7 +50,7 @@ _COORDINATOR_ONLY_REQ_TOKENS = {
     "lock-request", "add-req", "update-req", "confirm-intent",
 }
 _MUTATING_PM_TRACK_TOKENS = {
-    "init", "add-milestone", "activate-milestone", "close-milestone",
+    "init", "apply-plan", "add-milestone", "activate-milestone", "close-milestone",
     "drop-milestone", "add-task", "update-task", "cancel-task",
     "set-profile", "set-task-status", "run-verify", "record-review",
     "complete-task", "add-worker", "switch-model", "kill-worker",
@@ -137,27 +137,74 @@ def _is_path_within_allowed(raw_path: str, allowed_roots: list[Any], cwd: str) -
     return candidate is not None and _is_resolved_within_roots(candidate, allowed_roots, cwd)
 
 
-def _entry_priority(
-    sched_key: str, entry: dict[str, Any], cwd: str, artifact_dir: str
-) -> tuple[int, str]:
+def _paths_related(p1: Path | None, p2: Path | None) -> bool:
+    return p1 is not None and p2 is not None and (p1 == p2 or p1.is_relative_to(p2) or p2.is_relative_to(p1))
+
+
+def _collect_entry_repos(entry: dict[str, Any]) -> list[str]:
+    repos = [r] if (r := str(entry.get("repo_dir") or "").strip()) else []
+    wguards = entry.get("worker_guards")
+    if isinstance(wguards, dict):
+        for wdata in wguards.values():
+            if isinstance(wdata, dict) and (wr := str(wdata.get("repo_dir") or "").strip()) and wr not in repos:
+                repos.append(wr)
+    return repos
+
+
+def _entry_priority(sched_key: str, entry: dict[str, Any], cwd: str, artifact_dir: str) -> tuple[int, str]:
     score = 0
     try:
         sched_dir = Path(sched_key).resolve().parent
     except OSError:
         sched_dir = None
-    if sched_dir is not None and artifact_dir:
-        art_p = _resolve_candidate_path(artifact_dir, cwd)
-        if art_p is not None and (art_p == sched_dir or art_p.is_relative_to(sched_dir)):
-            score += 2
-    if sched_dir is not None and cwd:
+    if sched_dir is not None and artifact_dir and _paths_related(_resolve_candidate_path(artifact_dir, cwd), sched_dir):
+        score += 2
+    if cwd:
         cwd_p = _resolve_candidate_path(cwd, "")
-        if cwd_p is not None and (cwd_p == sched_dir or cwd_p.is_relative_to(sched_dir)):
+        if cwd_p is not None and (_paths_related(cwd_p, sched_dir) or _is_resolved_within_roots(cwd_p, _collect_entry_repos(entry), "")):
             score += 1
     return (score, str(entry.get("updated_at") or ""))
 
 
-def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[dict[str, Any]]:
-    """Load schema_version 2 runtime-guards.json entries whose schedule file still exists."""
+def _entry_matches_context(
+    sched_key: str, entry: dict[str, Any], cwd: str, artifact_dir: str, conv_id: str, t_worker: str
+) -> bool:
+    """Return True if a runtime-guards entry applies to the current conversation or path context."""
+    if not cwd and not artifact_dir:
+        return True
+    sessions, wguards = entry.get("isolated_sessions"), entry.get("worker_guards")
+    if conv_id and (
+        (isinstance(sessions, dict) and conv_id in sessions)
+        or (isinstance(wguards, dict) and any(isinstance(w, dict) and str(w.get("conversation_id") or "").strip() == conv_id for w in wguards.values()))
+    ):
+        return True
+    if t_worker and (
+        (isinstance(wguards, dict) and t_worker in wguards)
+        or (isinstance(sessions, dict) and any(isinstance(s, dict) and str(s.get("worker") or "").strip() == t_worker for s in sessions.values()))
+    ):
+        return True
+    try:
+        sched_dir = Path(sched_key).resolve().parent
+    except OSError:
+        sched_dir = None
+    if artifact_dir:
+        art_p = _resolve_candidate_path(artifact_dir, cwd)
+        if _paths_related(art_p, sched_dir) or (
+            art_p is not None and isinstance(wguards, dict) and any(
+                isinstance(w, dict) and _paths_related(art_p, _resolve_candidate_path(str(w.get("artifact_dir") or ""), ""))
+                for w in wguards.values()
+            )
+        ):
+            return True
+    if cwd:
+        cwd_p = _resolve_candidate_path(cwd, "")
+        if _paths_related(cwd_p, sched_dir) or (cwd_p is not None and _is_resolved_within_roots(cwd_p, _collect_entry_repos(entry), "")):
+            return True
+    return False
+
+
+def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[tuple[str, dict[str, Any]]]:
+    """Load schema_version 2 runtime-guards.json (schedule_key, entry) pairs whose schedule exists."""
     guards_path = _get_guards_path_fast()
     try:
         if not guards_path.is_file() or guards_path.stat().st_size <= 2:
@@ -165,15 +212,11 @@ def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[dic
         raw = json.loads(guards_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
-    if not isinstance(raw, dict):
+    ver = raw.get("schema_version") if isinstance(raw, dict) else None
+    schedules = raw.get("schedules") if isinstance(raw, dict) else None
+    if isinstance(ver, bool) or ver != 2 or not isinstance(schedules, dict) or not schedules:
         return []
-    ver = raw.get("schema_version")
-    if isinstance(ver, bool) or ver != 2:
-        return []
-    schedules = raw.get("schedules")
-    if not isinstance(schedules, dict) or not schedules:
-        return []
-    scored: list[tuple[tuple[int, str], dict[str, Any]]] = []
+    scored: list[tuple[tuple[int, str], str, dict[str, Any]]] = []
     for sched_key, entry in schedules.items():
         if not isinstance(entry, dict):
             continue
@@ -183,9 +226,9 @@ def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[dic
                 continue
         except OSError:
             continue
-        scored.append((_entry_priority(key_str, entry, cwd, artifact_dir), entry))
+        scored.append((_entry_priority(key_str, entry, cwd, artifact_dir), key_str, entry))
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [entry for _, entry in scored]
+    return [(k, entry) for _, k, entry in scored]
 
 
 def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
@@ -595,7 +638,8 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
         payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path") or ""
     ).strip()
 
-    guard_entries = _load_valid_guard_entries(cwd, artifact_dir)
+    valid_pairs = _load_valid_guard_entries(cwd, artifact_dir)
+    guard_entries = [entry for _, entry in valid_pairs]
     has_local_sched = _has_local_schedule_file(cwd, artifact_dir)
     if not guard_entries and not has_local_sched:
         return "allow", None
@@ -607,6 +651,11 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
     isolated_session, worker_guard, worker_name = _resolve_worker_context(
         conv_id, transcript_path, cwd, guard_entries
     )
+    scoped_guard_entries = [
+        entry
+        for skey, entry in valid_pairs
+        if _entry_matches_context(skey, entry, cwd, artifact_dir, conv_id, worker_name)
+    ]
     role = str(worker_guard.get("role") or "").strip().lower() if isinstance(worker_guard, dict) else ""
     is_isolated = (
         isolated_session is not None
@@ -617,7 +666,7 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
     is_leaf_author = (not is_isolated) and (role in _LEAF_AUTHOR_ROLES)
     is_leaf_verifier = (not is_isolated) and (role in _LEAF_VERIFIER_ROLES)
     is_unregistered_worker = (
-        bool(guard_entries)
+        bool(scoped_guard_entries)
         and not is_isolated
         and not is_registered_worker
         and bool(worker_name)
@@ -685,6 +734,7 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
     storage = _load_pm_track_storage()
     local_schedules = _load_local_schedules(cwd, artifact_dir) if has_local_sched else []
     all_sources = [*guard_entries, *local_schedules]
+    scoped_entries = [*scoped_guard_entries, *local_schedules]
     now_iso = storage.utc_now()
 
     # Rule 2: Vendor cooldown enforcement on swarm add / model
@@ -707,8 +757,8 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
                                 "deny",
                                 f"Cannot use model '{model_id}' for swarm {action}: vendor '{vendor}' is in active cooldown until {until_desc}.",
                             )
-        # Rule 2b: Block fork and enforce pre-registration on swarm add when active schedule exists
-        if action == "add" and guard_entries:
+        # Rule 2b: Block fork and enforce pre-registration on swarm add for scoped active schedules
+        if action == "add" and scoped_entries:
             if tool_input.get("fork"):
                 return (
                     "deny",
@@ -724,10 +774,15 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
             else:
                 expected_names = [base_name]
             active_workers: set[str] = set()
-            for entry in guard_entries:
+            for entry in scoped_entries:
                 wguards = entry.get("worker_guards")
                 if isinstance(wguards, dict):
                     active_workers.update(str(k) for k in wguards.keys())
+                elif isinstance(entry.get("workers"), dict):
+                    active_workers.update(
+                        str(k) for k, v in entry["workers"].items()
+                        if isinstance(v, dict) and v.get("status") == "active"
+                    )
             for w in expected_names:
                 if not w or w == "monitor":
                     continue
@@ -741,7 +796,7 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
     if tool_name == "post_message":
         text = str(tool_input.get("text") or tool_input.get("message") or "")
         if "[stall]" in text.lower():
-            for src in all_sources:
+            for src in scoped_entries:
                 paused_until = str(src.get("paused_until") or "").strip()
                 if paused_until and paused_until > now_iso:
                     return (

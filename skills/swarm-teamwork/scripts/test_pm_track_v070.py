@@ -834,6 +834,7 @@ class TestPMTrackV070(PMTrackTestBase):
             "cmd_update_req",
             "cmd_confirm_intent",
             "cmd_add_source",
+            "cmd_apply_plan",
             "cmd_cancel_task",
             "cmd_record_review",
             "cmd_add_issue",
@@ -866,8 +867,8 @@ class TestPMTrackV070(PMTrackTestBase):
         ]
         self.assertEqual(len(subparsers_actions), 1)
         subcommands = set(subparsers_actions[0].choices.keys())
-        expected_37 = {
-            "init", "check-schema", "verify-hooks", "lock-request", "add-req",
+        expected_38 = {
+            "init", "apply-plan", "check-schema", "verify-hooks", "lock-request", "add-req",
             "update-req", "confirm-intent", "add-source", "add-milestone",
             "activate-milestone", "close-milestone", "drop-milestone",
             "add-task", "update-task", "cancel-task", "set-profile",
@@ -877,8 +878,8 @@ class TestPMTrackV070(PMTrackTestBase):
             "close-issue", "set-metric", "set-seq", "check-code", "validate",
             "render", "handoff", "gc", "model-stats", "sync-models",
         }
-        self.assertEqual(len(subcommands), 37)
-        self.assertEqual(subcommands, expected_37)
+        self.assertEqual(len(subcommands), 38)
+        self.assertEqual(subcommands, expected_38)
 
     def test_check_schema_v2_valid_and_v1_conflict_detection(self) -> None:
         # 1. Valid schema_version 2 schedule, catalog, and clean artifact dir pass with exit 0

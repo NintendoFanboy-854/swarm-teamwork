@@ -1709,6 +1709,100 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         self.assertTrue(err_log_path.is_file())
         self.assertIn("simulated guard boom", err_log_path.read_text(encoding="utf-8"))
 
+    def test_cross_conversation_isolation_preserves_global_vendor_cooldowns(self) -> None:
+        conv_a_dir = self.root / "brain" / "conv-a"
+        sub_a_dir = conv_a_dir / "subproj"
+        conv_b_dir = self.root / "brain" / "conv-b"
+        repo_a = self.root / "repo-a"
+        repo_b = self.root / "repo-b"
+        for d in (sub_a_dir, conv_b_dir, repo_a, repo_b):
+            d.mkdir(parents=True, exist_ok=True)
+        sched_a = sub_a_dir / "schedule.json"
+
+        def _run_a(*argv: str) -> tuple[int, str, str]:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"), "-f", str(sched_a), *argv],
+                capture_output=True, text=True, check=False, env=dict(os.environ),
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+
+        self.assertEqual(_run_a("init", "--project", "ConvA", "--depth", "1", "--repo-dir", str(repo_a))[0], 0)
+        self.assertEqual(_run_a("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            _run_a(
+                "add-worker", "--name", "impl-a", "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "gemini-3.1-pro-high", "--workspace", "share",
+                "--conversation-id", "conv-impl-a",
+            )[0],
+            0,
+        )
+        self.assertEqual(_run_a("vendor-cooldown", "--vendor", "anthropic", "--until", "2099-01-01T00:00:00Z")[0], 0)
+        st_a = json.loads(sched_a.read_text(encoding="utf-8"))
+        st_a["paused_until"] = "2099-01-01T00:00:00Z"
+        sched_a.write_text(json.dumps(st_a, indent=2), encoding="utf-8")
+        pm_track.sync_runtime_guards(sched_a, st_a)
+
+        # Conversation B still enforces global vendor_cooldowns for anthropic
+        ev_b_cd = {
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-b", "model": "claude-sonnet-4-6"}},
+            "conversationId": "conv-b",
+            "cwd": str(repo_b),
+            "artifactDirectoryPath": str(conv_b_dir),
+        }
+        res_b_cd = self._run_guard_subproc(ev_b_cd)
+        self.assertEqual(res_b_cd["decision"], "deny")
+        self.assertIn("cooldown", res_b_cd["reason"])
+
+        # Conversation B is NOT blocked on non-cooldown swarm add, fork, [stall], or unregistered @worker-b
+        ev_b_add = {
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-b", "model": "gemini-3.1-pro-high"}},
+            "conversationId": "conv-b",
+            "cwd": str(repo_b),
+            "artifactDirectoryPath": str(conv_b_dir),
+        }
+        self.assertEqual(self._run_guard_subproc(ev_b_add)["decision"], "allow")
+
+        ev_b_stall = {
+            "toolCall": {"name": "post_message", "args": {"text": "@coordinator [stall] waiting on worker-b"}},
+            "conversationId": "conv-b",
+            "cwd": str(repo_b),
+            "artifactDirectoryPath": str(conv_b_dir),
+        }
+        self.assertEqual(self._run_guard_subproc(ev_b_stall)["decision"], "allow")
+
+        tr_b = conv_b_dir / "tr_b.jsonl"
+        tr_b.write_text(
+            json.dumps({"role": "user", "content": "recorded on the board as #5 for @worker-b:\nGo."}) + "\n",
+            encoding="utf-8",
+        )
+        ev_b_write = {
+            "toolCall": {"name": "write_file", "args": {"Path": str(repo_b / "app.py")}},
+            "conversationId": "conv-b-worker",
+            "transcriptPath": str(tr_b),
+            "cwd": str(repo_b),
+            "artifactDirectoryPath": str(conv_b_dir),
+        }
+        self.assertEqual(self._run_guard_subproc(ev_b_write)["decision"], "allow")
+
+        # Conversation A (parent artifact_dir of nested subproj/schedule.json) STILL enforces pre-registration and [stall]
+        ev_a_add = {
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "ghost-a", "model": "gemini-3.1-pro-high"}},
+            "conversationId": "conv-a",
+            "cwd": str(repo_a),
+            "artifactDirectoryPath": str(conv_a_dir),
+        }
+        res_a_add = self._run_guard_subproc(ev_a_add)
+        self.assertEqual(res_a_add["decision"], "deny")
+        self.assertIn("add-worker", res_a_add["reason"])
+
+        ev_a_stall = {
+            "toolCall": {"name": "post_message", "args": {"text": "@coordinator [stall] paused"}},
+            "conversationId": "conv-a",
+            "cwd": str(repo_a),
+            "artifactDirectoryPath": str(conv_a_dir),
+        }
+        self.assertEqual(self._run_guard_subproc(ev_a_stall)["decision"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -809,6 +809,8 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
     reqs = data.get("requirements") if isinstance(data.get("requirements"), dict) else {}
     sources = data.get("sources") if isinstance(data.get("sources"), dict) else {}
     locked_goal = str(anchor.get("core_goal") or "").strip() if anchor.get("locked") else ""
+    if locked_goal and anchor.get("provisional"):
+        locked_goal += " (provisional pending user-check)"
     unconfirmed_ms = sorted(
         mid for mid, ms in milestones.items()
         if isinstance(ms, dict) and not is_milestone_dropped(ms)

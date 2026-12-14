@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -569,7 +570,7 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         rc_r, _, err_r = self.run_cli("render", "--out", str(self.progress_file))
         self.assertEqual(rc_r, 0, err_r)
         md = self.progress_file.read_text(encoding="utf-8")
-        self.assertIn("| Locked Core Goal | Verify algorithm against primary paper. |", md)
+        self.assertIn("| Locked Core Goal | Verify algorithm against primary paper. (provisional pending user-check) |", md)
         self.assertIn("| MUST Requirements Verified | `1/1` |", md)
         self.assertIn("### Requirements Summary", md)
         self.assertIn("REQ-W1", md)
@@ -756,6 +757,336 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
         self.assertEqual(rc_skip_ct, 0, err_skip_ct)
         self.assertEqual(self.load_state()["replan_log"][-1]["action"], "skip-file-check")
         self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_provisional_m0_anchor_revisions_and_auto_promotion(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M0", "--title", "Sample", "--active", "--user-check")
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Build")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Core output")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M0", "--title", "Sample slice",
+            "--owner-worker", "impl-1", "--files", "src/sample.py", "--reqs", "REQ-1",
+        )
+        req_file = self.root / "REQUEST.md"
+        req_file.write_text("# Request\nInitial draft.\n", encoding="utf-8")
+
+        rc_l1, out_l1, err_l1 = self.run_cli(
+            "lock-request", "--goal", "Initial draft goal.", "--request-file", str(req_file)
+        )
+        self.assertEqual(rc_l1, 0, err_l1)
+        self.assertIn("provisional", out_l1)
+        anchor1 = self.load_state()["request_anchor"]
+        self.assertTrue(anchor1["locked"])
+        self.assertTrue(anchor1["provisional"])
+        self.assertEqual(anchor1["baseline_must"], {})
+
+        # Render and handoff mark provisional anchor; check-completion rejects provisional anchor
+        self.assertEqual(self.run_cli("render", "--out", str(self.progress_file))[0], 0)
+        self.assertIn("(provisional pending user-check)", self.progress_file.read_text(encoding="utf-8"))
+        handoff_p = self.root / "HANDOFF_PROV.md"
+        self.assertEqual(self.run_cli("handoff", "--out", str(handoff_p))[0], 0)
+        self.assertIn("(provisional pending user-check)", handoff_p.read_text(encoding="utf-8"))
+        self.complete_task("T-01")
+        rc_cc_prov, _, err_cc_prov = self.run_cli("validate", "--check-completion")
+        self.assertEqual(rc_cc_prov, 1)
+        self.assertIn("provisional", err_cc_prov)
+
+        # Revising provisional goal requires --reason
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Revised draft goal.")[0], 1)
+        req_file.write_text("# Request\nRevised draft.\n", encoding="utf-8")
+        rc_rev, _, err_rev = self.run_cli(
+            "lock-request", "--goal", "Revised draft goal.",
+            "--request-file", str(req_file), "--reason", "User clarified sample direction",
+        )
+        self.assertEqual(rc_rev, 0, err_rev)
+        st_rev = self.load_state()
+        self.assertEqual(st_rev["request_anchor"]["core_goal"], "Revised draft goal.")
+        self.assertTrue(st_rev["request_anchor"]["provisional"])
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # Mirror catches tampering with provisional flag
+        good_raw = self.state_file.read_text(encoding="utf-8")
+        bad_prov = json.loads(good_raw)
+        bad_prov["request_anchor"]["provisional"] = False
+        self.state_file.write_text(json.dumps(bad_prov, indent=2), encoding="utf-8")
+        rc_tp, _, err_tp = self.run_cli("validate")
+        self.assertEqual(rc_tp, 1)
+        self.assertIn("provisional flag mismatch", err_tp)
+        self.state_file.write_text(good_raw, encoding="utf-8")
+
+        # confirm-intent with --goal updates goal and auto-promotes to permanent lock + baseline_must
+        rc_ci, _, err_ci = self.run_cli(
+            "confirm-intent", "--milestone", "M0", "--note", "Sample approved",
+            "--goal", "Final locked goal.", "--reason", "Finalized after M0 review",
+        )
+        self.assertEqual(rc_ci, 0, err_ci)
+        st_fin = self.load_state()
+        anc_fin = st_fin["request_anchor"]
+        self.assertTrue(anc_fin["locked"])
+        self.assertFalse(anc_fin["provisional"])
+        self.assertEqual(anc_fin["core_goal"], "Final locked goal.")
+        self.assertEqual(anc_fin["baseline_must"], {"REQ-1": "Core output"})
+        self.assertEqual(st_fin["replan_log"][-1]["action"], "finalize-request-anchor")
+
+        # Mirror catches baseline_must tampering
+        fin_raw = self.state_file.read_text(encoding="utf-8")
+        bad_bm = json.loads(fin_raw)
+        bad_bm["request_anchor"]["baseline_must"] = {}
+        self.state_file.write_text(json.dumps(bad_bm, indent=2), encoding="utf-8")
+        rc_bm, _, err_bm = self.run_cli("validate")
+        self.assertEqual(rc_bm, 1)
+        self.assertIn("baseline_must mismatch", err_bm)
+        self.state_file.write_text(fin_raw, encoding="utf-8")
+
+        # Subsequent goal changes are strictly rejected on both lock-request and confirm-intent
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Pivoted goal.", "--reason", "pivot")[0], 1)
+        self.assertEqual(
+            self.run_cli("confirm-intent", "--milestone", "M0", "--note", "recheck", "--goal", "Pivoted goal.")[0],
+            1,
+        )
+        self.assertEqual(self.run_cli("render", "--out", str(self.progress_file))[0], 0)
+        self.assertNotIn("(provisional pending user-check)", self.progress_file.read_text(encoding="utf-8"))
+        self.assertEqual(self.run_cli("validate", "--check-completion")[0], 0)
+
+        # Completion check rejects a permanently locked project with zero active must requirements
+        empty_state = self.root / "no_must_schedule.json"
+        self.assertEqual(
+            pm_track.main(["-f", str(empty_state), "init", "--project", "NoMust", "--depth", "1"]), 0
+        )
+        self.assertEqual(
+            pm_track.main(["-f", str(empty_state), "lock-request", "--goal", "Goal without reqs."]), 0
+        )
+        proc_nm = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"), "-f", str(empty_state), "validate", "--check-completion"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_nm.returncode, 1)
+        self.assertIn("At least one active 'must' requirement", proc_nm.stderr)
+
+    def test_baseline_must_hollow_out_and_cumulative_rework_drift(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Feature A")
+        self.run_cli("add-req", "--id", "REQ-2", "--kind", "must", "--title", "Feature B")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Impl A",
+            "--owner-worker", "impl-1", "--files", "src/a.py", "--reqs", "REQ-1",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Impl B",
+            "--owner-worker", "impl-1", "--files", "src/b.py", "--reqs", "REQ-2",
+        )
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Deliver A and B.")[0], 0)
+        self.assertEqual(
+            self.load_state()["request_anchor"]["baseline_must"],
+            {"REQ-1": "Feature A", "REQ-2": "Feature B"},
+        )
+
+        # Dropping 1 of 2 baseline must requirements (50% erosion) escalates to high cost even before done tasks
+        rc_d1, out_d1, _ = self.run_cli(
+            "update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "cut B", "--dry-run"
+        )
+        self.assertEqual(rc_d1, 0)
+        bill1 = json.loads(out_d1)
+        self.assertEqual(bill1["cost_tier"], "high")
+        self.assertEqual(bill1["baseline_must_total"], 2)
+        self.assertEqual(bill1["baseline_must_remaining"], 1)
+        self.assertEqual(
+            self.run_cli("update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "cut B")[0], 1
+        )
+        rc_ok1, _, err_ok1 = self.run_cli(
+            "update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "cut B", "--confirm-cost", "high"
+        )
+        self.assertEqual(rc_ok1, 0, err_ok1)
+
+        # Dropping or demoting the last baseline must requirement is unconditionally rejected
+        rc_last, _, err_last = self.run_cli(
+            "update-req", "--id", "REQ-1", "--status", "dropped",
+            "--reason", "cut A too", "--confirm-cost", "high",
+        )
+        self.assertEqual(rc_last, 1)
+        self.assertIn("Cannot drop or demote all baseline 'must' requirements", err_last)
+        rc_demote, _, err_demote = self.run_cli(
+            "update-req", "--id", "REQ-1", "--kind", "should",
+            "--reason", "demote A", "--confirm-cost", "high",
+        )
+        self.assertEqual(rc_demote, 1)
+        self.assertIn("Cannot drop or demote all baseline 'must' requirements", err_demote)
+
+        # Cumulative rework exceeding 50% of peak_done_load escalates second medium rework to high
+        cum_state = self.root / "cum_schedule.json"
+        def _run_cum(*argv: str) -> tuple[int, str, str]:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"), "-f", str(cum_state), *argv],
+                capture_output=True, text=True, check=False, env=dict(os.environ),
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+
+        self.assertEqual(_run_cum("init", "--project", "CumDrift", "--depth", "1")[0], 0)
+        self.assertEqual(_run_cum("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        for suffix in ("A", "B", "C"):
+            self.assertEqual(_run_cum("add-req", "--id", f"REQ-{suffix}", "--kind", "must", "--title", f"Req {suffix}")[0], 0)
+            self.assertEqual(
+                _run_cum(
+                    "add-task", "--id", f"T-{suffix}", "--milestone", "M1", "--title", f"Task {suffix}",
+                    "--owner-worker", "impl-1", "--files", f"src/{suffix.lower()}.py",
+                    "--complexity", "coupled", "--reqs", f"REQ-{suffix}",
+                )[0],
+                0,
+            )
+            pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+            self.assertEqual(_run_cum("run-verify", "--task", f"T-{suffix}", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))[0], 0)
+            self.assertEqual(_run_cum("complete-task", "--id", f"T-{suffix}", "--reviewer", "ver-1")[0], 0)
+        self.assertEqual(_run_cum("lock-request", "--goal", "Build A, B, and C.")[0], 0)
+
+        # First rework: 2 / 6 <= 50% -> medium passes
+        rc_r1, _, err_r1 = _run_cum(
+            "update-req", "--id", "REQ-A", "--title", "Req A v2",
+            "--reason", "rework 1", "--confirm-cost", "medium", "--reopen-affected",
+        )
+        self.assertEqual(rc_r1, 0, err_r1)
+        st_c1 = json.loads(cum_state.read_text(encoding="utf-8"))
+        self.assertEqual(st_c1["request_anchor"]["peak_done_load"], 6)
+        self.assertEqual(st_c1["request_anchor"]["cumulative_rework_load"], 2)
+
+        # Second rework: cumulative (2 + 2 = 4) > 0.5 * peak_done_load (3.0) -> escalates to high
+        rc_r2_med, out_r2_med, err_r2_med = _run_cum(
+            "update-req", "--id", "REQ-B", "--title", "Req B v2",
+            "--reason", "rework 2", "--confirm-cost", "medium", "--reopen-affected",
+        )
+        self.assertEqual(rc_r2_med, 1)
+        self.assertEqual(json.loads(out_r2_med)["cost_tier"], "high")
+        self.assertIn("high rework cost", err_r2_med)
+        rc_r2_hi, _, err_r2_hi = _run_cum(
+            "update-req", "--id", "REQ-B", "--title", "Req B v2",
+            "--reason", "rework 2 approved", "--confirm-cost", "high", "--reopen-affected",
+        )
+        self.assertEqual(rc_r2_hi, 0, err_r2_hi)
+        self.assertEqual(json.loads(cum_state.read_text(encoding="utf-8"))["request_anchor"]["cumulative_rework_load"], 4)
+
+    def test_apply_plan_atomic_transaction_rollback_and_leaf_guard(self) -> None:
+        req_file = self.root / "REQ_BATCH.md"
+        req_file.write_text("# Request\nBatch plan goal.\n", encoding="utf-8")
+        repo_dir = self.root / "batch_repo"
+        repo_dir.mkdir()
+        render_out = self.root / "BATCH_PROGRESS.md"
+        plan = {
+            "init": {"project": "BatchProj", "depth": 2, "repo_dir": str(repo_dir)},
+            "sources": [{"id": "SRC-1", "tier": 1, "locator": "DOI:10.1000/spec", "title": "Spec"}],
+            "milestones": [{"id": "M0", "title": "Sample", "active": True, "user_check": True}],
+            "requirements": [
+                {"id": "REQ-1", "kind": "must", "title": "Primary feature", "sources": ["SRC-1"]},
+                {"id": "REQ-W1", "kind": "wont", "title": "Out of scope"},
+            ],
+            "workers": [
+                {"name": "lead-1", "parent": "coordinator", "tier": 1, "role": "wave-lead", "model": "gemini-3.1-pro-high", "workspace": "inherit"},
+                {"name": "impl-1", "parent": "lead-1", "tier": 2, "role": "implementer", "model": "gemini-3.1-pro-high", "workspace": "share", "conversation_id": "conv-batch-impl"},
+            ],
+            "tasks": [
+                {"id": "T-01", "milestone": "M0", "title": "Core", "owner_worker": "impl-1", "files": ["src/a.py"], "reqs": ["REQ-1"], "sources": ["SRC-1"]},
+                {"id": "T-02", "milestone": "M0", "title": "Tests", "owner_worker": "impl-1", "files": ["tests/test_a.py"], "deps": ["T-01"], "reqs": ["REQ-1"]},
+            ],
+            "metrics": [{"name": "latency_ms", "op": "max", "target": 50, "unit": "ms"}],
+            "issues": [{"id": "R-1", "kind": "risk", "severity": "low", "title": "Cold start", "owner": "lead-1", "milestone": "M0"}],
+            "seq": 10,
+            "lock_request": {"goal": "Deliver batch project.", "request_file": str(req_file)},
+        }
+        plan_file = self.root / "plan.json"
+        plan_file.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+
+        rc, out, err = self.run_cli("apply-plan", "--plan-json", str(plan_file), "--render-out", str(render_out))
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out)
+        self.assertTrue(res["applied"])
+        self.assertTrue(res["locked"])
+        self.assertTrue(res["provisional"])
+        self.assertEqual(res["counts"]["tasks"], 2)
+        self.assertEqual(res["counts"]["workers"], 2)
+        self.assertTrue(self.state_file.is_file())
+        self.assertTrue(render_out.is_file())
+        self.assertTrue(pm_track.get_anchor_mirror_path(self.state_file).is_file())
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # Atomic rollback on cycle leaves zero files created on a fresh target
+        fresh_dir = self.root / "rollback_fresh"
+        fresh_dir.mkdir()
+        fresh_sched = fresh_dir / "schedule.json"
+        fresh_prog = fresh_dir / "PROGRESS.md"
+        cyclic_plan = {
+            "init": {"project": "Cyclic", "depth": 1},
+            "milestones": [{"id": "M1", "title": "Core", "active": True}],
+            "tasks": [
+                {"id": "T-A", "milestone": "M1", "title": "A", "owner_worker": "w1", "deps": ["T-B"]},
+                {"id": "T-B", "milestone": "M1", "title": "B", "owner_worker": "w1", "deps": ["T-A"]},
+            ],
+            "lock_request": {"goal": "Should not persist."},
+        }
+        proc_cyc = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"), "-f", str(fresh_sched),
+                "apply-plan", "--plan-json", json.dumps(cyclic_plan), "--render-out", str(fresh_prog),
+            ],
+            capture_output=True, text=True, check=False, env=dict(os.environ),
+        )
+        self.assertEqual(proc_cyc.returncode, 1)
+        self.assertIn("Cycle detected", proc_cyc.stderr)
+        self.assertFalse(fresh_sched.exists())
+        self.assertFalse(fresh_prog.exists())
+        self.assertFalse(pm_track.get_anchor_mirror_path(fresh_sched).exists())
+
+        # Atomic rollback on bad wont req link leaves existing schedule and render untouched
+        before_sched = self.state_file.read_bytes()
+        before_prog = render_out.read_bytes()
+        bad_ext = {"tasks": [{"id": "T-BAD", "milestone": "M0", "title": "Bad", "owner_worker": "impl-1", "reqs": ["REQ-W1"]}]}
+        rc_bad, _, err_bad = self.run_cli("apply-plan", "--plan-json", json.dumps(bad_ext), "--render-out", str(render_out))
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("wont", err_bad)
+        self.assertEqual(self.state_file.read_bytes(), before_sched)
+        self.assertEqual(render_out.read_bytes(), before_prog)
+
+        # swarm_guard blocks leaf worker from invoking apply-plan
+        guard_ev = {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python -B pm_track.py apply-plan --plan-json plan.json"}},
+            "conversationId": "conv-batch-impl",
+            "cwd": str(repo_dir),
+            "artifactDirectoryPath": str(self.root),
+        }
+        proc_g = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
+            input=json.dumps(guard_ev), capture_output=True, text=True, check=False, env=dict(os.environ),
+        )
+        self.assertEqual(proc_g.returncode, 0, proc_g.stderr)
+        self.assertEqual(json.loads(proc_g.stdout)["decision"], "deny")
+
+    def test_verify_hooks_use_cache_and_path_invalidation(self) -> None:
+        plugin_root = SCRIPT_DIR.parents[2]
+        rc1, out1, err1 = self.run_cli("verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache")
+        self.assertEqual(rc1, 0, err1)
+        rep1 = json.loads(out1)
+        self.assertTrue(rep1["passed"])
+        self.assertFalse(rep1["cached"])
+
+        rc2, out2, err2 = self.run_cli("verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache")
+        self.assertEqual(rc2, 0, err2)
+        rep2 = json.loads(out2)
+        self.assertTrue(rep2["passed"])
+        self.assertTrue(rep2["cached"])
+
+        extra_dir = self.root / "extra_path_dir"
+        extra_dir.mkdir()
+        env_mod = dict(os.environ)
+        env_mod["PATH"] = env_mod.get("PATH", "") + os.pathsep + str(extra_dir)
+        proc3 = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
+                "verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache",
+            ],
+            capture_output=True, text=True, check=False, env=env_mod,
+        )
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        rep3 = json.loads(proc3.stdout)
+        self.assertTrue(rep3["passed"])
+        self.assertFalse(rep3["cached"])
 
 
 if __name__ == "__main__":

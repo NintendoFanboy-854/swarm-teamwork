@@ -59,6 +59,7 @@ from pm_track_lib import (  # noqa: E402
     cmd_add_source,
     cmd_add_task,
     cmd_add_worker,
+    cmd_apply_plan,
     cmd_cancel_task,
     cmd_check_code,
     cmd_check_quota,
@@ -262,6 +263,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ci.add_argument("--milestone", required=True, help="Sample milestone ID.")
     p_ci.add_argument("--note", required=True, help="Summary of user confirmation or adjustments.")
+    p_ci.add_argument("--goal", default=None, help="Optional revised core goal while request anchor is provisional or unlocked.")
+    p_ci.add_argument("--reason", default=None, help="Optional reason for revising the core goal.")
     p_ci.add_argument("--request-file", default=None, help="Optional path to REQUEST.md to refresh hash.")
     p_ci.set_defaults(handler=cmd_confirm_intent)
 
@@ -293,7 +296,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify hooks.json matcher and PreToolUse command against isolated allow and deny probes.",
     )
     p_vh.add_argument("--plugin-dir", default=None, help="Optional plugin directory containing hooks.json.")
+    p_vh.add_argument(
+        "--use-cache",
+        action="store_true",
+        help="Reuse a valid environment-fingerprinted passing cache within 24 hours.",
+    )
     p_vh.set_defaults(handler=cmd_verify_hooks)
+
+    p_ap = sub.add_parser(
+        "apply-plan",
+        parents=[file_parent],
+        help="Validate and apply a multi-section JSON plan in one atomic transaction.",
+    )
+    p_ap.add_argument("--plan-json", required=True, help="JSON object string or path to a UTF-8 JSON plan file.")
+    p_ap.add_argument("--render-out", default=None, help="Optional output path to render PROGRESS.md atomically.")
+    p_ap.add_argument("--catalog", default=None, help="Optional path to model-catalog.json.")
+    p_ap.set_defaults(handler=cmd_apply_plan)
 
     p_ms = sub.add_parser("add-milestone", parents=[file_parent], help="Add a milestone.")
     p_ms.add_argument("--id", required=True, help="Milestone ID (for example M1).")

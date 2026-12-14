@@ -205,6 +205,8 @@ def render_progress_markdown(
     lines.append("| :--- | :--- |")
     lines.append(f"| Project | {escape_md_cell(str(project))} |")
     locked_goal = str(request_anchor.get("core_goal") or "").strip() if request_anchor.get("locked") else ""
+    if locked_goal and request_anchor.get("provisional"):
+        locked_goal += " (provisional pending user-check)"
     lines.append(
         f"| Locked Core Goal | {escape_md_cell(locked_goal) if locked_goal else 'unlocked'} |"
     )

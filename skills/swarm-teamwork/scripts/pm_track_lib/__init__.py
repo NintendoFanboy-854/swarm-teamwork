@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from .batch_plan import (
+    cmd_apply_plan,
+)
 from .code_checks import (
     cmd_check_code,
     run_code_structure_check,
@@ -39,7 +42,9 @@ from .requirements import (
     compute_file_sha256,
     compute_req_change_cost,
     extract_url_host,
+    has_unconfirmed_user_check,
     host_matches_blocked,
+    snapshot_active_must_baseline,
     write_anchor_mirror,
 )
 from .schema_check import (
@@ -191,6 +196,7 @@ __all__ = [
     "cmd_add_source",
     "cmd_add_task",
     "cmd_add_worker",
+    "cmd_apply_plan",
     "cmd_cancel_task",
     "cmd_check_code",
     "cmd_check_quota",
@@ -237,6 +243,7 @@ __all__ = [
     "format_md_code",
     "get_anchor_mirror_path",
     "get_guards_path",
+    "has_unconfirmed_user_check",
     "host_matches_blocked",
     "infer_model_vendor",
     "is_cooldown_active",
@@ -265,6 +272,7 @@ __all__ = [
     "sanitize_filename_part",
     "save_schedule",
     "scopes_overlap",
+    "snapshot_active_must_baseline",
     "sync_runtime_guards",
     "utc_now",
     "validate_schedule",

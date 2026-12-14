@@ -645,7 +645,16 @@ def load_schedule(path: Path) -> dict[str, Any]:
     data.setdefault("replan_log", [])
     data.setdefault("vendor_cooldowns", {})
     data.setdefault("metrics", {})
-    data.setdefault("request_anchor", {"locked": False, "core_goal": "", "request_file": None, "request_sha256": None, "locked_at": None, "updated_at": None})
+    anchor_def: dict[str, Any] = {
+        "locked": False, "provisional": False, "core_goal": "",
+        "request_file": None, "request_sha256": None,
+        "baseline_must": {}, "cumulative_rework_load": 0, "peak_done_load": 0,
+        "locked_at": None, "updated_at": None,
+    }
+    anchor_val = data.setdefault("request_anchor", anchor_def)
+    if isinstance(anchor_val, dict):
+        for ak, av in anchor_def.items():
+            anchor_val.setdefault(ak, av)
     data.setdefault("requirements", {})
     data.setdefault("sources", {})
     data.setdefault("blocked_domains", [])
@@ -913,6 +922,7 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
         else:
             schedule_entry: dict[str, Any] = {
                 "updated_at": utc_now(),
+                "repo_dir": str(data.get("repo_dir") or "").strip(),
                 "vendor_cooldowns": vendor_cooldowns,
                 "paused_until": paused_until,
                 "paused_reason": paused_reason,

@@ -6,11 +6,12 @@ Read this guide as `program-lead`, `orch-m{N}`, or `lead-<area>`, and reference 
 
 Keep the locked core goal in `REQUEST.md` fixed while `PLAN.md`, `CONTRACTS.md`, and `schedule.json` evolve via `pm_track.py`. Wave leads cannot edit `REQUEST.md`, access `<guards_dir>` (`runtime-guards.json`, `anchors/`, `hook-errors.log`), or run `lock-request`, `add-req`, `update-req`, or `confirm-intent` (`swarm_guard.py` blocks them). Escalate any `REQUEST.md` or `REQ-*` change to `@coordinator`.
 
-Core files under `<artifact_dir>/`: `REQUEST.md`, `CODEBASE_MAP.md` (`<= 120` lines), `PLAN.md`, `CONTRACTS.md`, `contracts/<area>.md`, and `DECISIONS.md` (major trade offs); generate `PROGRESS.md` via `render` and handoffs via `handoff`.
+Core files under `<artifact_dir>/`: in full mode (`--depth >= 2`, milestones `>= 2`, active tasks `>= 3`, or packaging a plugin, compiler, or developer tool), maintain `REQUEST.md`, `CODEBASE_MAP.md` (`<= 120` lines), `PLAN.md`, `CONTRACTS.md`, `contracts/<area>.md`, and `DECISIONS.md` (major trade offs), and generate `PROGRESS.md` via `render` and handoffs via `handoff`. In **Lightweight Single Wave Mode** (ONLY when `--depth 1`, `1` milestone, `<= 2` active tasks, and not packaging a plugin, compiler, or developer tool), keep ONLY a concise `REQUEST.md` (`<= 25` lines), `schedule.json` (created via `apply-plan`), and worker briefs, skipping `CODEBASE_MAP.md`, `PLAN.md`, `CONTRACTS.md`, `DECISIONS.md`, and a separate Block C `final-auditor`.
 
+- **Atomic setup (`apply-plan`):** Prefer `pm_track.py apply-plan --plan-json <artifact_dir>/tmp/init-plan.json --render-out <artifact_dir>/PROGRESS.md` to validate and apply `init`, `sources`, `milestones`, `requirements`, `workers`, `tasks`, `metrics`, `issues`, `seq`, and `lock_request` in one atomic transaction. If any check fails, no files are modified.
 - **Directed task graphs (`--profile adaptive`):** Detail only the active wave; keep future milestones `planned`. Tasks ordered by `deps` may share files sequentially; `--files` accepts paths, directory prefixes (`shaders`), or globs (`assets/models/*`).
-- **Requirements and sources (`--reqs`, `--sources`, `add-source`):** Link tasks to `REQ-*` via `--reqs` and external sources via `--sources`. Register sources via `add-source --id <sid> --tier <1|2|3> --locator <str> --title <text>` (attach `--verified-by <tier1-id-or-log>` on Tier 3). `validate` blocks `done` tasks or active `must` requirements backed only by unverified Tier 3 sources.
-- **Sample milestones (`--user-check`):** On an initial sample milestone (`M0`) with `--user-check`, `pm_track.py` blocks closing it and starting tasks in later milestones until the user reviews the output and `coordinator` runs `confirm-intent --milestone <mid> --note <text>`.
+- **Requirements, drift blocking, and sources (`--reqs`, `--sources`, `add-source`):** Link tasks to `REQ-*` via `--reqs` and external sources via `--sources`. Register sources via `add-source --id <sid> --tier <1|2|3> --locator <str> --title <text>` (attach `--verified-by <tier1-id-or-log>` on Tier 3). `validate` blocks `done` tasks or active `must` requirements backed only by unverified Tier 3 sources. Once the anchor is permanently locked, `update-req` escalates to `high` cost if a change erodes half or more of `baseline_must` requirements or pushes cumulative rework load past `50%` of `peak_done_load` (when `peak_done_load >= 4`). Dropping or demoting 100% of `baseline_must` requirements is rejected in code with no override.
+- **Two stage `M0 --user-check` anchor:** When an unconfirmed `--user-check` sample milestone exists at Checkpoint 1, `lock-request` locks `REQUEST.md` in `provisional` status so lower workers cannot edit it while `coordinator` may refine `--goal` during `M0` via `lock-request --reason <text>` or `confirm-intent --milestone M0 --note <text> --goal <final-goal> [--reason <text>]`. `pm_track.py` blocks closing `M0` and starting later milestones until `confirm-intent` runs; confirming the last `--user-check` milestone automatically promotes the anchor to permanent locked status and snapshots active `must` requirements into `baseline_must`.
 - **Stubs and early code checks:** Commit compilable stubs and update `contracts/<area>.md` before parallel coding. Run `check-code --save-rules --save-baseline` in `M0` for source limits (default 1000 lines), test limits (default 2000 lines), and bottom up `--layer-order` (Python, JS/TS, Rust, C/C++).
 - **Competitive A/B spikes (`--competitive-group`):** Share `--competitive-group <id>` to permit overlapping `--files`, merge one winner, and cancel losers with `cancel-task --status cancelled --reason`.
 - **Metrics and bugfixes:** Register baselines via `set-metric --name <n> --op <min|max> --target <v> [--unit <u>]` and pass `--metrics`. Require `run-verify --repro-fail` or `complete-task --repro-checked` on `--kind bugfix`.
@@ -30,7 +31,7 @@ Switch plain process shapes across waves with `set-profile`:
 
 Scale depth at Checkpoint 1: **1 tier** (`coordinator` to leaves) for 1 to 3 workers on one milestone, **2 tiers** (`orch-m{N}`) for multiple milestones, **3 tiers** (`program-lead` to `lead-<area>`) for three or more subsystems.
 
-Worker names must be lowercase, `<= 24` chars (`[a-z0-9][a-z0-9_-]*`). `swarm_guard.py` blocks `swarm add` with `fork` and blocks `swarm add` for any non-`monitor` worker not registered first via `add-worker`. Unregistered `@<worker>` sessions fail closed on write, `run_command`, `run_workflow`, subagent, and mutating `swarm` calls.
+Worker names must be lowercase, `<= 24` chars (`[a-z0-9][a-z0-9_-]*`). Verify hooks at startup via `verify-hooks --use-cache`. `swarm_guard.py` scopes worker guards, `swarm add` registration checks, and pause windows to the matching conversation and project schedule while keeping `vendor_cooldowns` global across conversations. It blocks `swarm add` with `fork` and blocks `swarm add` for any worker other than `monitor` not registered first via `apply-plan` or `add-worker`. Unregistered `@<worker>` sessions fail closed on write, `run_command`, `run_workflow`, subagent, and mutating `swarm` calls.
 
 **Register BEFORE spawning:** Call `add-worker` (`--artifact-dir`, `--catalog`) BEFORE `swarm{action:"add"}` so `runtime-guards.json` activates boundaries on tool call 1. Assign ONE guide and read list in `<artifact_dir>/briefs/<id>.md`:
 
@@ -52,7 +53,7 @@ Worker names must be lowercase, `<= 24` chars (`[a-z0-9][a-z0-9_-]*`). `swarm_gu
 - **Remote SSH and isolated review:** Keep `<artifact_dir>` and `model-catalog.json` local; pass `--ssh-host <host> --repo-dir <remote-path>` at `init`. For isolated review, run `prepare-isolated-review`, register `add-worker --isolated-review --conversation-id <id>`, spawn fresh, and kill after one turn.
 - **Escalations, recovery, and cleanup:** Act immediately on Round 1 `[blocked]` contract or brief flaws; cap local retries at 3 rounds. On restart, read `HANDOFF.md`, `schedule.json`, and `read_board{since:<last_milestone_seq>}`. Schedule cleanup waves after major feature waves, run `gc` after merges, and run `close-milestone --seq <n>`, `gc --archive-closed-milestones`, `model-stats --catalog <path>`, `validate`, and `render` at wave close.
 
-## 4. `pm_track.py` CLI Reference (All 37 Subcommands)
+## 4. `pm_track.py` CLI Reference (All 38 Subcommands)
 
 Invoke `python -B <plugin_dir>/skills/swarm-teamwork/scripts/pm_track.py -f <artifact_dir>/schedule.json <subcommand> [flags]`:
 
@@ -60,10 +61,11 @@ Invoke `python -B <plugin_dir>/skills/swarm-teamwork/scripts/pm_track.py -f <art
 - `lock-request --goal <text> [--request-file <path>] [--refresh-hash] [--reason <text>]`
 - `add-req --id <rid> --kind <must|should|could|wont> --title <text> [--sources <csv>] [--reason <text>] [--request-file <path>]`
 - `update-req --id <rid> [--title <text>] [--kind <must|should|could|wont>] [--status <active|dropped>] [--sources <csv>] --reason <text> [--confirm-cost <low|medium|high>] [--reopen-affected] [--keep-done] [--request-file <path>] [--dry-run]`
-- `confirm-intent --milestone <mid> --note <text> [--request-file <path>]`
+- `confirm-intent --milestone <mid> --note <text> [--goal <text>] [--reason <text>] [--request-file <path>]`
 - `add-source --id <sid> --tier <1|2|3> --locator <str> --title <text> [--verified-by <ref>]`
 - `check-schema [--no-schedule] [--catalog <path>] [--artifact-dir <dir>]`
-- `verify-hooks [--plugin-dir <dir>]`
+- `verify-hooks [--plugin-dir <dir>] [--use-cache]`
+- `apply-plan --plan-json <json-or-file> [--render-out <path>] [--catalog <path>]`
 - `add-milestone --id <mid> --title <text> [--active] [--status <planned|active|closed|completed|dropped>] [--user-check]`
 - `activate-milestone --id <mid> [--deactivate-others] [--reopen] [--reason <text>]`
 - `close-milestone --id <mid> [--force] [--seq <int>]`
