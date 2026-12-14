@@ -183,18 +183,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional default repository directory for git verification and gc checks.",
     )
     p_init.add_argument(
-        "--max-source-lines",
-        type=int,
-        default=None,
-        help="Optional default max lines per source file for code checks.",
-    )
-    p_init.add_argument(
-        "--max-test-lines",
-        type=int,
-        default=None,
-        help="Optional default max lines per test file for code checks.",
-    )
-    p_init.add_argument(
         "--layer-order",
         default=None,
         help="Optional comma-separated bottom-up module layer order for code checks.",
@@ -495,19 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument(
         "--check-code",
         action="store_true",
-        help="Run static code structure checks (line limits, layer order, stray temporary or cache files).",
-    )
-    p_verify.add_argument(
-        "--max-source-lines",
-        type=int,
-        default=None,
-        help="Optional max lines per source file override for --check-code.",
-    )
-    p_verify.add_argument(
-        "--max-test-lines",
-        type=int,
-        default=None,
-        help="Optional max lines per test file override for --check-code.",
+        help="Run static code checks (layer-order imports, stray temporary/cache files, and Git conflict markers).",
     )
     p_verify.add_argument(
         "--layer-order",
@@ -739,22 +715,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_code = sub.add_parser(
         "check-code",
         parents=[file_parent],
-        help="Run static code structure checks, duplicate detection, and whole-repo diagnostics.",
+        help="Check layer-order imports, stray temp/cache files, Git conflict markers, and whole-repo diagnostics.",
     )
     p_code.add_argument("--repo-dir", default=None, help="Target repository directory to inspect.")
     p_code.add_argument("--ssh-host", default=None, help="Optional SSH host for remote code structure checks.")
-    p_code.add_argument(
-        "--max-source-lines",
-        type=int,
-        default=None,
-        help="Optional max lines per source file (default: saved rule or 0 disabled).",
-    )
-    p_code.add_argument(
-        "--max-test-lines",
-        type=int,
-        default=None,
-        help="Optional max lines per test file (default: saved rule or 0 disabled).",
-    )
     p_code.add_argument(
         "--layer-order",
         default=None,
@@ -763,22 +727,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_code.add_argument(
         "--save-baseline",
         action="store_true",
-        help="Persist repository file-count and line-count baseline, duplicate hashes, and oversized line counts into schedule.json.",
-    )
-    p_code.add_argument(
-        "--save-rules",
-        action="store_true",
-        help="Persist max-source-lines, max-test-lines, and layer-order into schedule.json.",
-    )
-    p_code.add_argument(
-        "--allow-duplicates",
-        action="store_true",
-        help="Downgrade new cross-file duplicate blocks from violations to informational report entries.",
+        help="Persist repository file-count and line-count baseline (and --layer-order if passed) into schedule.json.",
     )
     p_code.add_argument(
         "--diagnose",
         action="store_true",
-        help="Include import coupling, recent Git churn, and untested source directories.",
+        help="Include largest files, import coupling, recent Git churn, and untested source directories.",
     )
     p_code.add_argument(
         "--report-out",

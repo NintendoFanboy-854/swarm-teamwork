@@ -50,9 +50,15 @@ _OBSOLETE_SCHEDULE_TOP_KEYS: dict[str, str] = {
     "raid": "use 'issues'",
     "burnup_history": "use 'completion_history'",
     "hygiene_rules": "use 'code_rules'",
-    "hygiene_baseline": "use 'code_baseline'",
+    "hygiene_baseline": "remove obsolete per-file line-limit baseline",
+    "code_baseline": "remove obsolete per-file line-limit baseline",
     "wip_author": "use 'wip_limits.author'",
     "wip_review": "use 'wip_limits.review'",
+}
+
+_OBSOLETE_CODE_RULES_KEYS: dict[str, str] = {
+    "max_source_lines": "remove obsolete per-file line-limit rule",
+    "max_test_lines": "remove obsolete per-file line-limit rule",
 }
 
 _OBSOLETE_ANCHOR_KEYS: dict[str, str] = {
@@ -158,6 +164,14 @@ def check_schedule_schema(path: Path) -> list[str]:
             conflicts.append(
                 f"{label}: obsolete top-level key '{old_key}' ({hint})."
             )
+
+    code_rules = data.get("code_rules")
+    if isinstance(code_rules, dict):
+        for old_key, hint in _OBSOLETE_CODE_RULES_KEYS.items():
+            if old_key in code_rules:
+                conflicts.append(
+                    f"{label}: code_rules.{old_key}: obsolete key ({hint})."
+                )
 
     anchor = data.get("request_anchor")
     if isinstance(anchor, dict):
@@ -406,7 +420,7 @@ def _target_schema_summary() -> str:
         "  - schedule.json: schema_version=3, project, depth, wip_limits={author, review}, "
         "integrity_mode, last_milestone_seq, milestones, tasks, workers, issues, metrics, "
         "completion_history, replan_log, vendor_cooldowns, request_anchor, requirements, sources "
-        "(optional: blocked_domains, ssh_host, repo_dir, code_rules, code_baseline, vendor_quotas, isolated_sessions).\n"
+        "(optional: blocked_domains, ssh_host, repo_dir, code_rules, vendor_quotas, isolated_sessions).\n"
         "  - task entries: id, milestone, title, owner_worker, files, deps, kind "
         "(feature|bugfix|refactor|spike|test|benchmark), competitive_group, "
         "status (todo|in_progress|in_review|done|blocked|replaced|cancelled), "

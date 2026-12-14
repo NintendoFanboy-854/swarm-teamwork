@@ -1,4 +1,4 @@
-# Implementer Guide (v0.8.0)
+# Implementer Guide (v0.8.1)
 
 Read for `implementer`, `fixer`, or `test-author`. Stay within your task and explicit read/write boundaries.
 
@@ -10,9 +10,9 @@ Read for `implementer`, `fixer`, or `test-author`. Stay within your task and exp
 
 ## 2. Subtractive Coding Discipline
 
-- Follow `CODEBASE_MAP.md` boundaries and declared import layers.
+- Follow `CODEBASE_MAP.md` boundaries and declared `--layer-order` import layers; `check-code` enforces only deterministic structural violations (`--layer-order` upward imports, stray temporary/cache files, and Git merge conflict markers) with no per-file line-limit caps.
 - Delete dead code, unused helpers, commented-out blocks, and stray temp/bytecode files (run Python with `-B`).
-- Reuse shared helpers instead of copying code (`check-code` blocks new cross-file duplicate blocks and flags unreferenced symbols and conflict markers).
+- Reuse shared helpers where abstraction improves clarity instead of copying code; `check-code --diagnose` reports non-blocking diagnostics: whole-repo file/line delta, largest files (`top_largest_files` in `--report-out` JSON), cross-file whole-function duplicate candidates (sorted largest first for human/reviewer judgment without forcing awkward abstractions on legitimate parallel code), unreferenced symbols, import coupling, Git churn, and untested source directories.
 
 ## 3. When to Stop and Post `[blocked]`
 

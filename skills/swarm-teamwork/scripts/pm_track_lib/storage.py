@@ -85,6 +85,12 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def err_exit(msg: str) -> int:
+    """Print an error message to stderr and return exit code 1."""
+    print(f"Error: {msg}", file=sys.stderr)
+    return 1
+
+
 def normalize_path(raw_path: str) -> str:
     """Normalize a file path to clean POSIX forward-slash relative form."""
     cleaned = raw_path.strip().replace("\\", "/")
@@ -625,8 +631,13 @@ _OBSOLETE_SCHEDULE_KEYS = (
     "burnup_history",
     "hygiene_rules",
     "hygiene_baseline",
+    "code_baseline",
     "wip_author",
     "wip_review",
+)
+_OBSOLETE_CODE_RULES_KEYS = (
+    "max_source_lines",
+    "max_test_lines",
 )
 _OBSOLETE_CATALOG_ENTRY_KEYS = (
     "capability_tier",
@@ -658,6 +669,14 @@ def load_schedule(path: Path) -> dict[str, Any]:
             f"Schedule '{path}' contains obsolete top-level key(s): {', '.join(obsolete)}. "
             f"Run 'pm_track.py check-schema -f {path.as_posix()}' and rewrite directly in schema_version {SCHEMA_VERSION} format."
         )
+    code_rules = data.get("code_rules")
+    if isinstance(code_rules, dict):
+        obsolete_rules = [k for k in _OBSOLETE_CODE_RULES_KEYS if k in code_rules]
+        if obsolete_rules:
+            raise ValueError(
+                f"Schedule '{path}' code_rules contains obsolete key(s): {', '.join(obsolete_rules)}. "
+                f"Run 'pm_track.py check-schema -f {path.as_posix()}' and rewrite directly in schema_version {SCHEMA_VERSION} format."
+            )
     data.setdefault("replan_log", [])
     data.setdefault("vendor_cooldowns", {})
     data.setdefault("metrics", {})

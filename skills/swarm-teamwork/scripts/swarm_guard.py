@@ -61,7 +61,7 @@ _MUTATING_PM_TRACK_TOKENS = {
     "vendor-cooldown", "check-quota", "prepare-isolated-review", "add-issue",
     "close-issue", "set-metric", "gc", "model-stats",
     "sync-models", "lock-request", "add-req", "update-req",
-    "confirm-intent", "add-source", "--save-baseline", "--save-rules",
+    "confirm-intent", "add-source", "--save-baseline",
 }
 _CHALLENGER_CMD_DOC_RE = re.compile(
     r"(?<![a-z0-9_-])(?:plan|decisions|progress)\.md(?![a-z0-9_-])", re.IGNORECASE
@@ -473,7 +473,7 @@ def _command_mutates_schedule(cmd_str: str) -> str | None:
             tok = raw_tok.strip("\"'`").lower()
             if not tok:
                 continue
-            if tok in _MUTATING_PM_TRACK_TOKENS or tok.startswith(("--save-baseline=", "--save-rules=")):
+            if tok in _MUTATING_PM_TRACK_TOKENS or tok.startswith("--save-baseline="):
                 return f"Invoking pm_track.py with '{tok}' is blocked for leaf workers."
     return None
 

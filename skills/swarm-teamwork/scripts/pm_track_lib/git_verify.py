@@ -19,7 +19,7 @@ from typing import Any
 from .code_checks import resolve_code_check_config, run_code_structure_check
 from .storage import (
     VALID_PROBE_KINDS, _remove_worker_isolated_sessions, append_replan_log, atomic_write_text,
-    emit_jit_hints, file_lock, get_progress_renderer, is_milestone_dropped, is_task_inactive,
+    emit_jit_hints, err_exit as _err, file_lock, get_progress_renderer, is_milestone_dropped, is_task_inactive,
     load_schedule, normalize_path, path_matches_scope, record_seq_snapshot, run_git_cmd,
     sanitize_filename_part, save_schedule, sync_runtime_guards, utc_now,
 )
@@ -61,11 +61,6 @@ def detect_vacuous_probe_output(log_text: str) -> str | None:
         if pos_pat.search(log_text) is not None:
             return None
     return matched_vacuous
-
-
-def _err(msg: str) -> int:
-    print(f"Error: {msg}", file=sys.stderr)
-    return 1
 
 
 def _unquote_git_path(raw: bytes) -> str:
@@ -520,19 +515,15 @@ def _run_optional_checks(
         )
         if err is not None or eff_repo is None:
             return file_passed, None, reports, err or "Could not resolve repository directory."
-        max_src, max_tst, layer_order, baseline = resolve_code_check_config(args, data)
-        if max_src < 0 or max_tst < 0:
-            return file_passed, None, reports, "--max-source-lines and --max-test-lines must be non-negative."
+        layer_order = resolve_code_check_config(args, data)
         ignore_paths = [state_path, state_path.parent / f"{state_path.name}.lock"]
         if log_dir is not None:
             ignore_paths.append(log_dir)
-        code_rules = data.get("code_rules") if isinstance(data.get("code_rules"), dict) else {}
-        repo_base = code_rules.get("repo_baseline") if isinstance(code_rules.get("repo_baseline"), dict) else {}
-        known_dups = repo_base.get("duplicate_hashes") if isinstance(repo_base.get("duplicate_hashes"), list) else None
         code_check_passed, c_report, _, _ = run_code_structure_check(
-            eff_repo, max_source_lines=max_src, max_test_lines=max_tst,
-            layer_order=layer_order, baseline=baseline, ssh_host=eff_ssh,
-            ignore_paths=ignore_paths, known_duplicate_hashes=known_dups,
+            eff_repo,
+            layer_order=layer_order,
+            ssh_host=eff_ssh,
+            ignore_paths=ignore_paths,
         )
         reports.append(c_report)
 

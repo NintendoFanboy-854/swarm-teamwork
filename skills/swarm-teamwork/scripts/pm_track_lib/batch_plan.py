@@ -9,7 +9,6 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .code_checks import DEFAULT_MAX_SOURCE_LINES, DEFAULT_MAX_TEST_LINES
 from .requirements import (
     _resolve_existing_file,
     default_request_anchor,
@@ -34,6 +33,7 @@ from .storage import (
     append_replan_log,
     atomic_write_text,
     compute_file_sha256,
+    err_exit as _err,
     extract_url_host,
     file_lock,
     get_progress_renderer,
@@ -53,11 +53,6 @@ from .storage import (
 )
 from .validation import validate_schedule
 from .worker_commands import _check_active_vendor_cooldown
-
-
-def _err(msg: str) -> int:
-    print(f"Error: {msg}", file=sys.stderr)
-    return 1
 
 
 def _is_int(val: Any) -> bool:
@@ -145,22 +140,15 @@ def _build_init_schedule(
     raw_domains = _parse_str_list(init_cfg.get("blocked_domains"), "init.blocked_domains", errors)
     blocked = parse_blocked_domains(",".join(raw_domains))
 
-    raw_src_limit = init_cfg.get("max_source_lines")
-    raw_tst_limit = init_cfg.get("max_test_lines")
+    for old_key in ("max_source_lines", "max_test_lines"):
+        if old_key in init_cfg:
+            errors.append(
+                f"init.{old_key} is obsolete (per-file line-limit rules were removed; use check-code --diagnose)."
+            )
     raw_layers = init_cfg.get("layer_order")
     code_rules: dict[str, Any] | None = None
-    if raw_src_limit is not None or raw_tst_limit is not None or raw_layers is not None:
-        max_src = DEFAULT_MAX_SOURCE_LINES if raw_src_limit is None else raw_src_limit
-        max_tst = DEFAULT_MAX_TEST_LINES if raw_tst_limit is None else raw_tst_limit
-        if not _is_int(max_src) or max_src < 0 or not _is_int(max_tst) or max_tst < 0:
-            errors.append(
-                "init.max_source_lines and init.max_test_lines must be non-negative integers."
-            )
-            max_src = DEFAULT_MAX_SOURCE_LINES
-            max_tst = DEFAULT_MAX_TEST_LINES
+    if raw_layers is not None:
         code_rules = {
-            "max_source_lines": max_src,
-            "max_test_lines": max_tst,
             "layer_order": _parse_str_list(raw_layers, "init.layer_order", errors),
         }
 

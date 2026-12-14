@@ -1,6 +1,6 @@
-# Wave Lead Guide (v0.8.0)
+# Wave Lead Guide (v0.8.1)
 
-Read as `program-lead`, `orch-m{N}`, `lead-<area>`, or Block B `coordinator`. Manage native `swarm` workers (`status`, `models`, `add`, `model`, `kill`; plus `title` in `coordinator` only) using `schema_version` 3 state (`v0.8.0` drops `schema_version` 1 and 2 compatibility).
+Read as `program-lead`, `orch-m{N}`, `lead-<area>`, or Block B `coordinator`. Manage native `swarm` workers (`status`, `models`, `add`, `model`, `kill`; plus `title` in `coordinator` only) using `schema_version` 3 state (`v0.8.1` drops `schema_version` 1 and 2 compatibility).
 
 ## 1. Wave Orchestration, Subordinate Routing, and Scope Isolation
 
@@ -34,7 +34,7 @@ Keep the locked core goal in `REQUEST.md` fixed. Follow priority order: (1) trut
 
 ## 3. Subtractive Cleanup and Archiving
 
-`check-code` defaults line caps to `0` (disabled unless configured) and checks `--layer-order`, stray files, conflict markers, new cross-file duplicates, unreferenced symbols, and whole-repo line-count and file-count delta. Save a baseline (`check-code --save-baseline`). Before closing a milestone, run `check-code --diagnose` to inspect net source-line delta, duplicates, unreferenced symbols, import coupling, Git churn, and untested directories, then remove dead/duplicate code.
+`check-code` enforces only deterministic structural violations (`--layer-order` upward imports, stray temporary/cache files, and Git merge conflict markers) with no per-file line-limit caps. Run `check-code --save-baseline` to save the file/line baseline (and `--layer-order` if passed) into `schedule.json`. Before closing a milestone, run `check-code --diagnose` to inspect non-blocking diagnostics: whole-repo file/line delta, largest files (`top_largest_files` in `--report-out` JSON), cross-file whole-function duplicate candidates (sorted largest first for human/reviewer judgment without forcing awkward abstractions on legitimate parallel code), unreferenced symbols, import coupling, Git churn, and untested source directories, then remove dead code and clear unintended duplication.
 
 Run `gc` after merges. At wave close, kill children bottom up and record `kill-worker`, then run `close-milestone --id <mid> --seq <board-seq>` (`<board-seq>` = latest board sequence number), `gc --archive-closed-milestones`, `model-stats`, `handoff`, `validate`, and `render`.
 

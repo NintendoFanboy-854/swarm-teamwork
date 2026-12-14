@@ -8,7 +8,6 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .code_checks import DEFAULT_MAX_SOURCE_LINES, DEFAULT_MAX_TEST_LINES
 from .requirements import (
     default_request_anchor, find_req_and_source_warnings, find_unconfirmed_user_check_milestones,
     parse_blocked_domains, validate_req_and_source_links,
@@ -16,7 +15,7 @@ from .requirements import (
 from .storage import (
     CLOSED_MILESTONE_STATUSES, DROPPED_MILESTONE_STATUSES, INACTIVE_TASK_STATUSES, SCHEMA_VERSION,
     VALID_METRIC_OPS, VALID_TASK_KINDS, append_replan_log, atomic_write_text, emit_jit_hints,
-    file_lock, get_progress_renderer, is_milestone_closed, is_milestone_dropped, is_safe_repo_relpath,
+    err_exit as _err, file_lock, get_progress_renderer, is_milestone_closed, is_milestone_dropped, is_safe_repo_relpath,
     is_task_inactive, load_local_catalog_models, load_schedule, normalize_path, parse_csv_list,
     path_matches_scope, record_seq_snapshot, save_schedule, scopes_overlap, sync_runtime_guards,
     utc_now,
@@ -26,11 +25,6 @@ from .validation import (
     find_competitive_inherit_warnings, find_low_quota_warnings, find_worker_reuse_warnings,
     same_competitive_group, validate_schedule,
 )
-
-
-def _err(msg: str) -> int:
-    print(f"Error: {msg}", file=sys.stderr)
-    return 1
 
 
 def _find_unsafe_file_paths(raw_files: str | None) -> list[str]:
@@ -107,17 +101,11 @@ def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
     ssh_host = str(getattr(args, "ssh_host", None) or "").strip() or None
     repo_dir = str(getattr(args, "repo_dir", None) or "").strip() or None
 
-    raw_max_src, raw_max_tst, raw_layers = (
-        getattr(args, "max_source_lines", None), getattr(args, "max_test_lines", None), getattr(args, "layer_order", None),
-    )
+    raw_layers = getattr(args, "layer_order", None)
     code_rules: dict[str, Any] | None = None
-    if raw_max_src is not None or raw_max_tst is not None or raw_layers is not None:
-        max_src = int(raw_max_src) if raw_max_src is not None else DEFAULT_MAX_SOURCE_LINES
-        max_tst = int(raw_max_tst) if raw_max_tst is not None else DEFAULT_MAX_TEST_LINES
-        if max_src < 0 or max_tst < 0:
-            return _err("--max-source-lines and --max-test-lines must be non-negative.")
-        layer_list = parse_csv_list(str(raw_layers), normalize_paths=False) if raw_layers is not None else []
-        code_rules = {"max_source_lines": max_src, "max_test_lines": max_tst, "layer_order": layer_list}
+    if raw_layers is not None:
+        layer_list = parse_csv_list(str(raw_layers), normalize_paths=False)
+        code_rules = {"layer_order": layer_list}
 
     blocked_domains = parse_blocked_domains(getattr(args, "blocked_domains", None))
     data: dict[str, Any] = {

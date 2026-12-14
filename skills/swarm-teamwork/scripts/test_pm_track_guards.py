@@ -493,113 +493,134 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             self.assertIn(verifier_guide.as_posix(), sess3["allowed_read_paths"])
             self.assertIn((art / "reviews").resolve().as_posix(), sess3["allowed_write_paths"])
 
-    def test_init_default_code_rules_and_rejects_profile(self) -> None:
-        # Omitting optional code-rule flags stores schema_version 3 without profile
+    def test_init_default_code_rules_and_rejects_removed_flags(self) -> None:
+        # init persists layer_order in code_rules without removed line-limit fields or profile
         code, _, err = self.run_cli(
             "init", "--project", "RulesApp", "--depth", "1",
-            "--max-source-lines", "800", "--max-test-lines", "1600",
             "--layer-order", "storage,service,cli",
         )
         self.assertEqual(code, 0, err)
         state = self.load_state()
         self.assertEqual(state["schema_version"], 3)
         self.assertNotIn("profile", state)
+        self.assertNotIn("code_baseline", state)
         self.assertEqual(
             state["code_rules"],
             {
-                "max_source_lines": 800,
-                "max_test_lines": 1600,
                 "layer_order": ["storage", "service", "cli"],
             },
         )
 
-        # Obsolete --profile flag is rejected
-        code_bad, _, _ = self.run_cli(
-            "init", "--project", "CustomApp", "--depth", "1", "--profile", "Interface Stubs First",
-        )
-        self.assertNotEqual(code_bad, 0)
+        # Obsolete --profile and removed line-limit flags are rejected on init
+        for bad_init_args in (
+            ("init", "--project", "CustomApp", "--depth", "1", "--profile", "Interface Stubs First"),
+            ("init", "--project", "CustomApp", "--depth", "1", "--max-source-lines", "800"),
+            ("init", "--project", "CustomApp", "--depth", "1", "--max-test-lines", "1600"),
+        ):
+            code_bad, _, _ = self.run_cli(*bad_init_args)
+            self.assertNotEqual(code_bad, 0, f"Expected rejection for {bad_init_args}")
 
-    def test_check_code_line_limits_and_baseline(self) -> None:
-        code_init, _, err_init = self.run_cli("init", "--project", "LineCheckApp", "--depth", "1")
+        # Removed flags are rejected on run-verify and check-code
+        for bad_cmd_args in (
+            ("run-verify", "--task", "T-01", "--max-source-lines", "800"),
+            ("run-verify", "--task", "T-01", "--max-test-lines", "1600"),
+            ("check-code", "--max-source-lines", "800"),
+            ("check-code", "--max-test-lines", "1600"),
+            ("check-code", "--save-rules"),
+            ("check-code", "--allow-duplicates"),
+        ):
+            code_bad, _, _ = self.run_cli(*bad_cmd_args)
+            self.assertNotEqual(code_bad, 0, f"Expected rejection for {bad_cmd_args}")
+
+        # apply-plan rejects obsolete init.max_source_lines and init.max_test_lines
+        for bad_key in ("max_source_lines", "max_test_lines"):
+            plan_sched = self.root / f"plan_{bad_key}.json"
+            plan_obj = {
+                "init": {"project": "ObsPlan", "depth": 1, bad_key: 800},
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
+                    "-f", str(plan_sched), "apply-plan", "--plan-json", json.dumps(plan_obj),
+                ],
+                capture_output=True, text=True, env=dict(os.environ), check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected apply-plan rejection for init.{bad_key}")
+            self.assertIn(f"init.{bad_key}", proc.stderr)
+
+    def test_check_code_baseline_and_layer_order_persistence(self) -> None:
+        code_init, _, err_init = self.run_cli("init", "--project", "BaselineApp", "--depth", "1")
         self.assertEqual(code_init, 0, err_init)
 
-        repo = self.root / "repo_lines"
+        repo = self.root / "repo_baseline"
         (repo / "src").mkdir(parents=True)
         (repo / "tests").mkdir(parents=True)
-        oversized_src = repo / "src" / "large.py"
-        test_file = repo / "tests" / "test_large.py"
-        oversized_src.write_text("\n".join(f"x_{i} = {i}" for i in range(25)) + "\n", encoding="utf-8")
+        lower_src = repo / "src" / "lower.py"
+        upper_src = repo / "src" / "upper.py"
+        test_file = repo / "tests" / "test_app.py"
+        lower_src.write_text("\n".join(f"x_{i} = {i}" for i in range(25)) + "\n", encoding="utf-8")
+        upper_src.write_text("from . import lower\nVAL = lower.x_0\n", encoding="utf-8")
         test_file.write_text("\n".join(f"t_{i} = {i}" for i in range(35)) + "\n", encoding="utf-8")
 
-        rep1 = self.root / "rep_fail.json"
-        # Source file over limit fails with repair hint while test file passes higher test limit
-        code_fail, out_fail, err_fail = self.run_cli(
-            "check-code", "--repo-dir", str(repo),
-            "--max-source-lines", "20", "--max-test-lines", "40",
-            "--report-out", str(rep1),
-        )
-        self.assertEqual(code_fail, 1)
-        self.assertLessEqual(len(out_fail.splitlines()), 25)
-        self.assertIn("[check-code] FAILED", out_fail)
-        res_fail = json.loads(rep1.read_text(encoding="utf-8"))
-        self.assertFalse(res_fail["passed"])
-        self.assertEqual(len(res_fail["violations"]), 1)
-        self.assertIn("[line-limit] src/large.py: 25 lines exceeds source limit 20.", res_fail["violations"][0])
-        self.assertIn("Split cohesive units into smaller modules.", res_fail["violations"][0])
-        self.assertIn("src/large.py", err_fail)
-
-        rep2 = self.root / "rep_test_fail.json"
-        # Lowering --max-test-lines enforces separate limit on test files
-        code_test_fail, out_test_fail, _ = self.run_cli(
-            "check-code", "--repo-dir", str(repo),
-            "--max-source-lines", "30", "--max-test-lines", "30",
-            "--report-out", str(rep2),
-        )
-        self.assertEqual(code_test_fail, 1)
-        self.assertLessEqual(len(out_test_fail.splitlines()), 25)
-        res_test_fail = json.loads(rep2.read_text(encoding="utf-8"))
-        self.assertEqual(len(res_test_fail["violations"]), 1)
-        self.assertIn("tests/test_large.py: 35 lines exceeds test limit 30.", res_test_fail["violations"][0])
-
-        rep3 = self.root / "rep_save.json"
-        # --save-baseline and --save-rules exempt the pre-existing file at its current count
+        rep1 = self.root / "rep_save.json"
+        # --layer-order + --save-baseline persists code_rules.layer_order and repo_baseline cleanly
         code_save, out_save, err_save = self.run_cli(
             "check-code", "--repo-dir", str(repo),
-            "--max-source-lines", "20", "--max-test-lines", "40",
-            "--save-baseline", "--save-rules", "--report-out", str(rep3),
+            "--layer-order", "lower,upper", "--save-baseline",
+            "--report-out", str(rep1),
         )
         self.assertEqual(code_save, 0, err_save)
         self.assertLessEqual(len(out_save.splitlines()), 25)
-        res_save = json.loads(rep3.read_text(encoding="utf-8"))
+        self.assertIn("[check-code] PASSED", out_save)
+        self.assertIn("Saved: baseline", out_save)
+        res_save = json.loads(rep1.read_text(encoding="utf-8"))
         self.assertTrue(res_save["passed"])
         self.assertTrue(res_save["baseline_saved"])
-        self.assertTrue(res_save["rules_saved"])
+        self.assertEqual(res_save["layer_order"], ["lower", "upper"])
+        self.assertNotIn("max_source_lines", res_save)
+        self.assertNotIn("max_test_lines", res_save)
+        self.assertNotIn("rules_saved", res_save)
+
         state = self.load_state()
-        self.assertEqual(state["code_baseline"].get("src/large.py"), 25)
-        self.assertNotIn("tests/test_large.py", state["code_baseline"])
+        self.assertNotIn("code_baseline", state)
+        self.assertEqual(state["code_rules"]["layer_order"], ["lower", "upper"])
+        self.assertNotIn("max_source_lines", state["code_rules"])
+        self.assertNotIn("max_test_lines", state["code_rules"])
+        repo_base = state["code_rules"]["repo_baseline"]
+        self.assertEqual(repo_base["source_files"], 2)
+        self.assertEqual(repo_base["source_lines"], 27)
+        self.assertEqual(repo_base["test_files"], 1)
+        self.assertEqual(repo_base["test_lines"], 35)
+        self.assertIn("saved_at", repo_base)
 
-        rep4 = self.root / "rep_recheck.json"
-        # Re-running with saved rules and baseline passes
-        code_recheck, out_recheck, err_recheck = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--report-out", str(rep4)
+        # Persisted layer_order is reused on subsequent check-code calls and flags upward imports
+        lower_src.write_text(
+            "from . import upper\n" + "\n".join(f"x_{i} = {i}" for i in range(25)) + "\n",
+            encoding="utf-8",
         )
-        self.assertEqual(code_recheck, 0, err_recheck)
-        self.assertIn("[check-code] PASSED", out_recheck)
-        self.assertTrue(json.loads(rep4.read_text(encoding="utf-8"))["passed"])
+        rep2 = self.root / "rep_layer_fail.json"
+        code_layer_fail, out_layer_fail, _ = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--report-out", str(rep2)
+        )
+        self.assertEqual(code_layer_fail, 1)
+        self.assertLessEqual(len(out_layer_fail.splitlines()), 25)
+        res_layer_fail = json.loads(rep2.read_text(encoding="utf-8"))
+        self.assertFalse(res_layer_fail["passed"])
+        self.assertTrue(any("[layer] src/lower.py:1:" in v for v in res_layer_fail["violations"]))
 
-        rep5 = self.root / "rep_grow.json"
-        # Growing the exempted file by 1 line fails again
-        oversized_src.write_text(oversized_src.read_text(encoding="utf-8") + "x_extra = 25\n", encoding="utf-8")
-        code_grow, out_grow, _ = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--report-out", str(rep5)
+        # Removing upward import and growing file lines passes exit 0 with net delta telemetry
+        lower_src.write_text("\n".join(f"x_{i} = {i}" for i in range(30)) + "\n", encoding="utf-8")
+        rep3 = self.root / "rep_grow_ok.json"
+        code_grow, out_grow, err_grow = self.run_cli(
+            "check-code", "--repo-dir", str(repo), "--report-out", str(rep3)
         )
-        self.assertEqual(code_grow, 1)
+        self.assertEqual(code_grow, 0, err_grow)
         self.assertLessEqual(len(out_grow.splitlines()), 25)
-        res_grow = json.loads(rep5.read_text(encoding="utf-8"))
-        self.assertFalse(res_grow["passed"])
-        self.assertTrue(
-            any("src/large.py: 26 lines exceeds source limit 25." in v for v in res_grow["violations"])
-        )
+        self.assertIn("[check-code] PASSED", out_grow)
+        self.assertIn("source_lines=+5", out_grow)
+        res_grow = json.loads(rep3.read_text(encoding="utf-8"))
+        self.assertTrue(res_grow["passed"])
+        self.assertEqual(res_grow["net_delta"]["source_lines"], 5)
 
     def test_check_code_layer_order_multi_language(self) -> None:
         repo = self.root / "repo_layers"
@@ -689,7 +710,6 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         self.assertEqual(
             self.run_cli(
                 "init", "--project", "CodeCheckInt", "--depth", "1", "--repo-dir", str(repo),
-                "--max-source-lines", "100", "--max-test-lines", "200",
                 "--layer-order", "core,app",
             )[0],
             0,
@@ -1159,7 +1179,6 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             "python -B pm_track.py set-metric --name fps --op max --target 60",
             "python -B pm_track.py sync-models --models-json models.json",
             "python -B pm_track.py check-code --repo-dir . --save-baseline",
-            "python -B pm_track.py check-code --repo-dir . --save-rules",
             "type C:\\Users\\me\\.gemini\\config\\swarm-teamwork\\runtime-guards.json",
             "git status && python -B skills/swarm-teamwork/scripts/pm_track.py init --project X",
         ]
@@ -1185,6 +1204,7 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             "python -B skills/swarm-teamwork/scripts/pm_track.py --file /tmp/init/schedule.json validate",
             "python -B skills/swarm-teamwork/scripts/pm_track.py check-schema -f schedule.json",
             "python -B skills/swarm-teamwork/scripts/pm_track.py check-code --repo-dir .",
+            "python -B skills/swarm-teamwork/scripts/pm_track.py check-code --repo-dir . --diagnose",
             "python -B skills/swarm-teamwork/scripts/pm_track.py handoff --out HANDOFF.md",
         ]
         for cmd in allowed_cmds:

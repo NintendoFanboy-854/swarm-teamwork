@@ -871,6 +871,8 @@ class TestPMTrackV070(PMTrackTestBase):
             "compute_req_change_cost",
             "cmd_set_profile",
             "cmd_set_seq",
+            "DEFAULT_MAX_SOURCE_LINES",
+            "DEFAULT_MAX_TEST_LINES",
         ):
             self.assertNotIn(removed_name, exported)
             self.assertFalse(hasattr(pm_track_lib, removed_name))
@@ -1208,6 +1210,12 @@ class TestPMTrackV070(PMTrackTestBase):
                         "REQ-2": {"id": "REQ-2", "kind": "could", "title": "Old could", "status": "active"},
                     },
                     "sources": {},
+                    "code_baseline": {"src/big.py": 1100},
+                    "code_rules": {
+                        "max_source_lines": 800,
+                        "max_test_lines": 1600,
+                        "layer_order": ["storage"],
+                    },
                 },
                 indent=2,
             ),
@@ -1252,10 +1260,49 @@ class TestPMTrackV070(PMTrackTestBase):
             "requirements.REQ-1.kind is 'should'",
             "requirements.REQ-2.kind is 'could'",
             "models.m-cost.cost_tier",
+            "obsolete top-level key 'code_baseline'",
+            "code_rules.max_source_lines",
+            "code_rules.max_test_lines",
         ):
             self.assertIn(token, proc_obs.stderr)
         with self.assertRaises(ValueError):
             pm_track_lib.load_local_catalog_models(obsolete_cat, strict=True)
+        with self.assertRaises(ValueError):
+            pm_track.load_schedule(obsolete_sched)
+
+        # Schedule with only code_rules.max_source_lines / max_test_lines is also rejected on load
+        obsolete_rules_sched = self.root / "obsolete_code_rules_schedule.json"
+        obsolete_rules_sched.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "project": "ObsRules",
+                    "depth": 1,
+                    "wip_limits": {"author": 3, "review": 2},
+                    "integrity_mode": "development",
+                    "last_milestone_seq": 0,
+                    "milestones": {},
+                    "tasks": {},
+                    "workers": {},
+                    "issues": {},
+                    "metrics": {},
+                    "completion_history": [],
+                    "replan_log": [],
+                    "vendor_cooldowns": {},
+                    "request_anchor": {"locked": False},
+                    "requirements": {},
+                    "sources": {},
+                    "code_rules": {
+                        "max_source_lines": 800,
+                        "max_test_lines": 1600,
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            pm_track.load_schedule(obsolete_rules_sched)
 
     def test_strict_schema_v3_rejection_on_v1_and_v2_schedule_and_catalog(self) -> None:
         # Reject both v1 and v2 schedule.json on load_schedule, validate, render, and add-task

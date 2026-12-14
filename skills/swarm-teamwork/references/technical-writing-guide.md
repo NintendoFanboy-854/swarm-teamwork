@@ -1,4 +1,4 @@
-# Technical Writing and Cold-Review Guide (v0.8.0)
+# Technical Writing and Cold-Review Guide (v0.8.1)
 
 `coordinator` or a wave lead assigns this guide alongside a worker's role guide when drafting, editing, plotting, or reviewing standalone external deliverables: papers, abstracts, highlights, figures, plots, tables, captions, technical reports, or external guides.
 

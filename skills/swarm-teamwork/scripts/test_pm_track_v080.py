@@ -72,9 +72,10 @@ class TestPMTrackV080(PMTrackTestBase):
         (repo / "src" / "pkg").mkdir(parents=True)
         (repo / "src" / "untested_mod").mkdir(parents=True)
         (repo / "web").mkdir(parents=True)
+        (repo / "cpp").mkdir(parents=True)
         (repo / "tests").mkdir(parents=True)
 
-        # 1. Default max_source_lines == 0 / max_test_lines == 0 allows a 1100-line file
+        # 1. Large files (1100 lines) pass exit 0 without any per-file line-limit keys
         big_src = repo / "src" / "big.py"
         big_src.write_text("\n".join(f"VAL_{i} = {i}" for i in range(1100)) + "\n", encoding="utf-8")
         (repo / "tests" / "test_big.py").write_text("assert True\n", encoding="utf-8")
@@ -91,20 +92,21 @@ class TestPMTrackV080(PMTrackTestBase):
         self.assertLessEqual(len(out_def.splitlines()), 25)
         def_json = json.loads(rep_def.read_text(encoding="utf-8"))
         self.assertTrue(def_json["passed"])
-        self.assertEqual(def_json["max_source_lines"], 0)
-        self.assertEqual(def_json["max_test_lines"], 0)
+        self.assertNotIn("max_source_lines", def_json)
+        self.assertNotIn("max_test_lines", def_json)
 
-        # Explicit --max-source-lines 1000 flags the 1100-line file
-        rep_lim = self.root / "rep_lim.json"
-        rc_lim, _, _ = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--max-source-lines", "1000",
-            "--report-out", str(rep_lim),
-        )
-        self.assertEqual(rc_lim, 1)
-        lim_viols = json.loads(rep_lim.read_text(encoding="utf-8"))["violations"]
-        self.assertTrue(any("[line-limit] src/big.py: 1100 lines exceeds source limit 1000." in v for v in lim_viols))
+        # Removed flags are rejected with non-zero exit codes
+        for bad_flags in (
+            ("--max-source-lines", "1000"),
+            ("--max-test-lines", "1000"),
+            ("--save-rules",),
+            ("--allow-duplicates",),
+        ):
+            rc_bad, _, _ = self.run_cli("check-code", "--repo-dir", str(repo), *bad_flags)
+            self.assertNotEqual(rc_bad, 0, f"Expected non-zero exit for check-code {bad_flags}")
 
-        # 2. Cross-file AST-normalized Python duplicates (>= 8 statements, renamed vars, different docstrings)
+        # 2. Cross-file whole-function Python AST duplicates (>= 2 statements, renamed vars, different docstrings)
+        #    plus a smaller 2-statement duplicate and a 1-statement stub that must be skipped
         dup_py_a = (
             "def compute_alpha(items, scale):\n"
             '    """First docstring."""\n'
@@ -117,7 +119,12 @@ class TestPMTrackV080(PMTrackTestBase):
             "            count += 1\n"
             "    if count == 0:\n"
             "        return 0\n"
-            "    return total / count\n"
+            "    return total / count\n\n"
+            "def pair_step_a(x):\n"
+            "    doubled = x * 2\n"
+            "    return doubled + 1\n\n"
+            "def tiny_py_stub(x):\n"
+            "    return x + 1\n"
         )
         dup_py_b = (
             "def compute_beta(values, factor):\n"
@@ -131,12 +138,17 @@ class TestPMTrackV080(PMTrackTestBase):
             "            num += 1\n"
             "    if num == 0:\n"
             "        return 0\n"
-            "    return acc / num\n"
+            "    return acc / num\n\n"
+            "def pair_step_b(val):\n"
+            "    scaled = val * 2\n"
+            "    return scaled + 1\n\n"
+            "def tiny_py_stub_copy(val):\n"
+            "    return val + 1\n"
         )
         (repo / "src" / "pkg" / "dup_a.py").write_text(dup_py_a, encoding="utf-8")
         (repo / "src" / "pkg" / "dup_b.py").write_text(dup_py_b, encoding="utf-8")
 
-        # Cross-file 12-line non-Python sliding-window duplicate in TypeScript
+        # Cross-file whole-function brace-delimited duplicates in TypeScript (>= 2 stmts) + 1-stmt stub
         ts_block = "\n".join(
             [
                 "export function normalizeRows(rows: number[]): number[] {",
@@ -151,10 +163,31 @@ class TestPMTrackV080(PMTrackTestBase):
                 "  }",
                 "  return out;",
                 "}",
+                "",
+                "export function tinyTsStub(x: number): number {",
+                "  return x + 1;",
+                "}",
             ]
         )
         (repo / "web" / "one.ts").write_text("// comment A\n" + ts_block + "\n", encoding="utf-8")
         (repo / "web" / "two.ts").write_text("// comment B\n" + ts_block + "\n", encoding="utf-8")
+
+        # Cross-file whole-function brace-delimited duplicates in C++ (>= 2 stmts) + 1-stmt stub
+        cpp_block = "\n".join(
+            [
+                "int accumulate_values(int a, int b) {",
+                "  int total = a + b;",
+                "  int adjusted = total * 2;",
+                "  return adjusted - 1;",
+                "}",
+                "",
+                "int tiny_cpp_stub(int x) {",
+                "  return x + 1;",
+                "}",
+            ]
+        )
+        (repo / "cpp" / "alpha.cpp").write_text("// cpp A\n" + cpp_block + "\n", encoding="utf-8")
+        (repo / "cpp" / "beta.cpp").write_text("// cpp B\n" + cpp_block + "\n", encoding="utf-8")
 
         # 3. Unreferenced top-level and private helpers vs referenced and __all__-exported helpers
         helpers_py = (
@@ -175,10 +208,15 @@ class TestPMTrackV080(PMTrackTestBase):
         consumer_py = (
             "from . import helpers\n"
             "from .helpers import called_helper\n"
-            "from .dup_a import compute_alpha\n"
-            "from .dup_b import compute_beta\n\n"
+            "from .dup_a import compute_alpha, pair_step_a, tiny_py_stub\n"
+            "from .dup_b import compute_beta, pair_step_b, tiny_py_stub_copy\n\n"
             "def run_all():\n"
-            "    return called_helper() + helpers.attr_helper() + compute_alpha([1], 2) + compute_beta([1], 2)\n"
+            "    return (\n"
+            "        called_helper() + helpers.attr_helper()\n"
+            "        + compute_alpha([1], 2) + compute_beta([1], 2)\n"
+            "        + pair_step_a(1) + pair_step_b(1)\n"
+            "        + tiny_py_stub(1) + tiny_py_stub_copy(1)\n"
+            "    )\n"
         )
         (repo / "src" / "pkg" / "consumer.py").write_text(consumer_py, encoding="utf-8")
         (repo / "src" / "untested_mod" / "orphan.py").write_text(
@@ -194,18 +232,49 @@ class TestPMTrackV080(PMTrackTestBase):
             _git(repo, "add", "src/pkg/consumer.py")
             _git(repo, "commit", "-m", "wire consumer")
 
-        # Duplicate blocks fail without baseline or --allow-duplicates
+        # Duplicate blocks and large files are non-blocking diagnostics (exit 0)
         rep_dup = self.root / "rep_dup.json"
-        rc_dup, out_dup, _ = self.run_cli(
+        rc_dup, out_dup, err_dup = self.run_cli(
             "check-code", "--repo-dir", str(repo), "--diagnose", "--report-out", str(rep_dup)
         )
-        self.assertEqual(rc_dup, 1)
+        self.assertEqual(rc_dup, 0, err_dup)
         self.assertLessEqual(len(out_dup.splitlines()), 25)
+        self.assertIn("Top largest files:", out_dup)
+        self.assertIn("src/big.py (1100L)", out_dup)
         dup_data = json.loads(rep_dup.read_text(encoding="utf-8"))
-        dup_kinds = {c["kind"] for c in dup_data["duplicate_blocks"]}
+        self.assertTrue(dup_data["passed"])
+        self.assertEqual(dup_data["violations"], [])
+
+        dup_clusters = dup_data["duplicate_blocks"]
+        dup_kinds = {c["kind"] for c in dup_clusters}
         self.assertIn("python-ast", dup_kinds)
-        self.assertIn("text-window", dup_kinds)
-        self.assertTrue(any("[duplicate-block]" in v for v in dup_data["violations"]))
+        self.assertIn("brace-function", dup_kinds)
+        self.assertNotIn("text-window", dup_kinds)
+
+        # Confirm >= 2-statement Python, TS, and C++ functions are reported while 1-statement stubs are skipped
+        dup_symbols = {item["symbol"] for c in dup_clusters for item in c["files"]}
+        self.assertIn("compute_alpha", dup_symbols)
+        self.assertIn("compute_beta", dup_symbols)
+        self.assertIn("pair_step_a", dup_symbols)
+        self.assertIn("pair_step_b", dup_symbols)
+        self.assertIn("normalizeRows", dup_symbols)
+        self.assertIn("accumulate_values", dup_symbols)
+        self.assertNotIn("tiny_py_stub", dup_symbols)
+        self.assertNotIn("tiny_py_stub_copy", dup_symbols)
+        self.assertNotIn("tinyTsStub", dup_symbols)
+        self.assertNotIn("tiny_cpp_stub", dup_symbols)
+
+        # Confirm duplicate clusters are sorted descending by (max_line_span, distinct_file_count, hash)
+        sort_keys = [
+            (
+                max((int(item.get("line_span", 0)) for item in c["files"]), default=0),
+                len({item["path"] for item in c["files"]}),
+                c["hash"],
+            )
+            for c in dup_clusters
+        ]
+        self.assertEqual(sort_keys, sorted(sort_keys, reverse=True))
+        self.assertGreater(sort_keys[0][0], sort_keys[-1][0])
 
         # Verify unreferenced symbol precision
         unref_names = {item["symbol"] for item in dup_data["unreferenced_symbols"]}
@@ -215,34 +284,34 @@ class TestPMTrackV080(PMTrackTestBase):
         self.assertNotIn("attr_helper", unref_names)
         self.assertNotIn("exported_helper", unref_names)
 
-        # Verify --diagnose sections
+        # Verify --diagnose sections including top_largest_files
         diag = dup_data["diagnose"]
         self.assertIsInstance(diag, dict)
+        self.assertTrue(len(diag["top_largest_files"]) >= 1)
+        self.assertEqual(diag["top_largest_files"][0]["path"], "src/big.py")
+        self.assertEqual(diag["top_largest_files"][0]["lines"], 1100)
+        self.assertFalse(diag["top_largest_files"][0]["is_test"])
+        largest_counts = [row["lines"] for row in diag["top_largest_files"]]
+        self.assertEqual(largest_counts, sorted(largest_counts, reverse=True))
         self.assertTrue(len(diag["top_import_coupling"]) >= 1)
         if has_git:
             self.assertTrue(len(diag["top_git_churn"]) >= 1)
         self.assertIn("src/untested_mod", diag["untested_source_dirs"])
 
-        # --allow-duplicates passes exit 0 while keeping duplicate_blocks in JSON telemetry
-        rep_allow = self.root / "rep_allow.json"
-        rc_allow, out_allow, err_allow = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--allow-duplicates", "--report-out", str(rep_allow)
-        )
-        self.assertEqual(rc_allow, 0, err_allow)
-        self.assertLessEqual(len(out_allow.splitlines()), 25)
-        allow_data = json.loads(rep_allow.read_text(encoding="utf-8"))
-        self.assertTrue(allow_data["passed"])
-        self.assertGreaterEqual(len(allow_data["duplicate_blocks"]), 2)
-
-        # --save-baseline saves duplicate_hashes and repo_baseline so subsequent check-code passes
+        # --layer-order + --save-baseline saves layer_order and repo_baseline without max_*_lines
         rc_save, out_save, err_save = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--save-baseline"
+            "check-code", "--repo-dir", str(repo),
+            "--layer-order", "pkg,untested_mod", "--save-baseline",
         )
         self.assertEqual(rc_save, 0, err_save)
         self.assertIn("Saved: baseline", out_save)
         state = self.load_state()
+        self.assertEqual(state["code_rules"]["layer_order"], ["pkg", "untested_mod"])
+        self.assertNotIn("max_source_lines", state["code_rules"])
+        self.assertNotIn("max_test_lines", state["code_rules"])
         repo_base = state["code_rules"]["repo_baseline"]
-        self.assertGreaterEqual(len(repo_base["duplicate_hashes"]), 2)
+        self.assertGreater(repo_base["source_lines"], 1100)
+        self.assertNotIn("duplicate_hashes", repo_base)
 
         # Grow repo by 10 lines -> check-code passes and persists net delta for render and handoff
         (repo / "src" / "untested_mod" / "orphan.py").write_text(
@@ -273,7 +342,10 @@ class TestPMTrackV080(PMTrackTestBase):
         self.assertNotIn("\x21", ho_md)
         self.assertNotIn("\u2014", ho_md)
 
-        # 4. Detect Git merge conflict markers and stray .pyc / __pycache__
+        # 4. Hard exit 1 violations: [layer], [conflict-marker], and [stray-file]
+        (repo / "src" / "pkg" / "helpers.py").write_text(
+            "from ..untested_mod import orphan\n" + helpers_py, encoding="utf-8"
+        )
         conflict_file = repo / "src" / "conflict.py"
         marker_start = "<" * 7 + " HEAD\n"
         marker_end = ">" * 7 + " feature\n"
@@ -293,6 +365,7 @@ class TestPMTrackV080(PMTrackTestBase):
         )
         self.assertEqual(rc_conf, 1)
         conf_viols = json.loads(rep_conf.read_text(encoding="utf-8"))["violations"]
+        self.assertTrue(any("[layer] src/pkg/helpers.py:1:" in v for v in conf_viols))
         self.assertTrue(any("[conflict-marker] src/conflict.py:2:" in v for v in conf_viols))
         self.assertTrue(any("[conflict-marker] src/conflict.py:6:" in v for v in conf_viols))
         self.assertTrue(any("[stray-file] src/__pycache__:" in v for v in conf_viols))

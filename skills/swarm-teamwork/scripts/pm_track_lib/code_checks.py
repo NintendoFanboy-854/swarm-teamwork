@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import copy
 import hashlib
 import json
@@ -14,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 from typing import Any
 
 from .storage import (
@@ -26,9 +28,6 @@ from .storage import (
     save_schedule,
     utc_now,
 )
-
-DEFAULT_MAX_SOURCE_LINES = 0
-DEFAULT_MAX_TEST_LINES = 0
 
 _SKIP_DIRS = {
     ".git",
@@ -68,7 +67,7 @@ _SOURCE_EXTS = {
 
 _CPP_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cu", ".cuh"}
 _JS_TS_EXTS = {".js", ".jsx", ".ts", ".tsx"}
-_WINDOW_DUP_EXTS = _CPP_EXTS | _JS_TS_EXTS | {".rs", ".go"}
+_BRACE_DUP_EXTS = _CPP_EXTS | _JS_TS_EXTS | {".rs", ".go"}
 
 _FS_STRAY_EXTS = {".pyc", ".pyo", ".orig", ".rej", ".swp", ".bak", ".tmp"}
 _GIT_UNTRACKED_STRAY_EXTS = {
@@ -84,8 +83,74 @@ _GIT_UNTRACKED_STRAY_EXTS = {
 }
 
 _CONFLICT_MARKERS = ("<" * 7 + " ", ">" * 7 + " ")
-_PY_DUP_MIN_STMTS = 8
-_TEXT_DUP_WINDOW_LINES = 12
+_BRACE_EXCLUDED_HEADERS = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "match",
+        "loop",
+        "struct",
+        "enum",
+        "class",
+        "interface",
+        "namespace",
+        "mod",
+        "type",
+        "impl",
+        "try",
+        "finally",
+        "do",
+    }
+)
+_BRACE_LEADING_QUALIFIERS = frozenset(
+    {
+        "pub",
+        "export",
+        "default",
+        "abstract",
+        "declare",
+        "unsafe",
+        "async",
+        "static",
+        "extern",
+        "inline",
+        "virtual",
+        "constexpr",
+        "const",
+        "friend",
+        "explicit",
+        "public",
+        "private",
+        "protected",
+        "override",
+        "final",
+        "typedef",
+        "typename",
+        "template",
+    }
+)
+_BRACE_GO_FN_RE = re.compile(
+    r"\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\("
+)
+_BRACE_RUST_FN_RE = re.compile(
+    r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("
+)
+_BRACE_JS_FN_RE = re.compile(
+    r"\bfunction\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\("
+)
+_BRACE_ARROW_NAME_RE = re.compile(
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\(|[A-Za-z_$])"
+)
+_BRACE_GEN_FN_RE = re.compile(
+    r"([A-Za-z_~$][A-Za-z0-9_$]*(?:::[~A-Za-z_][A-Za-z0-9_]*)?)\s*(?:<[^<>]*>)?\s*$"
+)
+_RUST_CHAR_LIT_RE = re.compile(
+    r"^'(?:[^'\\\n]|\\(?:.|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}))'"
+)
 
 _CPP_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 _JS_IMPORT_FROM_RE = re.compile(
@@ -399,17 +464,20 @@ class _LocalNameNormalizer(ast.NodeTransformer):
         return node
 
 
-def _hash_python_function(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
-    """Return a 16-hex normalized AST hash for functions with at least 8 statements."""
+def _hash_python_function(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[str, int] | None:
+    """Return (16-hex AST hash, statement_count) for functions with at least 2 statements."""
     stripped = _strip_leading_docstring(list(func_node.body))
-    if _count_ast_statements(stripped) < _PY_DUP_MIN_STMTS:
+    stmt_count = _count_ast_statements(stripped)
+    if stmt_count < 2:
         return None
     local_names = _collect_local_names(func_node)
     body_copy = copy.deepcopy(stripped)
     norm_mod = ast.Module(body=body_copy, type_ignores=[])
     norm_mod = _LocalNameNormalizer(local_names).visit(norm_mod)
     dumped = ast.dump(norm_mod, include_attributes=False)
-    return hashlib.sha256(dumped.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(dumped.encode("utf-8")).hexdigest()[:16], stmt_count
 
 
 def _detect_python_duplicates(
@@ -421,28 +489,36 @@ def _detect_python_duplicates(
         tree = py_source_trees[rel_file]
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                digest = _hash_python_function(node)
-                if digest is not None:
+                hashed = _hash_python_function(node)
+                if hashed is not None:
+                    digest, stmt_count = hashed
+                    start_line = int(node.lineno)
+                    end_line = int(getattr(node, "end_lineno", start_line) or start_line)
                     buckets.setdefault(digest, []).append(
                         {
                             "path": rel_file,
-                            "start_line": int(node.lineno),
-                            "end_line": int(getattr(node, "end_lineno", node.lineno) or node.lineno),
+                            "start_line": start_line,
+                            "end_line": end_line,
+                            "line_span": max(1, end_line - start_line + 1),
+                            "statement_count": stmt_count,
                             "symbol": node.name,
                         }
                     )
             elif isinstance(node, ast.ClassDef):
                 for member in node.body:
                     if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        digest = _hash_python_function(member)
-                        if digest is not None:
+                        hashed = _hash_python_function(member)
+                        if hashed is not None:
+                            digest, stmt_count = hashed
+                            start_line = int(member.lineno)
+                            end_line = int(getattr(member, "end_lineno", start_line) or start_line)
                             buckets.setdefault(digest, []).append(
                                 {
                                     "path": rel_file,
-                                    "start_line": int(member.lineno),
-                                    "end_line": int(
-                                        getattr(member, "end_lineno", member.lineno) or member.lineno
-                                    ),
+                                    "start_line": start_line,
+                                    "end_line": end_line,
+                                    "line_span": max(1, end_line - start_line + 1),
+                                    "statement_count": stmt_count,
                                     "symbol": f"{node.name}.{member.name}",
                                 }
                             )
@@ -456,50 +532,311 @@ def _detect_python_duplicates(
     return clusters
 
 
-def _detect_text_window_duplicates(
-    non_py_sources: dict[str, str],
-) -> list[dict[str, Any]]:
-    """Detect exact 12-line normalized sliding-window matches across non-test non-Python files."""
-    window_buckets: dict[str, list[dict[str, Any]]] = {}
-    for rel_file in sorted(non_py_sources):
-        text = non_py_sources[rel_file]
-        cleaned: list[tuple[int, str]] = []
-        in_block = False
-        for lineno, raw_line in enumerate(text.splitlines(), start=1):
-            code_part, in_block = _strip_c_comments(raw_line, in_block)
-            norm = " ".join(code_part.split())
-            if norm:
-                cleaned.append((lineno, norm))
-        if len(cleaned) < _TEXT_DUP_WINDOW_LINES:
+def _skip_string_literal(text: str, idx: int, ext: str) -> int:
+    """If text[idx] starts a string or char literal, return index after closing quote else idx."""
+    n = len(text)
+    ch = text[idx]
+    if ch == '"':
+        j = idx + 1
+        while j < n:
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if text[j] == '"':
+                return j + 1
+            if text[j] == "\n":
+                return j
+            j += 1
+        return n
+    if ch == "`" and (ext in _JS_TS_EXTS or ext == ".go"):
+        j = idx + 1
+        while j < n:
+            if ext in _JS_TS_EXTS and text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if text[j] == "`":
+                return j + 1
+            j += 1
+        return n
+    if ch == "'":
+        if ext == ".rs":
+            m = _RUST_CHAR_LIT_RE.match(text[idx : idx + 16])
+            return idx + m.end() if m else idx
+        if ext in _CPP_EXTS and idx > 0 and text[idx - 1].isalnum():
+            return idx
+        j = idx + 1
+        while j < n:
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if text[j] == "'":
+                return j + 1
+            if text[j] == "\n":
+                return idx
+            j += 1
+        return idx
+    return idx
+
+
+def _strip_c_comments_preserve_lines(text: str, ext: str) -> str:
+    """Replace // and /* ... */ comments with spaces while preserving newlines and string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'", "`"):
+            nxt = _skip_string_literal(text, i, ext)
+            if nxt > i:
+                out.append(text[i:nxt])
+                i = nxt
+                continue
+        if ch == "/" and i + 1 < n:
+            nxt_ch = text[i + 1]
+            if nxt_ch == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    out.append(" ")
+                    i += 1
+                continue
+            if nxt_ch == "*":
+                out.append("  ")
+                i += 2
+                while i < n:
+                    if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                        out.append("  ")
+                        i += 2
+                        break
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_matching_brace(clean: str, open_idx: int, ext: str) -> int:
+    """Return index of '}' matching clean[open_idx] == '{', or -1 if unmatched."""
+    depth = 0
+    i = open_idx
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch in ('"', "'", "`"):
+            nxt = _skip_string_literal(clean, i, ext)
+            if nxt > i:
+                i = nxt
+                continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _has_top_level_assignment(header: str) -> bool:
+    """Return True if header contains an assignment '=' outside parens/angles (excluding ==, !=, <=, >=, =>, operator=)."""
+    depth_p = 0
+    depth_a = 0
+    i = 0
+    n = len(header)
+    while i < n:
+        ch = header[i]
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p = max(0, depth_p - 1)
+        elif ch == "<":
+            depth_a += 1
+        elif ch == ">":
+            depth_a = max(0, depth_a - 1)
+        elif ch == "=" and depth_p == 0 and depth_a == 0:
+            prev_ch = header[i - 1] if i > 0 else ""
+            next_ch = header[i + 1] if i + 1 < n else ""
+            if next_ch in ("=", ">") or prev_ch in ("=", "!", "<", ">"):
+                i += 2 if next_ch in ("=", ">") else 1
+                continue
+            prefix = header[:i].rstrip()
+            if not prefix.endswith("operator"):
+                return True
+        i += 1
+    return False
+
+
+def _parse_brace_function_header(raw_header: str, ext: str) -> tuple[str | None, int]:
+    """Classify header before '{'. Returns (symbol_or_empty, header_offset_in_raw) or (None, 0)."""
+    lines = raw_header.splitlines(keepends=True)
+    offset = 0
+    start_idx = 0
+    while start_idx < len(lines):
+        s = lines[start_idx].strip()
+        if (
+            not s
+            or s.startswith("#")
+            or s.startswith("@")
+            or s.startswith("package ")
+            or s.startswith("import ")
+            or s.startswith("using ")
+            or re.match(r"^(?:public|private|protected)\s*:$", s)
+        ):
+            offset += len(lines[start_idx])
+            start_idx += 1
             continue
-        for idx in range(len(cleaned) - _TEXT_DUP_WINDOW_LINES + 1):
-            chunk = cleaned[idx : idx + _TEXT_DUP_WINDOW_LINES]
-            joined = "\n".join(line_text for _, line_text in chunk)
-            digest = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
-            window_buckets.setdefault(digest, []).append(
-                {
-                    "path": rel_file,
-                    "start_line": chunk[0][0],
-                    "end_line": chunk[-1][0],
-                    "symbol": f"lines {chunk[0][0]}-{chunk[-1][0]}",
-                }
-            )
+        break
+    trimmed_block = "".join(lines[start_idx:])
+    lead_ws = len(trimmed_block) - len(trimmed_block.lstrip())
+    header = trimmed_block.strip()
+    header_offset = offset + lead_ws
+    if not header:
+        return None, 0
+
+    if ext == ".go":
+        fn_matches = list(re.finditer(r"\bfunc\b", header))
+        if not fn_matches:
+            return None, 0
+        last_fn = fn_matches[-1]
+        header = header[last_fn.start() :]
+        header_offset += last_fn.start()
+        m_go = _BRACE_GO_FN_RE.match(header)
+        return (m_go.group(1) if m_go else ""), header_offset
+
+    if ext == ".rs":
+        fn_matches = list(re.finditer(r"\bfn\b", header))
+        if not fn_matches:
+            return None, 0
+        last_fn = fn_matches[-1]
+        line_start = header.rfind("\n", 0, last_fn.start()) + 1
+        sub_header = header[line_start:]
+        sub_ws = len(sub_header) - len(sub_header.lstrip())
+        header = sub_header.strip()
+        header_offset += line_start + sub_ws
+        m_rs = _BRACE_RUST_FN_RE.search(header)
+        return (m_rs.group(1) if m_rs else ""), header_offset
+
+    if "(" not in header and "=>" not in header:
+        return None, 0
+
+    norm_head = re.sub(r"\bpub\s*\([^)]*\)", "pub", header)
+    norm_head = re.sub(r"\btemplate\s*<[^>]*>", "", norm_head).strip()
+    norm_head = re.sub(r"^(?:public|private|protected)\s*:\s*", "", norm_head).strip()
+
+    first_paren = norm_head.find("(")
+    before_paren = norm_head[:first_paren] if first_paren != -1 else norm_head
+    lead_tokens = re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", before_paren)
+    if not lead_tokens:
+        if "=>" not in header:
+            return None, 0
+    else:
+        first_non_qual = next(
+            (tok for tok in lead_tokens if tok not in _BRACE_LEADING_QUALIFIERS),
+            lead_tokens[0],
+        )
+        if first_non_qual in _BRACE_EXCLUDED_HEADERS:
+            if not (first_non_qual == "struct" and first_paren != -1 and len(lead_tokens) >= 3):
+                return None, 0
+        if first_non_qual == "return":
+            return None, 0
+        if lead_tokens[-1] in _BRACE_EXCLUDED_HEADERS:
+            return None, 0
+
+    if "=>" in header:
+        m_arr = _BRACE_ARROW_NAME_RE.search(header)
+        return (m_arr.group(1) if m_arr else ""), header_offset
+
+    if _has_top_level_assignment(header) and not re.search(r"\bfunction\b", header):
+        return None, 0
+
+    if ext in _JS_TS_EXTS:
+        m_js = _BRACE_JS_FN_RE.search(header)
+        if m_js:
+            return m_js.group(1), header_offset
+
+    m_gen = _BRACE_GEN_FN_RE.search(before_paren)
+    if m_gen:
+        sym = m_gen.group(1)
+        if sym in _BRACE_EXCLUDED_HEADERS:
+            return None, 0
+        return sym, header_offset
+    return "", header_offset
+
+
+def _detect_brace_function_duplicates(
+    brace_sources: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Cluster exact normalized whole-function bodies across non-test brace-delimited files."""
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for rel_file in sorted(brace_sources):
+        text = brace_sources[rel_file]
+        ext = Path(rel_file).suffix.lower()
+        clean = _strip_c_comments_preserve_lines(text, ext)
+        line_starts = [0]
+        for idx, ch in enumerate(clean):
+            if ch == "\n":
+                line_starts.append(idx + 1)
+
+        n = len(clean)
+        i = 0
+        stmt_start = 0
+        paren_depth = 0
+        while i < n:
+            ch = clean[i]
+            if ch in ('"', "'", "`"):
+                nxt = _skip_string_literal(clean, i, ext)
+                if nxt > i:
+                    i = nxt
+                    continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch in (";", "}") and paren_depth == 0:
+                stmt_start = i + 1
+            elif ch == "{" and paren_depth == 0:
+                close_idx = _find_matching_brace(clean, i, ext)
+                if close_idx == -1:
+                    break
+                raw_header = clean[stmt_start:i]
+                sym, rel_offset = _parse_brace_function_header(raw_header, ext)
+                if sym is not None:
+                    start_line = bisect.bisect_right(line_starts, stmt_start + rel_offset)
+                    end_line = bisect.bisect_right(line_starts, close_idx)
+                    inner = clean[i + 1 : close_idx]
+                    norm_lines = [
+                        norm for raw_ln in inner.splitlines() if (norm := " ".join(raw_ln.split()))
+                    ]
+                    code_lines = [ln for ln in norm_lines if ln not in ("{", "}", "};")]
+                    semi_stmts = [
+                        part.strip()
+                        for ln in code_lines
+                        for part in ln.split(";")
+                        if part.strip() and part.strip() not in ("{", "}")
+                    ]
+                    if len(code_lines) >= 2 or len(semi_stmts) >= 2:
+                        digest = hashlib.sha256("\n".join(norm_lines).encode("utf-8")).hexdigest()[:16]
+                        buckets.setdefault(digest, []).append(
+                            {
+                                "path": rel_file,
+                                "start_line": start_line,
+                                "end_line": end_line,
+                                "line_span": max(1, end_line - start_line + 1),
+                                "symbol": sym or f"lines {start_line}-{end_line}",
+                            }
+                        )
+                    i = close_idx + 1
+                    stmt_start = i
+                    continue
+                stmt_start = i + 1
+            i += 1
 
     clusters: list[dict[str, Any]] = []
-    seen_file_spans: set[tuple[tuple[str, int], ...]] = set()
-    for digest in sorted(window_buckets):
-        entries = window_buckets[digest]
-        by_file: dict[str, dict[str, Any]] = {}
-        for item in entries:
-            by_file.setdefault(item["path"], item)
-        if len(by_file) < 2:
-            continue
-        ordered = [by_file[p] for p in sorted(by_file)]
-        span_key = tuple((item["path"], item["start_line"] // _TEXT_DUP_WINDOW_LINES) for item in ordered)
-        if span_key in seen_file_spans:
-            continue
-        seen_file_spans.add(span_key)
-        clusters.append({"hash": digest, "kind": "text-window", "files": ordered})
+    for digest in sorted(buckets):
+        entries = buckets[digest]
+        distinct_files = {item["path"] for item in entries}
+        if len(distinct_files) >= 2:
+            clusters.append({"hash": digest, "kind": "brace-function", "files": entries})
     return clusters
 
 
@@ -605,9 +942,17 @@ def _compute_diagnose_report(
     source_texts: dict[str, str],
     py_source_trees: dict[str, ast.Module],
     test_files: list[str],
+    measured_lines: dict[str, int],
     git_root: Path | None,
 ) -> dict[str, Any]:
-    """Compute top import coupling, recent Git commit churn, and untested source directories."""
+    """Compute largest files, import coupling, recent Git commit churn, and untested source dirs."""
+    largest_rows = [
+        {"path": rel_file, "lines": int(cnt), "is_test": _is_test_file(rel_file)}
+        for rel_file, cnt in measured_lines.items()
+    ]
+    largest_rows.sort(key=lambda row: (row["lines"], row["path"]), reverse=True)
+    top_largest_files = largest_rows[:5]
+
     stem_to_files: dict[str, list[str]] = {}
     for rel_file in sorted(source_texts):
         stem = Path(rel_file).stem
@@ -705,6 +1050,7 @@ def _compute_diagnose_report(
             untested_source_dirs.append(src_dir)
 
     return {
+        "top_largest_files": top_largest_files,
         "top_import_coupling": top_import_coupling,
         "top_git_churn": top_git_churn,
         "untested_source_dirs": untested_source_dirs,
@@ -726,10 +1072,7 @@ def _compute_net_delta(
 def _run_remote_code_structure_check(
     repo_dir: str,
     *,
-    max_source_lines: int,
-    max_test_lines: int,
     layers: list[str],
-    baseline_map: dict[str, int],
     ssh_host: str,
 ) -> dict[str, Any]:
     """Run code structure checks over non-interactive SSH."""
@@ -753,92 +1096,213 @@ def _run_remote_code_structure_check(
             "diagnose": None,
         }
 
-    remote_script = (
-        "import ast,json,os,pathlib,subprocess,sys\n"
-        "cfg=json.loads(sys.stdin.read())\n"
-        "root=pathlib.Path(cfg['repo_dir'])\n"
-        "if not root.exists() or not root.is_dir():\n"
-        " print(json.dumps({'error':f'Repository directory not found: {root}'}));sys.exit(0)\n"
-        "skip={'.git','node_modules','dist','build','target','.venv','venv','archive'}\n"
-        "exts={'.py','.c','.cc','.cpp','.cxx','.h','.hpp','.rs','.js','.jsx','.ts','.tsx','.go','.java','.kt','.cs','.glsl','.vert','.frag','.comp','.cu','.cuh'}\n"
-        "fstray={'.pyc','.pyo','.orig','.rej','.swp','.bak','.tmp'}\n"
-        "gstray={'.log','.patch','.tmp','.bak','.orig','.rej','.swp','.pyc','.pyo'}\n"
-        "cm1='<'*7+' ';cm2='>'*7+' '\n"
-        "layers=cfg['layers'];lidx={n:i for i,n in enumerate(layers)}\n"
-        "msrc=int(cfg['max_source_lines']);mtst=int(cfg['max_test_lines'])\n"
-        "base=cfg['baseline'];viols=[];mlines={};seen_stray=set()\n"
-        "sf=sl_tot=tf=tl_tot=chars=0\n"
-        "def is_tst(rp):\n"
-        " ps=rp.split('/');fn=ps[-1].lower();st=pathlib.Path(fn).stem\n"
-        " return any(p.lower() in ('test','tests') for p in ps[:-1]) or (fn.startswith('test_') and fn.endswith('.py')) or st.endswith('_test') or '.test.' in fn or '.spec.' in fn\n"
-        "for cur,dirs,files in os.walk(root):\n"
-        " cp=pathlib.Path(cur);nd=[]\n"
-        " for d in sorted(dirs):\n"
-        "  dp=cp/d\n"
-        "  if dp.is_symlink(): continue\n"
-        "  rel=dp.relative_to(root).as_posix()\n"
-        "  if d=='__pycache__':\n"
-        "   seen_stray.add(rel);viols.append(f'[stray-file] {rel}: __pycache__ directory found. Remove it and run Python with -B.');continue\n"
-        "  if d not in skip: nd.append(d)\n"
-        " dirs[:]=nd\n"
-        " for f in sorted(files):\n"
-        "  fp=cp/f\n"
-        "  if fp.is_symlink(): continue\n"
-        "  rel=fp.relative_to(root).as_posix();ext=fp.suffix.lower()\n"
-        "  if ext in fstray:\n"
-        "   seen_stray.add(rel);viols.append(f'[stray-file] {rel}: stray temporary or cache file found. Remove it.');continue\n"
-        "  if ext not in exts: continue\n"
-        "  try:\n"
-        "   raw=fp.read_bytes()\n"
-        "  except OSError: continue\n"
-        "  if b'\\x00' in raw[:4096]: continue\n"
-        "  txt=raw.decode('utf-8',errors='replace');cnt=len(txt.splitlines());mlines[rel]=cnt;chars+=len(txt)\n"
-        "  for ln,line in enumerate(txt.splitlines(),1):\n"
-        "   if line.startswith(cm1) or line.startswith(cm2):\n"
-        "    viols.append(f'[conflict-marker] {rel}:{ln}: Git merge conflict marker found. Resolve it.')\n"
-        "  tst=is_tst(rel)\n"
-        "  if tst: tf+=1;tl_tot+=cnt\n"
-        "  else: sf+=1;sl_tot+=cnt\n"
-        "  lim=mtst if tst else msrc\n"
-        "  if lim>0:\n"
-        "   eff=max(lim,int(base.get(rel,0)))\n"
-        "   if cnt>eff: viols.append(f'[line-limit] {rel}: {cnt} lines exceeds {(\"test\" if tst else \"source\")} limit {eff}. Split cohesive units into smaller modules.')\n"
-        "  if lidx and not tst and ext=='.py':\n"
-        "   sp=pathlib.Path(rel);sl=sp.stem if sp.stem in lidx else next((s for s in reversed(sp.parts[:-1]) if s in lidx),None)\n"
-        "   if sl is not None:\n"
-        "    si=lidx[sl];sv=set()\n"
-        "    try: tr=ast.parse(txt)\n"
-        "    except SyntaxError: tr=None\n"
-        "    if tr is not None:\n"
-        "     for nd in ast.walk(tr):\n"
-        "      cands=[]\n"
-        "      if isinstance(nd,ast.Import): cands=[t for a in nd.names for t in a.name.split('.')]\n"
-        "      elif isinstance(nd,ast.ImportFrom):\n"
-        "       mt=[t for t in (nd.module.split('.') if nd.module else []) if t in lidx]\n"
-        "       cands=mt if mt else [a.name for a in nd.names if a.name!='*']\n"
-        "      for t in cands:\n"
-        "       if t in lidx and lidx[t]>si and (nd.lineno,t) not in sv:\n"
-        "        sv.add((nd.lineno,t));viols.append(f\"[layer] {rel}:{nd.lineno}: layer '{sl}' (index {si}) imports higher layer '{t}' (index {lidx[t]}). Move shared helpers to a lower layer or invert the dependency.\")\n"
-        "gp=subprocess.run(['git','-C',str(root),'rev-parse','--is-inside-work-tree'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)\n"
-        "if gp.returncode==0:\n"
-        " sp=subprocess.run(['git','-C',str(root),'status','--porcelain=v1','-z','--untracked-files=all'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)\n"
-        " if sp.returncode==0:\n"
-        "  for tok in sp.stdout.split(b'\\x00'):\n"
-        "   if len(tok)>=4 and tok[:2]==b'??':\n"
-        "    rp=tok[3:].decode('utf-8',errors='replace').replace('\\\\','/')\n"
-        "    ps=[x for x in rp.split('/') if x];fn=ps[-1].lower() if ps else ''\n"
-        "    if rp not in seen_stray and (any(x=='__pycache__' for x in ps) or pathlib.Path(fn).suffix.lower() in gstray or (len(ps)==1 and (fn.startswith('tmp_') or fn.startswith('debug_')))):\n"
-        "     viols.append(f'[stray-file] {rp}: untracked stray temporary or cache file in git working tree. Remove or move it outside the repository.')\n"
-        "mass={'source_files':sf,'source_lines':sl_tot,'test_files':tf,'test_lines':tl_tot,'estimated_tokens':chars//4}\n"
-        "print(json.dumps({'passed':len(viols)==0,'violations':viols,'measured_lines':mlines,'repo_mass':mass}))\n"
+    remote_script = textwrap.dedent(
+        """\
+        import ast
+        import json
+        import os
+        import pathlib
+        import subprocess
+        import sys
+
+        cfg = json.loads(sys.stdin.read())
+        root = pathlib.Path(cfg["repo_dir"])
+        if not root.exists() or not root.is_dir():
+            print(json.dumps({"error": f"Repository directory not found: {root}"}))
+            sys.exit(0)
+
+        skip_dirs = {
+            ".git", "node_modules", "dist", "build", "target", ".venv", "venv", "archive",
+        }
+        source_exts = {
+            ".py", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".js", ".jsx",
+            ".ts", ".tsx", ".go", ".java", ".kt", ".cs", ".glsl", ".vert", ".frag",
+            ".comp", ".cu", ".cuh",
+        }
+        fs_stray = {".pyc", ".pyo", ".orig", ".rej", ".swp", ".bak", ".tmp"}
+        git_stray = {".log", ".patch", ".tmp", ".bak", ".orig", ".rej", ".swp", ".pyc", ".pyo"}
+        conflict_left = "<" * 7 + " "
+        conflict_right = ">" * 7 + " "
+
+        layers = cfg["layers"]
+        layer_index = {name: idx for idx, name in enumerate(layers)}
+        violations = []
+        measured_lines = {}
+        seen_stray = set()
+        source_files = 0
+        source_lines = 0
+        test_files = 0
+        test_lines = 0
+        total_chars = 0
+
+        def is_test_path(rel_path):
+            parts = rel_path.split("/")
+            fname = parts[-1].lower()
+            stem = pathlib.Path(fname).stem
+            return (
+                any(p.lower() in ("test", "tests") for p in parts[:-1])
+                or (fname.startswith("test_") and fname.endswith(".py"))
+                or stem.endswith("_test")
+                or ".test." in fname
+                or ".spec." in fname
+            )
+
+        for cur_dir, dirs, files in os.walk(root):
+            cur_path = pathlib.Path(cur_dir)
+            kept_dirs = []
+            for dname in sorted(dirs):
+                dpath = cur_path / dname
+                if dpath.is_symlink():
+                    continue
+                rel_dir = dpath.relative_to(root).as_posix()
+                if dname == "__pycache__":
+                    seen_stray.add(rel_dir)
+                    violations.append(
+                        f"[stray-file] {rel_dir}: __pycache__ directory found. "
+                        "Remove it and run Python with -B."
+                    )
+                    continue
+                if dname not in skip_dirs:
+                    kept_dirs.append(dname)
+            dirs[:] = kept_dirs
+
+            for fname in sorted(files):
+                fpath = cur_path / fname
+                if fpath.is_symlink():
+                    continue
+                rel_file = fpath.relative_to(root).as_posix()
+                ext = fpath.suffix.lower()
+                if ext in fs_stray:
+                    seen_stray.add(rel_file)
+                    violations.append(
+                        f"[stray-file] {rel_file}: stray temporary or cache file found. Remove it."
+                    )
+                    continue
+                if ext not in source_exts:
+                    continue
+                try:
+                    raw = fpath.read_bytes()
+                except OSError:
+                    continue
+                if b"\\x00" in raw[:4096]:
+                    continue
+
+                text = raw.decode("utf-8", errors="replace")
+                line_count = len(text.splitlines())
+                measured_lines[rel_file] = line_count
+                total_chars += len(text)
+
+                for lineno, line in enumerate(text.splitlines(), start=1):
+                    if line.startswith(conflict_left) or line.startswith(conflict_right):
+                        violations.append(
+                            f"[conflict-marker] {rel_file}:{lineno}: "
+                            "Git merge conflict marker found. Resolve it."
+                        )
+
+                is_test = is_test_path(rel_file)
+                if is_test:
+                    test_files += 1
+                    test_lines += line_count
+                else:
+                    source_files += 1
+                    source_lines += line_count
+
+                if layer_index and not is_test and ext == ".py":
+                    rel_p = pathlib.Path(rel_file)
+                    src_layer = (
+                        rel_p.stem
+                        if rel_p.stem in layer_index
+                        else next((s for s in reversed(rel_p.parts[:-1]) if s in layer_index), None)
+                    )
+                    if src_layer is not None:
+                        src_idx = layer_index[src_layer]
+                        seen_viols = set()
+                        try:
+                            tree = ast.parse(text)
+                        except SyntaxError:
+                            tree = None
+                        if tree is not None:
+                            for node in ast.walk(tree):
+                                cands = []
+                                if isinstance(node, ast.Import):
+                                    cands = [t for a in node.names for t in a.name.split(".")]
+                                elif isinstance(node, ast.ImportFrom):
+                                    mod_toks = [
+                                        t
+                                        for t in (node.module.split(".") if node.module else [])
+                                        if t in layer_index
+                                    ]
+                                    cands = mod_toks if mod_toks else [
+                                        a.name for a in node.names if a.name != "*"
+                                    ]
+                                for tok in cands:
+                                    if (
+                                        tok in layer_index
+                                        and layer_index[tok] > src_idx
+                                        and (node.lineno, tok) not in seen_viols
+                                    ):
+                                        seen_viols.add((node.lineno, tok))
+                                        violations.append(
+                                            f"[layer] {rel_file}:{node.lineno}: "
+                                            f"layer '{src_layer}' (index {src_idx}) imports higher "
+                                            f"layer '{tok}' (index {layer_index[tok]}). "
+                                            "Move shared helpers to a lower layer or invert the dependency."
+                                        )
+
+        git_check = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if git_check.returncode == 0:
+            st_proc = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if st_proc.returncode == 0:
+                for tok in st_proc.stdout.split(b"\\x00"):
+                    if len(tok) >= 4 and tok[:2] == b"??":
+                        rel_u = tok[3:].decode("utf-8", errors="replace").replace("\\\\", "/")
+                        parts = [x for x in rel_u.split("/") if x]
+                        fname = parts[-1].lower() if parts else ""
+                        is_stray = (
+                            any(x == "__pycache__" for x in parts)
+                            or pathlib.Path(fname).suffix.lower() in git_stray
+                            or (
+                                len(parts) == 1
+                                and (fname.startswith("tmp_") or fname.startswith("debug_"))
+                            )
+                        )
+                        if rel_u not in seen_stray and is_stray:
+                            violations.append(
+                                f"[stray-file] {rel_u}: untracked stray temporary or cache file "
+                                "in git working tree. Remove or move it outside the repository."
+                            )
+
+        repo_mass = {
+            "source_files": source_files,
+            "source_lines": source_lines,
+            "test_files": test_files,
+            "test_lines": test_lines,
+            "estimated_tokens": total_chars // 4,
+        }
+        print(
+            json.dumps(
+                {
+                    "passed": len(violations) == 0,
+                    "violations": violations,
+                    "measured_lines": measured_lines,
+                    "repo_mass": repo_mass,
+                }
+            )
+        )
+        """
     )
     payload = json.dumps(
         {
             "repo_dir": repo_dir.replace("\\", "/"),
-            "max_source_lines": max_source_lines,
-            "max_test_lines": max_test_lines,
             "layers": layers,
-            "baseline": baseline_map,
         }
     ).encode("utf-8")
     remote_cmd = f"python3 -B -c {shlex.quote(remote_script)}"
@@ -916,39 +1380,20 @@ def _run_remote_code_structure_check(
 def analyze_code_structure(
     repo_dir: str | Path,
     *,
-    max_source_lines: int = DEFAULT_MAX_SOURCE_LINES,
-    max_test_lines: int = DEFAULT_MAX_TEST_LINES,
     layer_order: list[str] | tuple[str, ...] | None = None,
-    baseline: dict[str, Any] | None = None,
     ssh_host: str | None = None,
     ignore_paths: list[Path] | None = None,
-    allow_duplicates: bool = False,
-    known_duplicate_hashes: set[str] | list[str] | None = None,
     diagnose: bool = False,
 ) -> dict[str, Any]:
-    """Run full static structure checks, duplicate detection, and whole-repo diagnostics."""
+    """Run deterministic code checks (layer order, stray files, conflicts) and diagnostics."""
     layers = [str(item).strip() for item in (layer_order or []) if str(item).strip()]
     layer_index = {name: idx for idx, name in enumerate(layers)}
-
-    baseline_map: dict[str, int] = {}
-    if isinstance(baseline, dict):
-        for raw_k, raw_v in baseline.items():
-            norm_k = normalize_path(str(raw_k))
-            if not norm_k:
-                continue
-            try:
-                baseline_map[norm_k] = int(raw_v)
-            except (TypeError, ValueError):
-                continue
 
     host = str(ssh_host).strip() if ssh_host else ""
     if host:
         return _run_remote_code_structure_check(
             str(repo_dir),
-            max_source_lines=int(max_source_lines),
-            max_test_lines=int(max_test_lines),
             layers=layers,
-            baseline_map=baseline_map,
             ssh_host=host,
         )
 
@@ -985,7 +1430,7 @@ def analyze_code_structure(
     measured_lines: dict[str, int] = {}
     flagged_stray_paths: set[str] = set()
     source_texts: dict[str, str] = {}
-    non_py_window_sources: dict[str, str] = {}
+    brace_sources: dict[str, str] = {}
     all_py_trees: dict[str, ast.Module] = {}
     py_source_trees: dict[str, ast.Module] = {}
     test_files: list[str] = []
@@ -1059,8 +1504,8 @@ def analyze_code_structure(
                 source_files_count += 1
                 source_lines_total += line_count
                 source_texts[rel_file] = text
-                if ext in _WINDOW_DUP_EXTS:
-                    non_py_window_sources[rel_file] = text
+                if ext in _BRACE_DUP_EXTS:
+                    brace_sources[rel_file] = text
 
             parsed_py: ast.Module | None = None
             if ext == ".py":
@@ -1072,16 +1517,6 @@ def analyze_code_structure(
                     all_py_trees[rel_file] = parsed_py
                     if not is_test:
                         py_source_trees[rel_file] = parsed_py
-
-            base_limit = int(max_test_lines) if is_test else int(max_source_lines)
-            if base_limit > 0:
-                eff_limit = max(base_limit, baseline_map.get(rel_file, 0))
-                if line_count > eff_limit:
-                    kind_label = "test" if is_test else "source"
-                    violations.append(
-                        f"[line-limit] {rel_file}: {line_count} lines exceeds {kind_label} "
-                        f"limit {eff_limit}. Split cohesive units into smaller modules."
-                    )
 
             if layer_index and not is_test:
                 resolved_layer = _resolve_file_layer(rel_file, layer_index)
@@ -1104,20 +1539,15 @@ def analyze_code_structure(
                             )
 
     duplicate_blocks = _detect_python_duplicates(py_source_trees)
-    duplicate_blocks.extend(_detect_text_window_duplicates(non_py_window_sources))
-    known_hashes = {str(h).strip() for h in (known_duplicate_hashes or []) if str(h).strip()}
-    if not allow_duplicates:
-        for cluster in duplicate_blocks:
-            if cluster["hash"] in known_hashes:
-                continue
-            locs = ", ".join(
-                f"{item['path']}:{item['start_line']} ({item['symbol']})"
-                for item in cluster["files"]
-            )
-            violations.append(
-                f"[duplicate-block] hash={cluster['hash']} ({cluster['kind']}): "
-                f"duplicate logic across {locs}. Extract a shared helper."
-            )
+    duplicate_blocks.extend(_detect_brace_function_duplicates(brace_sources))
+    duplicate_blocks.sort(
+        key=lambda cluster: (
+            max((int(item.get("line_span", 0)) for item in cluster["files"]), default=0),
+            len({item["path"] for item in cluster["files"]}),
+            cluster["hash"],
+        ),
+        reverse=True,
+    )
 
     unreferenced_symbols = _detect_unreferenced_python_symbols(
         all_py_trees, set(py_source_trees.keys())
@@ -1179,7 +1609,7 @@ def analyze_code_structure(
     }
     diagnose_report = (
         _compute_diagnose_report(
-            root_resolved, source_texts, py_source_trees, test_files, git_root
+            root_resolved, source_texts, py_source_trees, test_files, measured_lines, git_root
         )
         if diagnose
         else None
@@ -1211,26 +1641,16 @@ def analyze_code_structure(
 def run_code_structure_check(
     repo_dir: str | Path,
     *,
-    max_source_lines: int = DEFAULT_MAX_SOURCE_LINES,
-    max_test_lines: int = DEFAULT_MAX_TEST_LINES,
     layer_order: list[str] | tuple[str, ...] | None = None,
-    baseline: dict[str, Any] | None = None,
     ssh_host: str | None = None,
     ignore_paths: list[Path] | None = None,
-    allow_duplicates: bool = False,
-    known_duplicate_hashes: set[str] | list[str] | None = None,
 ) -> tuple[bool, str, list[str], dict[str, int]]:
-    """Run static structure checks on repo_dir and return (passed, report, violations, measured_lines)."""
+    """Run deterministic code checks on repo_dir and return (passed, report, violations, measured_lines)."""
     res = analyze_code_structure(
         repo_dir,
-        max_source_lines=max_source_lines,
-        max_test_lines=max_test_lines,
         layer_order=layer_order,
-        baseline=baseline,
         ssh_host=ssh_host,
         ignore_paths=ignore_paths,
-        allow_duplicates=allow_duplicates,
-        known_duplicate_hashes=known_duplicate_hashes,
         diagnose=False,
     )
     return res["passed"], res["report"], res["violations"], res["measured_lines"]
@@ -1238,49 +1658,22 @@ def run_code_structure_check(
 
 def resolve_code_check_config(
     args: argparse.Namespace, data: dict[str, Any] | None
-) -> tuple[int, int, list[str], dict[str, int]]:
-    """Resolve effective code check limits, layer order, and line baseline from CLI args and state."""
+) -> list[str]:
+    """Resolve effective layer order from CLI args and schedule state."""
     rules = (
         data.get("code_rules")
         if isinstance(data, dict) and isinstance(data.get("code_rules"), dict)
         else {}
     )
-    raw_max_src = getattr(args, "max_source_lines", None)
-    if raw_max_src is None:
-        raw_max_src = rules.get("max_source_lines", DEFAULT_MAX_SOURCE_LINES)
-    max_source_lines = int(raw_max_src)
-
-    raw_max_tst = getattr(args, "max_test_lines", None)
-    if raw_max_tst is None:
-        raw_max_tst = rules.get("max_test_lines", DEFAULT_MAX_TEST_LINES)
-    max_test_lines = int(raw_max_tst)
-
     raw_layer_arg = getattr(args, "layer_order", None)
     if raw_layer_arg is not None:
-        layer_order = parse_csv_list(str(raw_layer_arg), normalize_paths=False)
-    else:
-        saved_layers = rules.get("layer_order")
-        layer_order = (
-            [str(x).strip() for x in saved_layers if str(x).strip()]
-            if isinstance(saved_layers, list)
-            else []
-        )
-
-    raw_base = (
-        data.get("code_baseline")
-        if isinstance(data, dict) and isinstance(data.get("code_baseline"), dict)
-        else {}
+        return parse_csv_list(str(raw_layer_arg), normalize_paths=False)
+    saved_layers = rules.get("layer_order")
+    return (
+        [str(x).strip() for x in saved_layers if str(x).strip()]
+        if isinstance(saved_layers, list)
+        else []
     )
-    baseline: dict[str, int] = {}
-    for k, v in raw_base.items():
-        norm_k = normalize_path(str(k))
-        if not norm_k:
-            continue
-        try:
-            baseline[norm_k] = int(v)
-        except (TypeError, ValueError):
-            continue
-    return max_source_lines, max_test_lines, layer_order, baseline
 
 
 def _format_delta_str(delta: dict[str, int]) -> str:
@@ -1306,10 +1699,12 @@ def _format_concise_summary(
     diagnose_report: dict[str, Any] | None,
     report_out: str | None,
     baseline_saved: bool,
-    rules_saved: bool,
 ) -> str:
     """Build a concise check-code stdout summary strictly bounded to at most 25 lines."""
     status = "PASSED" if passed else "FAILED"
+    has_diag = isinstance(diagnose_report, dict)
+    dup_cap = 18 if has_diag else 22
+    unref_cap = 20 if has_diag else 23
     lines: list[str] = [
         f"[check-code] {status}: repo={repo_display}, violations={len(violations)}",
         (
@@ -1326,36 +1721,45 @@ def _format_concise_summary(
         f"Diagnostics: duplicate_blocks={len(duplicate_blocks)}, "
         f"unreferenced_symbols={len(unreferenced_symbols)}"
     )
-    saved_items = [name for name, flag in (("baseline", baseline_saved), ("rules", rules_saved)) if flag]
-    if saved_items:
-        lines.append(f"Saved: {', '.join(saved_items)}")
+    if baseline_saved:
+        lines.append("Saved: baseline")
 
     if violations:
         lines.append(f"Top violations ({min(5, len(violations))}/{len(violations)}):")
         for viol in violations[:5]:
             lines.append(f"  - {viol}")
 
-    if duplicate_blocks and len(lines) < 20:
+    if duplicate_blocks and len(lines) < dup_cap - 1:
         lines.append(f"Top duplicate blocks ({min(5, len(duplicate_blocks))}/{len(duplicate_blocks)}):")
         for cluster in duplicate_blocks[:5]:
-            if len(lines) >= 22:
+            if len(lines) >= dup_cap:
                 break
-            paths = ", ".join(f"{f['path']}:{f['start_line']}" for f in cluster["files"][:3])
-            lines.append(f"  - {cluster['hash']} ({cluster['kind']}): {paths}")
+            max_span = max((int(f.get("line_span", 0)) for f in cluster["files"]), default=0)
+            paths = ", ".join(
+                f"{f['path']}:{f['start_line']} ({f['symbol']})" for f in cluster["files"][:3]
+            )
+            lines.append(f"  - {cluster['hash']} ({cluster['kind']}, {max_span}L): {paths}")
 
-    if unreferenced_symbols and len(lines) < 21:
+    if unreferenced_symbols and len(lines) < unref_cap - 1:
         lines.append(
             f"Top unreferenced symbols ({min(5, len(unreferenced_symbols))}/{len(unreferenced_symbols)}):"
         )
         for sym in unreferenced_symbols[:5]:
-            if len(lines) >= 23:
+            if len(lines) >= unref_cap:
                 break
             lines.append(f"  - {sym['path']}:{sym['line']} {sym['symbol']}")
 
-    if isinstance(diagnose_report, dict) and len(lines) < 23:
+    if has_diag and len(lines) < 24:
+        largest = diagnose_report.get("top_largest_files", [])
         coupling = diagnose_report.get("top_import_coupling", [])
         churn = diagnose_report.get("top_git_churn", [])
         untested = diagnose_report.get("untested_source_dirs", [])
+        if largest and len(lines) < 24:
+            top_l = ", ".join(
+                f"{r['path']} ({r['lines']}L{' test' if r.get('is_test') else ''})"
+                for r in largest[:5]
+            )
+            lines.append(f"Top largest files: {top_l}")
         if coupling and len(lines) < 24:
             top_c = ", ".join(
                 f"{r['path']} (in={r['inbound_imports']}, out={r['outbound_imports']})"
@@ -1379,8 +1783,6 @@ def _format_concise_summary(
 def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
     """CLI handler for check-code with whole-repo diagnostics, baseline, and static metrics."""
     save_baseline = bool(getattr(args, "save_baseline", False))
-    save_rules = bool(getattr(args, "save_rules", False))
-    allow_duplicates = bool(getattr(args, "allow_duplicates", False))
     diagnose = bool(getattr(args, "diagnose", False))
     report_out_raw = getattr(args, "report_out", None)
     report_out = str(report_out_raw).strip() if report_out_raw and str(report_out_raw).strip() else None
@@ -1389,23 +1791,15 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
     if state_path.exists():
         with file_lock(state_path):
             data = load_schedule(state_path)
-    elif save_baseline or save_rules:
+    elif save_baseline:
         print(
             f"Error: State file not found: {state_path}. "
-            "Cannot use --save-baseline or --save-rules without schedule.json.",
+            "Cannot use --save-baseline without schedule.json.",
             file=sys.stderr,
         )
         return 1
 
-    max_source_lines, max_test_lines, layer_order, baseline = resolve_code_check_config(
-        args, data
-    )
-    if max_source_lines < 0 or max_test_lines < 0:
-        print(
-            "Error: --max-source-lines and --max-test-lines must be non-negative.",
-            file=sys.stderr,
-        )
-        return 1
+    layer_order = resolve_code_check_config(args, data)
 
     raw_ssh = getattr(args, "ssh_host", None)
     eff_ssh = (
@@ -1439,50 +1833,27 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
         if isinstance(existing_rules.get("repo_baseline"), dict)
         else None
     )
-    known_dup_hashes: list[str] = []
-    if isinstance(repo_baseline, dict) and isinstance(repo_baseline.get("duplicate_hashes"), list):
-        known_dup_hashes = [str(h) for h in repo_baseline["duplicate_hashes"] if str(h).strip()]
 
     result = analyze_code_structure(
         eff_repo,
-        max_source_lines=max_source_lines,
-        max_test_lines=max_test_lines,
         layer_order=layer_order,
-        baseline=baseline,
         ssh_host=eff_ssh,
-        allow_duplicates=allow_duplicates,
-        known_duplicate_hashes=known_dup_hashes,
         diagnose=diagnose,
     )
 
     baseline_saved = False
-    rules_saved = False
     if state_path.exists():
-        new_line_baseline: dict[str, int] | None = None
-        new_dup_hashes = sorted({c["hash"] for c in result["duplicate_blocks"]})
-        if save_baseline:
-            new_line_baseline = {}
-            for rel_path, count in sorted(result["measured_lines"].items()):
-                limit = max_test_lines if _is_test_file(rel_path) else max_source_lines
-                if limit > 0 and count > limit:
-                    new_line_baseline[rel_path] = int(count)
-
         with file_lock(state_path):
             state = load_schedule(state_path)
             state_rules = state.setdefault("code_rules", {})
             if not isinstance(state_rules, dict):
                 state_rules = {}
                 state["code_rules"] = state_rules
-            if save_rules:
-                state_rules["max_source_lines"] = max_source_lines
-                state_rules["max_test_lines"] = max_test_lines
-                state_rules["layer_order"] = list(layer_order)
-                rules_saved = True
-            if save_baseline and new_line_baseline is not None:
-                state["code_baseline"] = new_line_baseline
+            if save_baseline:
+                if getattr(args, "layer_order", None) is not None:
+                    state_rules["layer_order"] = list(layer_order)
                 repo_baseline = {
                     **result["repo_mass"],
-                    "duplicate_hashes": new_dup_hashes,
                     "saved_at": utc_now(),
                 }
                 state_rules["repo_baseline"] = repo_baseline
@@ -1497,27 +1868,12 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
             }
             save_schedule(state_path, state)
 
-        if save_baseline and new_line_baseline is not None:
-            result = analyze_code_structure(
-                eff_repo,
-                max_source_lines=max_source_lines,
-                max_test_lines=max_test_lines,
-                layer_order=layer_order,
-                baseline=new_line_baseline,
-                ssh_host=eff_ssh,
-                allow_duplicates=allow_duplicates,
-                known_duplicate_hashes=new_dup_hashes,
-                diagnose=diagnose,
-            )
-
     net_delta = _compute_net_delta(result["repo_mass"], repo_baseline)
     repo_display = eff_repo.replace("\\", "/") if eff_ssh else Path(eff_repo).as_posix()
 
     full_report: dict[str, Any] = {
         "passed": result["passed"],
         "repo_dir": repo_display,
-        "max_source_lines": max_source_lines,
-        "max_test_lines": max_test_lines,
         "layer_order": layer_order,
         "files_checked": len(result["measured_lines"]),
         "repo_mass": result["repo_mass"],
@@ -1527,7 +1883,6 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
         "unreferenced_symbols": result["unreferenced_symbols"],
         "diagnose": result["diagnose"],
         "baseline_saved": baseline_saved,
-        "rules_saved": rules_saved,
     }
 
     report_out_posix: str | None = None
@@ -1551,7 +1906,6 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
             diagnose_report=result["diagnose"],
             report_out=report_out_posix,
             baseline_saved=baseline_saved,
-            rules_saved=rules_saved,
         )
     )
     return 0 if result["passed"] else 1
