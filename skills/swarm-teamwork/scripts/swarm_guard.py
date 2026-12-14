@@ -14,6 +14,8 @@ import re
 import sys
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 _ISOLATED_DENIED_TOOLS = {
     "read_board", "run_command", "run_workflow", "grep_search",
     "find_by_name", "search_web", "view_code_item", "view_file_outline",

@@ -1,4 +1,4 @@
-# Verifier, Challenger, and Auditor Guide (v0.8.1)
+# Verifier, Challenger, and Auditor Guide (v0.8.2)
 
 Read Section 1 plus only your role's section (`verifier`/`critic`/`sec-auditor`, `challenger`, `isolated-reviewer`, or `final-auditor`).
 
@@ -18,7 +18,7 @@ Read Section 1 plus only your role's section (`verifier`/`critic`/`sec-auditor`,
 3. **Adversarial probes**: Write independent probes across four categories:
    - **Boundary/degenerate inputs** (`boundary`): empty, zero, max-size, malformed, encoding edges.
    - **Stress/scale/concurrency** (`stress`, `concurrency`): high-volume inputs, parallel runs, lock contention.
-   - **Properties/invariants/numerical** (`property`, `numerical`): round-trip laws, tolerances, conservation checks.
+   - **Properties/invariants/numerical** (`property`, `numerical`): round-trip laws, tolerances, conservation checks, convergence order.
    - **Error and fault paths** (`fault`): missing files, invalid configs, timeouts, corrupted inputs, clean failure exits.
    Logs must record non-zero executions (the lead's `run-verify --adversarial --probe-kind <kind>` and `complete-task --probe-log <log> --probe-kind <kind>` reject vacuous logs like `0 passed` or `collected 0 items`).
 4. **Review file and routing**: Write `<artifact_dir>/reviews/<task-id>-r<round>.md` with `PASS`/`FAIL`, commands and exit codes (when run), and whether each defect is blocking or non-blocking, plus file, line, repro, and expected vs observed output. Route every `FAIL` (and any `[blocked]` contract, scope, or design escalation) to `@<lead>`, never directly to `@<author>`. `@<lead>` runs `record-review --result fail`, dispatches Round 1 local fixes to `@<author>` (who reads only this task's current review file), and on a 2nd `FAIL` spawns a fresh `challenger` and runs `resolve-challenge` before retrying.

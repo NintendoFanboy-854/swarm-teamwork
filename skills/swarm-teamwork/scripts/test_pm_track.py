@@ -14,6 +14,9 @@ import sys
 import tempfile
 import unittest
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -73,7 +76,7 @@ class PMTrackTestBase(unittest.TestCase):
         self.assertEqual(code, 0, err)
 
     def complete_task(self, task_id: str, reviewer: str = "crit-1") -> None:
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         self.assertEqual(
             self.run_cli(
                 "run-verify", "--task", task_id, "--cmd", pass_cmd,
@@ -227,7 +230,7 @@ class TestPMTrackCore(PMTrackTestBase):
         self.assertIn("T-02", err)
 
         # Complete T-01 properly; sequential ownership on src/api.py becomes valid
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         self.assertEqual(
             self.run_cli(
                 "run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir),

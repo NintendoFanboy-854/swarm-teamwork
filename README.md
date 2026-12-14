@@ -6,7 +6,7 @@ Every run verifies `schema_version` 3 state files, confirms runtime boundary che
 
 ## Schema v3 Upgrade Note
 
-Version `0.8.1` uses `schema_version` 3 and drops backward compatibility with `schema_version` 1 and 2 files (`schedule.json` and `model-catalog.json`). Run `pm_track.py check-schema` at startup to list outdated keys or versions so `coordinator` rewrites those files cleanly to `schema_version` 3 before starting work.
+Version `0.8.2` uses `schema_version` 3 and drops backward compatibility with `schema_version` 1 and 2 files (`schedule.json` and `model-catalog.json`). Run `pm_track.py check-schema` at startup to list outdated keys or versions so `coordinator` rewrites those files cleanly to `schema_version` 3 before starting work.
 
 ## What Is Included
 
@@ -21,7 +21,7 @@ Version `0.8.1` uses `schema_version` 3 and drops backward compatibility with `s
 - `hooks.json`: Runtime boundary configuration checked by `pm_track.py verify-hooks --use-cache` to enforce worker read/write boundaries, worker registration, isolated review, challenger isolation, and vendor cooldowns.
 - Unit test suite in `skills/swarm-teamwork/scripts/`: standard library `unittest` modules (`test_pm_track*.py`).
 
-## Workflow Overview (v0.8.1)
+## Workflow Overview (v0.8.2)
 
 1. **Block A (Setup and Scoping)**: Run `check-schema` and `verify-hooks --use-cache`, sync live model metadata with `sync-models`, inspect the repository and Python environment without edits, and confirm models. Scope intent with diverging concrete examples before planning, then run `init` (WIP defaults `--wip-author 3` and `--wip-review 2`; `0` disables numeric limits), `add-req` (`must`, `optional`, `wont`), optional `add-milestone --user-check` for an `M0` sample milestone, and `lock-request` at Checkpoint 1 (pre-execution approval). With an unconfirmed `--user-check` milestone, `lock-request` locks the one-sentence core goal provisionally until `confirm-intent` promotes it to permanent locked status after user review of `M0`; otherwise `lock-request` locks permanently at Checkpoint 1.
 2. **Block B (Iterative Waves)**: Apply wave plans atomically with `apply-plan`. Default to 1 fresh worker per task and 1 fresh lead per wave while `validate` reports observed worker reuse metrics (tasks handled, reuse after rejection, transcript size).

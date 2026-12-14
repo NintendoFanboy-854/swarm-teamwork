@@ -7,10 +7,15 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -404,8 +409,8 @@ class TestPMTrackV080(PMTrackTestBase):
                 0,
             )
 
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
-        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; sys.exit(1)"'
 
         # Trigger 1: 2nd record-review --result fail sets needs_arch_challenge = True
         self.assertEqual(
@@ -674,7 +679,7 @@ class TestPMTrackV080(PMTrackTestBase):
         self.assertTrue(self.load_state()["tasks"]["T-UPD"]["require_adversarial"])
 
         # run-verify --adversarial --probe-kind boundary records metadata cleanly
-        good_cmd = f'"{sys.executable}" -c "print(\'Ran 4 tests\\nOK\')"'
+        good_cmd = f'"{sys.executable}" -B -c "print(\'Ran 4 tests\\nOK\')"'
         rc_adv, out_adv, err_adv = self.run_cli(
             "run-verify", "--task", "T-ADV", "--cmd", good_cmd,
             "--log-dir", str(self.log_dir), "--adversarial", "--probe-kind", "boundary",
@@ -686,7 +691,7 @@ class TestPMTrackV080(PMTrackTestBase):
 
         # Vacuous zero-test output rejected on run-verify --adversarial
         for idx, vac_text in enumerate(("Ran 0 tests", "collected 0 items", "0 passed")):
-            vac_cmd = f'"{sys.executable}" -c "print({vac_text!r})"'
+            vac_cmd = f'"{sys.executable}" -B -c "print({vac_text!r})"'
             rc_v, out_v, err_v = self.run_cli(
                 "run-verify", "--task", "T-BENCH", "--cmd", vac_cmd,
                 "--log-dir", str(self.log_dir), "--label", f"vac{idx}", "--adversarial",
@@ -881,7 +886,7 @@ class TestPMTrackV080(PMTrackTestBase):
         self.assertIn("Next: Spawn a fresh read-only challenger", err_rr)
 
         # Condition 2 & 3: complete T-01 (completes --user-check M0 and leaves impl-clean idle)
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         self.run_cli("run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))
         rc_ct, out_ct, err_ct = self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1")
         self.assertEqual(rc_ct, 0)
@@ -920,7 +925,7 @@ class TestPMTrackV080(PMTrackTestBase):
             )
 
         env = dict(os.environ)
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         procs: list[tuple[int, subprocess.Popen[str]]] = []
         for idx in range(1, 9):
             if idx <= 4:
@@ -1032,7 +1037,7 @@ class TestPMTrackV080(PMTrackTestBase):
             )[0],
             0,
         )
-        fault_cmd = f'"{sys.executable}" -c "print(\'Ran 3 fault tests\\n3 passed\')"'
+        fault_cmd = f'"{sys.executable}" -B -c "print(\'Ran 3 fault tests\\n3 passed\')"'
         rc_rv, out_rv, err_rv = self.run_cli(
             "run-verify", "--task", "T-F1", "--cmd", fault_cmd,
             "--log-dir", str(self.log_dir), "--adversarial", "--probe-kind", "fault",
@@ -1211,6 +1216,261 @@ class TestPMTrackV080(PMTrackTestBase):
         rc_q20, _, err_q20 = self.run_cli("set-task-status", "--id", "T-4B", "--status", "in_progress")
         self.assertEqual(rc_q20, 0)
         self.assertIn("16% < 4 slots * 5% = 20%", err_q20)
+
+    def test_v082_plugin_repo_self_check_clean(self) -> None:
+        plugin_root = SCRIPT_DIR.parents[2]
+        res = pm_track.analyze_code_structure(plugin_root, diagnose=True)
+        self.assertTrue(res["passed"], res.get("violations"))
+        self.assertEqual(res["violations"], [])
+        self.assertEqual(res["duplicate_blocks"], [])
+        self.assertEqual(res["unreferenced_symbols"], [])
+
+    def test_v082_entrypoint_bytecode_suppression_without_b_flag(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+        clean_env["SWARM_TEAMWORK_GUARDS_PATH"] = str(self.root / "clean-guards.json")
+
+        temp_repo = self.root / "bytecode_repo"
+        (temp_repo / "src").mkdir(parents=True)
+        (temp_repo / "src" / "sample.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        commands = [
+            ([sys.executable, str(SCRIPT_DIR / "pm_track.py"), "--help"], None),
+            ([sys.executable, str(SCRIPT_DIR / "swarm_guard.py")], "{}"),
+            (
+                [sys.executable, str(SCRIPT_DIR / "pm_track.py"), "check-code", "--repo-dir", str(temp_repo)],
+                None,
+            ),
+        ]
+        for cmd, stdin_text in commands:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                cwd=str(self.root),
+                env=clean_env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Command {cmd} failed: {proc.stderr}")
+
+        self.assertEqual(list(SCRIPT_DIR.rglob("__pycache__")), [])
+        self.assertEqual(list(SCRIPT_DIR.rglob("*.pyc")), [])
+
+    def test_v082_cpp_and_rust_raw_strings_brace_duplicate_detection(self) -> None:
+        repo = self.root / "raw_str_repo"
+        (repo / "src").mkdir(parents=True)
+
+        cpp_body = "\n".join(
+            [
+                "const char* build_shader(int mode) {",
+                '  const char* a = R"( unmatched { and // comment )";',
+                '  const char* b = R"glsl( void main() { if (a) { )glsl";',
+                '  const char* c = u8R"( } )";',
+                "  return mode > 0 ? a : (b ? b : c);",
+                "}",
+            ]
+        )
+        (repo / "src" / "a.cpp").write_text("// cpp file a\n" + cpp_body + "\n", encoding="utf-8")
+        (repo / "src" / "b.cpp").write_text(
+            "// cpp file b\n// extra header line\n" + cpp_body + "\n", encoding="utf-8"
+        )
+
+        rust_body = "\n".join(
+            [
+                "pub fn raw_fragments() -> (&'static str, &'static [u8]) {",
+                '    let s1 = r#" { unbalanced /* "#;',
+                '    let s2 = br##" } "##;',
+                "    (s1, s2)",
+                "}",
+            ]
+        )
+        (repo / "src" / "r1.rs").write_text("// rust file 1\n" + rust_body + "\n", encoding="utf-8")
+        (repo / "src" / "r2.rs").write_text(
+            "// rust file 2\n// extra header line\n" + rust_body + "\n", encoding="utf-8"
+        )
+
+        res = pm_track.analyze_code_structure(repo, diagnose=True)
+        self.assertTrue(res["passed"], res.get("violations"))
+        self.assertEqual(res["violations"], [])
+
+        clusters = res["duplicate_blocks"]
+        self.assertEqual(len(clusters), 2, clusters)
+        self.assertTrue(all(c["kind"] == "brace-function" for c in clusters))
+
+        by_symbol: dict[str, dict[str, dict]] = {}
+        for cluster in clusters:
+            syms = {item["symbol"] for item in cluster["files"]}
+            self.assertEqual(len(syms), 1)
+            sym = next(iter(syms))
+            by_symbol[sym] = {item["path"]: item for item in cluster["files"]}
+
+        self.assertIn("build_shader", by_symbol)
+        self.assertEqual(by_symbol["build_shader"]["src/a.cpp"]["start_line"], 2)
+        self.assertEqual(by_symbol["build_shader"]["src/a.cpp"]["end_line"], 7)
+        self.assertEqual(by_symbol["build_shader"]["src/a.cpp"]["line_span"], 6)
+        self.assertEqual(by_symbol["build_shader"]["src/b.cpp"]["start_line"], 3)
+        self.assertEqual(by_symbol["build_shader"]["src/b.cpp"]["end_line"], 8)
+        self.assertEqual(by_symbol["build_shader"]["src/b.cpp"]["line_span"], 6)
+
+        self.assertIn("raw_fragments", by_symbol)
+        self.assertEqual(by_symbol["raw_fragments"]["src/r1.rs"]["start_line"], 2)
+        self.assertEqual(by_symbol["raw_fragments"]["src/r1.rs"]["end_line"], 6)
+        self.assertEqual(by_symbol["raw_fragments"]["src/r1.rs"]["line_span"], 5)
+        self.assertEqual(by_symbol["raw_fragments"]["src/r2.rs"]["start_line"], 3)
+        self.assertEqual(by_symbol["raw_fragments"]["src/r2.rs"]["end_line"], 7)
+        self.assertEqual(by_symbol["raw_fragments"]["src/r2.rs"]["line_span"], 5)
+
+    def test_v082_fortran_and_julia_extension_counting_and_layer_order(self) -> None:
+        repo = self.root / "sci_repo"
+        (repo / "core").mkdir(parents=True)
+        (repo / "app").mkdir(parents=True)
+
+        (repo / "core" / "math_kernel.f90").write_text(
+            "\n".join(
+                [
+                    "module math_kernel",
+                    "  use, intrinsic :: iso_fortran_env",
+                    "  use, intrinsic :: app",
+                    "  \x21 USE app",
+                    "  USE APP",
+                    "end module math_kernel",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (repo / "core" / "legacy.f").write_text(
+            "\n".join(
+                [
+                    "C     USE app",
+                    "      subroutine legacy_step()",
+                    "      use app",
+                    "      end",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (repo / "core" / "solver.jl").write_text(
+            "\n".join(
+                [
+                    "#=",
+                    "using app",
+                    "=#",
+                    "using app: run_step",
+                    "import app as A",
+                    'include("../app/driver.jl")',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (repo / "app" / "driver.jl").write_text(
+            'using core: math_step\ninclude("../core/solver.jl")\n',
+            encoding="utf-8",
+        )
+        (repo / "app" / "app.f90").write_text(
+            "module app\n  use core\nend module app\n",
+            encoding="utf-8",
+        )
+
+        res = pm_track.analyze_code_structure(repo, layer_order=["core", "app"])
+        self.assertEqual(res["repo_mass"]["source_files"], 5)
+        self.assertFalse(res["passed"])
+
+        viols = res["violations"]
+        expected_prefixes = [
+            "[layer] core/math_kernel.f90:5:",
+            "[layer] core/legacy.f:3:",
+            "[layer] core/solver.jl:4:",
+            "[layer] core/solver.jl:5:",
+            "[layer] core/solver.jl:6:",
+        ]
+        self.assertEqual(len(viols), len(expected_prefixes), viols)
+        for prefix in expected_prefixes:
+            self.assertTrue(
+                any(v.startswith(prefix) for v in viols),
+                f"Missing expected violation {prefix} in {viols}",
+            )
+        for forbidden in (
+            "core/math_kernel.f90:2:",
+            "core/math_kernel.f90:3:",
+            "core/math_kernel.f90:4:",
+            "core/legacy.f:1:",
+            "core/solver.jl:1:",
+            "core/solver.jl:2:",
+            "app/driver.jl",
+            "app/app.f90",
+        ):
+            self.assertFalse(
+                any(forbidden in v for v in viols),
+                f"Unexpected violation mentioning {forbidden}: {viols}",
+            )
+
+    def test_v082_remote_ssh_host_parity_multilang_layer_order(self) -> None:
+        repo = self.root / "remote_parity_repo"
+        (repo / "core").mkdir(parents=True)
+        (repo / "app").mkdir(parents=True)
+
+        (repo / "core" / "mod.py").write_text("from app import driver\n", encoding="utf-8")
+        (repo / "core" / "mod.hxx").write_text('#include "../app/api.hxx"\n', encoding="utf-8")
+        (repo / "core" / "mod.rs").write_text("use crate::app::runner;\n", encoding="utf-8")
+        (repo / "core" / "mod.f90").write_text(
+            "module mod_core\n  USE APP\nend module mod_core\n", encoding="utf-8"
+        )
+        (repo / "core" / "mod.jl").write_text("using app: run_job\n", encoding="utf-8")
+        (repo / "app" / "api.hxx").write_text('#include "../core/mod.hxx"\n', encoding="utf-8")
+        (repo / "app" / "driver.py").write_text("from core import mod\n", encoding="utf-8")
+
+        local_res = pm_track.analyze_code_structure(repo, layer_order=["core", "app"])
+        real_subproc_run = subprocess.run
+        intercepted_hosts: list[str] = []
+
+        def fake_ssh_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            _ = args
+            self.assertEqual(cmd[:3], ["ssh", "-o", "BatchMode=yes"])
+            intercepted_hosts.append(cmd[3])
+            tokens = shlex.split(cmd[4], posix=True)
+            self.assertEqual(tokens[:3], ["python3", "-B", "-c"])
+            remote_script = tokens[3]
+            return real_subproc_run(
+                [sys.executable, "-B", "-c", remote_script],
+                input=kwargs.get("input"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+
+        with (
+            mock.patch("pm_track_lib.code_checks.shutil.which", return_value="/usr/bin/ssh"),
+            mock.patch("pm_track_lib.code_checks.subprocess.run", side_effect=fake_ssh_run),
+        ):
+            remote_res = pm_track.analyze_code_structure(
+                repo, layer_order=["core", "app"], ssh_host="mock-linux"
+            )
+
+        self.assertEqual(intercepted_hosts, ["mock-linux"])
+        self.assertFalse(local_res["passed"])
+        self.assertFalse(remote_res["passed"])
+        self.assertEqual(remote_res["repo_mass"]["source_files"], 7)
+        self.assertEqual(
+            remote_res["repo_mass"]["source_files"], local_res["repo_mass"]["source_files"]
+        )
+        self.assertEqual(sorted(remote_res["violations"]), sorted(local_res["violations"]))
+
+        expected_prefixes = [
+            "[layer] core/mod.py:1:",
+            "[layer] core/mod.hxx:1:",
+            "[layer] core/mod.rs:1:",
+            "[layer] core/mod.f90:2:",
+            "[layer] core/mod.jl:1:",
+        ]
+        self.assertEqual(len(remote_res["violations"]), len(expected_prefixes), remote_res["violations"])
+        for prefix in expected_prefixes:
+            self.assertTrue(
+                any(v.startswith(prefix) for v in remote_res["violations"]),
+                f"Missing remote violation {prefix}: {remote_res['violations']}",
+            )
 
 
 if __name__ == "__main__":

@@ -40,33 +40,41 @@ _SKIP_DIRS = {
     "archive",
 }
 
-_SOURCE_EXTS = {
-    ".py",
+_CPP_EXTS = {
     ".c",
     ".cc",
     ".cpp",
     ".cxx",
     ".h",
     ".hpp",
-    ".rs",
-    ".js",
-    ".jsx",
-    ".ts",
-    ".tsx",
-    ".go",
-    ".java",
-    ".kt",
-    ".cs",
-    ".glsl",
-    ".vert",
-    ".frag",
-    ".comp",
+    ".hxx",
+    ".ipp",
+    ".inl",
     ".cu",
     ".cuh",
 }
-
-_CPP_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cu", ".cuh"}
+_FORTRAN_EXTS = {".f", ".for", ".f90", ".f95", ".f03", ".f08"}
+_JULIA_EXTS = {".jl"}
 _JS_TS_EXTS = {".js", ".jsx", ".ts", ".tsx"}
+_SOURCE_EXTS = (
+    {
+        ".py",
+        ".rs",
+        ".go",
+        ".java",
+        ".kt",
+        ".cs",
+        ".glsl",
+        ".vert",
+        ".frag",
+        ".comp",
+    }
+    | _CPP_EXTS
+    | _JS_TS_EXTS
+    | _FORTRAN_EXTS
+    | _JULIA_EXTS
+)
+_NON_PYTHON_IMPORT_EXTS = _CPP_EXTS | _JS_TS_EXTS | _FORTRAN_EXTS | _JULIA_EXTS | {".rs"}
 _BRACE_DUP_EXTS = _CPP_EXTS | _JS_TS_EXTS | {".rs", ".go"}
 
 _FS_STRAY_EXTS = {".pyc", ".pyo", ".orig", ".rej", ".swp", ".bak", ".tmp"}
@@ -151,6 +159,9 @@ _BRACE_GEN_FN_RE = re.compile(
 _RUST_CHAR_LIT_RE = re.compile(
     r"^'(?:[^'\\\n]|\\(?:.|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}))'"
 )
+_STR_START_CHARS = ('"', "'", "`", "R", "u", "U", "L", "r", "b", "c")
+_CPP_RAW_STR_OPEN_RE = re.compile(r'(?:u8|u|U|L)?R"([^ ()\\\t\v\f\r\n]{0,16})\(')
+_RUST_RAW_STR_OPEN_RE = re.compile(r'(?:b|c)?r(#*)"')
 
 _CPP_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 _JS_IMPORT_FROM_RE = re.compile(
@@ -162,6 +173,12 @@ _RUST_USE_RE = re.compile(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);")
 _RUST_MOD_RE = re.compile(
     r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
 )
+_FORTRAN_USE_RE = re.compile(
+    r"^\s*use\b(?!\s*,\s*intrinsic\b)(?:\s*,\s*non_intrinsic\b)?(?:\s*::)?\s*([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_JULIA_IMPORT_RE = re.compile(r"^\s*(?:using|import)\s+([^:;#\n]+)")
+_JULIA_INCLUDE_RE = re.compile(r'\binclude\s*\(\s*"([^"]+)"\s*\)')
 _PY_IMPORT_FALLBACK_RE = re.compile(r"^\s*import\s+(.+)$")
 _PY_FROM_FALLBACK_RE = re.compile(r"^\s*from\s+(\.*[A-Za-z0-9_.]*)\s+import\s+(.+)$")
 
@@ -327,11 +344,119 @@ def _strip_c_comments(line: str, in_block: bool) -> tuple[str, bool]:
     return "".join(out), in_block
 
 
+def _strip_fortran_comment(line: str, ext: str) -> str:
+    """Strip Fortran fixed-form full-line comments and inline comments outside quotes."""
+    if ext in (".f", ".for") and line and line[0] in ("c", "C", "*", "\x21"):
+        return ""
+    in_quote = ""
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_quote:
+            if ch == in_quote:
+                if i + 1 < n and line[i + 1] == in_quote:
+                    i += 2
+                    continue
+                in_quote = ""
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "\x21":
+                return line[:i]
+        i += 1
+    return line
+
+
+def _strip_julia_comments(line: str, block_depth: int) -> tuple[str, int]:
+    """Strip Julia #= ... =# block comments and # line comments outside double-quoted strings."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        if block_depth > 0:
+            if line[i : i + 2] == "#=":
+                block_depth += 1
+                i += 2
+            elif line[i : i + 2] == "=#":
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+        elif in_str:
+            ch = line[i]
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if line[i : i + 2] == "#=":
+                block_depth += 1
+                i += 2
+                continue
+            if line[i] == "#":
+                break
+            if line[i] == '"':
+                in_str = True
+            out.append(line[i])
+            i += 1
+    return "".join(out), block_depth
+
+
 def _extract_non_python_imports(
     ext: str, text: str, layer_index: dict[str, int]
 ) -> list[tuple[int, str, int]]:
-    """Extract (lineno, target_layer, target_idx) from C/C++, JS/TS, or Rust source."""
+    """Extract (lineno, target_layer, target_idx) from C/C++, JS/TS, Rust, Fortran, or Julia source."""
     found: list[tuple[int, str, int]] = []
+    if ext in _FORTRAN_EXTS:
+        for lineno, raw_line in enumerate(text.splitlines(), start=1):
+            line = _strip_fortran_comment(raw_line, ext)
+            if not line.strip():
+                continue
+            m_use = _FORTRAN_USE_RE.match(line)
+            if m_use:
+                mod_name = m_use.group(1)
+                for lname, lidx in _tokens_matching_layers(
+                    [mod_name, mod_name.lower()], layer_index
+                ):
+                    found.append((lineno, lname, lidx))
+            m_inc = _CPP_INCLUDE_RE.match(line)
+            if m_inc:
+                for lname, lidx in _tokens_matching_layers(
+                    _path_spec_tokens(m_inc.group(1)), layer_index
+                ):
+                    found.append((lineno, lname, lidx))
+        return found
+
+    if ext in _JULIA_EXTS:
+        block_depth = 0
+        for lineno, raw_line in enumerate(text.splitlines(), start=1):
+            line, block_depth = _strip_julia_comments(raw_line, block_depth)
+            if not line.strip():
+                continue
+            m_imp = _JULIA_IMPORT_RE.match(line)
+            if m_imp:
+                for part in m_imp.group(1).split(","):
+                    cleaned = part.strip().lstrip(".").strip()
+                    if not cleaned:
+                        continue
+                    first_tok = cleaned.split()[0]
+                    for lname, lidx in _tokens_matching_layers(
+                        first_tok.split("."), layer_index
+                    ):
+                        found.append((lineno, lname, lidx))
+            for spec in _JULIA_INCLUDE_RE.findall(line):
+                for lname, lidx in _tokens_matching_layers(
+                    _path_spec_tokens(spec), layer_index
+                ):
+                    found.append((lineno, lname, lidx))
+        return found
+
     in_block = False
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line, in_block = _strip_c_comments(raw_line, in_block)
@@ -536,6 +661,26 @@ def _skip_string_literal(text: str, idx: int, ext: str) -> int:
     """If text[idx] starts a string or char literal, return index after closing quote else idx."""
     n = len(text)
     ch = text[idx]
+    if (
+        ext in _CPP_EXTS
+        and ch in ("R", "u", "U", "L")
+        and (idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == "_"))
+    ):
+        m = _CPP_RAW_STR_OPEN_RE.match(text, idx)
+        if m:
+            closing = f"){m.group(1)}\""
+            end_pos = text.find(closing, m.end())
+            return end_pos + len(closing) if end_pos != -1 else n
+    if (
+        ext == ".rs"
+        and ch in ("r", "b", "c")
+        and (idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] in ("_", "'")))
+    ):
+        m = _RUST_RAW_STR_OPEN_RE.match(text, idx)
+        if m:
+            closing = f'"{m.group(1)}'
+            end_pos = text.find(closing, m.end())
+            return end_pos + len(closing) if end_pos != -1 else n
     if ch == '"':
         j = idx + 1
         while j < n:
@@ -585,7 +730,7 @@ def _strip_c_comments_preserve_lines(text: str, ext: str) -> str:
     n = len(text)
     while i < n:
         ch = text[i]
-        if ch in ('"', "'", "`"):
+        if ch in _STR_START_CHARS:
             nxt = _skip_string_literal(text, i, ext)
             if nxt > i:
                 out.append(text[i:nxt])
@@ -622,7 +767,7 @@ def _find_matching_brace(clean: str, open_idx: int, ext: str) -> int:
     n = len(clean)
     while i < n:
         ch = clean[i]
-        if ch in ('"', "'", "`"):
+        if ch in _STR_START_CHARS:
             nxt = _skip_string_literal(clean, i, ext)
             if nxt > i:
                 i = nxt
@@ -783,7 +928,7 @@ def _detect_brace_function_duplicates(
         paren_depth = 0
         while i < n:
             ch = clean[i]
-            if ch in ('"', "'", "`"):
+            if ch in _STR_START_CHARS:
                 nxt = _skip_string_literal(clean, i, ext)
                 if nxt > i:
                     i = nxt
@@ -967,7 +1112,7 @@ def _compute_diagnose_report(
         ext = Path(rel_file).suffix.lower()
         if ext == ".py":
             imports = _extract_python_imports(text, stem_index, tree=py_source_trees.get(rel_file))
-        elif ext in _CPP_EXTS or ext in _JS_TS_EXTS or ext == ".rs":
+        elif ext in _NON_PYTHON_IMPORT_EXTS:
             imports = _extract_non_python_imports(ext, text, stem_index)
         else:
             imports = []
@@ -1097,11 +1242,12 @@ def _run_remote_code_structure_check(
         }
 
     remote_script = textwrap.dedent(
-        """\
+        r"""
         import ast
         import json
         import os
         import pathlib
+        import re
         import subprocess
         import sys
 
@@ -1111,18 +1257,32 @@ def _run_remote_code_structure_check(
             print(json.dumps({"error": f"Repository directory not found: {root}"}))
             sys.exit(0)
 
-        skip_dirs = {
-            ".git", "node_modules", "dist", "build", "target", ".venv", "venv", "archive",
-        }
-        source_exts = {
-            ".py", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".js", ".jsx",
-            ".ts", ".tsx", ".go", ".java", ".kt", ".cs", ".glsl", ".vert", ".frag",
-            ".comp", ".cu", ".cuh",
-        }
-        fs_stray = {".pyc", ".pyo", ".orig", ".rej", ".swp", ".bak", ".tmp"}
-        git_stray = {".log", ".patch", ".tmp", ".bak", ".orig", ".rej", ".swp", ".pyc", ".pyo"}
+        skip_dirs = set(cfg["skip_dirs"])
+        source_exts = set(cfg["source_exts"])
+        cpp_exts = set(cfg["cpp_exts"])
+        js_ts_exts = set(cfg["js_ts_exts"])
+        fortran_exts = set(cfg["fortran_exts"])
+        julia_exts = set(cfg["julia_exts"])
+        non_py_import_exts = cpp_exts | js_ts_exts | fortran_exts | julia_exts | {".rs"}
+        fs_stray = set(cfg["fs_stray"])
+        git_stray = set(cfg["git_stray"])
         conflict_left = "<" * 7 + " "
         conflict_right = ">" * 7 + " "
+
+        cpp_include_re = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+        js_import_from_re = re.compile(r'(?:^|[\s;])(?:import|export)\b[^"\'\n]*?\bfrom\s*["\']([^"\']+)["\']')
+        js_import_side_re = re.compile(r'^\s*import\s+["\']([^"\']+)["\']')
+        js_require_re = re.compile(r'\brequire\s*\(\s*["\']([^"\']+)["\']\s*\)')
+        rust_use_re = re.compile(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);")
+        rust_mod_re = re.compile(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
+        fortran_use_re = re.compile(
+            r"^\s*use\b(?!\s*,\s*intrinsic\b)(?:\s*,\s*non_intrinsic\b)?(?:\s*::)?\s*([A-Za-z_][A-Za-z0-9_]*)",
+            re.IGNORECASE,
+        )
+        julia_import_re = re.compile(r"^\s*(?:using|import)\s+([^:;#\n]+)")
+        julia_include_re = re.compile(r'\binclude\s*\(\s*"([^"]+)"\s*\)')
+        py_import_fallback_re = re.compile(r"^\s*import\s+(.+)$")
+        py_from_fallback_re = re.compile(r"^\s*from\s+(\.*[A-Za-z0-9_.]*)\s+import\s+(.+)$")
 
         layers = cfg["layers"]
         layer_index = {name: idx for idx, name in enumerate(layers)}
@@ -1146,6 +1306,231 @@ def _run_remote_code_structure_check(
                 or ".test." in fname
                 or ".spec." in fname
             )
+
+        def tokens_matching_layers(tokens):
+            matched = []
+            seen = set()
+            for raw_tok in tokens:
+                tok = raw_tok.strip()
+                if tok and tok in layer_index and tok not in seen:
+                    seen.add(tok)
+                    matched.append((tok, layer_index[tok]))
+            return matched
+
+        def path_spec_tokens(spec):
+            cleaned = spec.strip().replace("\\", "/")
+            tokens = []
+            for part in cleaned.split("/"):
+                seg = part.strip()
+                if not seg or seg in (".", ".."):
+                    continue
+                tokens.append(seg)
+                stem = pathlib.Path(seg).stem
+                if stem and stem != seg:
+                    tokens.append(stem)
+            return tokens
+
+        def strip_c_comments(line, in_block):
+            out = []
+            i = 0
+            n = len(line)
+            while i < n:
+                if in_block:
+                    end = line.find("*/", i)
+                    if end == -1:
+                        return "".join(out), True
+                    in_block = False
+                    i = end + 2
+                else:
+                    if line[i : i + 2] == "//":
+                        break
+                    if line[i : i + 2] == "/*":
+                        in_block = True
+                        i += 2
+                        continue
+                    out.append(line[i])
+                    i += 1
+            return "".join(out), in_block
+
+        def strip_fortran_comment(line, ext):
+            if ext in (".f", ".for") and line and line[0] in ("c", "C", "*", "\x21"):
+                return ""
+            in_quote = ""
+            i = 0
+            n = len(line)
+            while i < n:
+                ch = line[i]
+                if in_quote:
+                    if ch == in_quote:
+                        if i + 1 < n and line[i + 1] == in_quote:
+                            i += 2
+                            continue
+                        in_quote = ""
+                else:
+                    if ch in ("'", '"'):
+                        in_quote = ch
+                    elif ch == "\x21":
+                        return line[:i]
+                i += 1
+            return line
+
+        def strip_julia_comments(line, block_depth):
+            out = []
+            i = 0
+            n = len(line)
+            in_str = False
+            while i < n:
+                if block_depth > 0:
+                    if line[i : i + 2] == "#=":
+                        block_depth += 1
+                        i += 2
+                    elif line[i : i + 2] == "=#":
+                        block_depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                elif in_str:
+                    ch = line[i]
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n:
+                        out.append(line[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_str = False
+                    i += 1
+                else:
+                    if line[i : i + 2] == "#=":
+                        block_depth += 1
+                        i += 2
+                        continue
+                    if line[i] == "#":
+                        break
+                    if line[i] == '"':
+                        in_str = True
+                    out.append(line[i])
+                    i += 1
+            return "".join(out), block_depth
+
+        def extract_python_imports(text):
+            found = []
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                tree = None
+            if tree is None:
+                for lineno, line in enumerate(text.splitlines(), start=1):
+                    stripped = line.split("#", 1)[0]
+                    m_imp = py_import_fallback_re.match(stripped)
+                    if m_imp:
+                        for item in m_imp.group(1).split(","):
+                            mod_name = item.strip().split()[0] if item.strip() else ""
+                            for lname, lidx in tokens_matching_layers(mod_name.split(".")):
+                                found.append((lineno, lname, lidx))
+                        continue
+                    m_from = py_from_fallback_re.match(stripped)
+                    if m_from:
+                        mod_part = m_from.group(1).lstrip(".")
+                        mod_matches = tokens_matching_layers(mod_part.split("."))
+                        if mod_matches:
+                            for lname, lidx in mod_matches:
+                                found.append((lineno, lname, lidx))
+                        else:
+                            names = [
+                                nm.strip().split()[0]
+                                for nm in m_from.group(2).strip("() ").split(",")
+                                if nm.strip()
+                            ]
+                            for lname, lidx in tokens_matching_layers(names):
+                                found.append((lineno, lname, lidx))
+                return found
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        for lname, lidx in tokens_matching_layers(alias.name.split(".")):
+                            found.append((node.lineno, lname, lidx))
+                elif isinstance(node, ast.ImportFrom):
+                    mod_tokens = node.module.split(".") if node.module else []
+                    mod_matches = tokens_matching_layers(mod_tokens)
+                    if mod_matches:
+                        for lname, lidx in mod_matches:
+                            found.append((node.lineno, lname, lidx))
+                    else:
+                        alias_names = [a.name for a in node.names if a.name != "*"]
+                        for lname, lidx in tokens_matching_layers(alias_names):
+                            found.append((node.lineno, lname, lidx))
+            found.sort(key=lambda item: (item[0], item[2], item[1]))
+            return found
+
+        def extract_non_python_imports(ext, text):
+            found = []
+            if ext in fortran_exts:
+                for lineno, raw_line in enumerate(text.splitlines(), start=1):
+                    line = strip_fortran_comment(raw_line, ext)
+                    if not line.strip():
+                        continue
+                    m_use = fortran_use_re.match(line)
+                    if m_use:
+                        mod_name = m_use.group(1)
+                        for lname, lidx in tokens_matching_layers([mod_name, mod_name.lower()]):
+                            found.append((lineno, lname, lidx))
+                    m_inc = cpp_include_re.match(line)
+                    if m_inc:
+                        for lname, lidx in tokens_matching_layers(path_spec_tokens(m_inc.group(1))):
+                            found.append((lineno, lname, lidx))
+                return found
+
+            if ext in julia_exts:
+                block_depth = 0
+                for lineno, raw_line in enumerate(text.splitlines(), start=1):
+                    line, block_depth = strip_julia_comments(raw_line, block_depth)
+                    if not line.strip():
+                        continue
+                    m_imp = julia_import_re.match(line)
+                    if m_imp:
+                        for part in m_imp.group(1).split(","):
+                            cleaned = part.strip().lstrip(".").strip()
+                            if not cleaned:
+                                continue
+                            first_tok = cleaned.split()[0]
+                            for lname, lidx in tokens_matching_layers(first_tok.split(".")):
+                                found.append((lineno, lname, lidx))
+                    for spec in julia_include_re.findall(line):
+                        for lname, lidx in tokens_matching_layers(path_spec_tokens(spec)):
+                            found.append((lineno, lname, lidx))
+                return found
+
+            in_block = False
+            for lineno, raw_line in enumerate(text.splitlines(), start=1):
+                line, in_block = strip_c_comments(raw_line, in_block)
+                if not line.strip():
+                    continue
+                specs = []
+                if ext in cpp_exts:
+                    m = cpp_include_re.match(line)
+                    if m:
+                        specs.append(m.group(1))
+                elif ext in js_ts_exts:
+                    specs.extend(js_import_from_re.findall(line))
+                    specs.extend(js_import_side_re.findall(line))
+                    specs.extend(js_require_re.findall(line))
+                elif ext == ".rs":
+                    m_use = rust_use_re.match(line)
+                    if m_use:
+                        raw_tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m_use.group(1))
+                        for lname, lidx in tokens_matching_layers(raw_tokens):
+                            found.append((lineno, lname, lidx))
+                    m_mod = rust_mod_re.match(line)
+                    if m_mod:
+                        for lname, lidx in tokens_matching_layers([m_mod.group(1)]):
+                            found.append((lineno, lname, lidx))
+                    continue
+
+                for spec in specs:
+                    for lname, lidx in tokens_matching_layers(path_spec_tokens(spec)):
+                        found.append((lineno, lname, lidx))
+            return found
 
         for cur_dir, dirs, files in os.walk(root):
             cur_path = pathlib.Path(cur_dir)
@@ -1184,7 +1569,7 @@ def _run_remote_code_structure_check(
                     raw = fpath.read_bytes()
                 except OSError:
                     continue
-                if b"\\x00" in raw[:4096]:
+                if b"\x00" in raw[:4096]:
                     continue
 
                 text = raw.decode("utf-8", errors="replace")
@@ -1207,7 +1592,7 @@ def _run_remote_code_structure_check(
                     source_files += 1
                     source_lines += line_count
 
-                if layer_index and not is_test and ext == ".py":
+                if layer_index and not is_test:
                     rel_p = pathlib.Path(rel_file)
                     src_layer = (
                         rel_p.stem
@@ -1216,38 +1601,22 @@ def _run_remote_code_structure_check(
                     )
                     if src_layer is not None:
                         src_idx = layer_index[src_layer]
+                        if ext == ".py":
+                            imports = extract_python_imports(text)
+                        elif ext in non_py_import_exts:
+                            imports = extract_non_python_imports(ext, text)
+                        else:
+                            imports = []
                         seen_viols = set()
-                        try:
-                            tree = ast.parse(text)
-                        except SyntaxError:
-                            tree = None
-                        if tree is not None:
-                            for node in ast.walk(tree):
-                                cands = []
-                                if isinstance(node, ast.Import):
-                                    cands = [t for a in node.names for t in a.name.split(".")]
-                                elif isinstance(node, ast.ImportFrom):
-                                    mod_toks = [
-                                        t
-                                        for t in (node.module.split(".") if node.module else [])
-                                        if t in layer_index
-                                    ]
-                                    cands = mod_toks if mod_toks else [
-                                        a.name for a in node.names if a.name != "*"
-                                    ]
-                                for tok in cands:
-                                    if (
-                                        tok in layer_index
-                                        and layer_index[tok] > src_idx
-                                        and (node.lineno, tok) not in seen_viols
-                                    ):
-                                        seen_viols.add((node.lineno, tok))
-                                        violations.append(
-                                            f"[layer] {rel_file}:{node.lineno}: "
-                                            f"layer '{src_layer}' (index {src_idx}) imports higher "
-                                            f"layer '{tok}' (index {layer_index[tok]}). "
-                                            "Move shared helpers to a lower layer or invert the dependency."
-                                        )
+                        for lineno, tok, dst_idx in imports:
+                            if dst_idx > src_idx and (lineno, tok) not in seen_viols:
+                                seen_viols.add((lineno, tok))
+                                violations.append(
+                                    f"[layer] {rel_file}:{lineno}: "
+                                    f"layer '{src_layer}' (index {src_idx}) imports higher "
+                                    f"layer '{tok}' (index {dst_idx}). "
+                                    "Move shared helpers to a lower layer or invert the dependency."
+                                )
 
         git_check = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
@@ -1261,9 +1630,9 @@ def _run_remote_code_structure_check(
                 stderr=subprocess.PIPE,
             )
             if st_proc.returncode == 0:
-                for tok in st_proc.stdout.split(b"\\x00"):
+                for tok in st_proc.stdout.split(b"\x00"):
                     if len(tok) >= 4 and tok[:2] == b"??":
-                        rel_u = tok[3:].decode("utf-8", errors="replace").replace("\\\\", "/")
+                        rel_u = tok[3:].decode("utf-8", errors="replace").replace("\\", "/")
                         parts = [x for x in rel_u.split("/") if x]
                         fname = parts[-1].lower() if parts else ""
                         is_stray = (
@@ -1298,11 +1667,19 @@ def _run_remote_code_structure_check(
             )
         )
         """
-    )
+    ).lstrip("\n")
     payload = json.dumps(
         {
             "repo_dir": repo_dir.replace("\\", "/"),
             "layers": layers,
+            "skip_dirs": sorted(_SKIP_DIRS),
+            "source_exts": sorted(_SOURCE_EXTS),
+            "cpp_exts": sorted(_CPP_EXTS),
+            "js_ts_exts": sorted(_JS_TS_EXTS),
+            "fortran_exts": sorted(_FORTRAN_EXTS),
+            "julia_exts": sorted(_JULIA_EXTS),
+            "fs_stray": sorted(_FS_STRAY_EXTS),
+            "git_stray": sorted(_GIT_UNTRACKED_STRAY_EXTS),
         }
     ).encode("utf-8")
     remote_cmd = f"python3 -B -c {shlex.quote(remote_script)}"
@@ -1524,7 +1901,7 @@ def analyze_code_structure(
                     src_layer, src_idx = resolved_layer
                     if ext == ".py":
                         imports = _extract_python_imports(text, layer_index, tree=parsed_py)
-                    elif ext in _CPP_EXTS or ext in _JS_TS_EXTS or ext == ".rs":
+                    elif ext in _NON_PYTHON_IMPORT_EXTS:
                         imports = _extract_non_python_imports(ext, text, layer_index)
                     else:
                         imports = []

@@ -700,6 +700,7 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
         env = dict(os.environ)
         env.pop("SWARM_TEAMWORK_GUARDS_FILE", None)
         env["SWARM_TEAMWORK_GUARDS_PATH"] = str(guards_path)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         idle_dir = tmp / "idle"
         idle_dir.mkdir(parents=True, exist_ok=True)

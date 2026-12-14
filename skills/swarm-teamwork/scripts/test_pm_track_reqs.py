@@ -11,6 +11,9 @@ import subprocess
 import sys
 import unittest
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -688,7 +691,7 @@ class TestPMTrackReqsAndSources(PMTrackTestBase):
             "--owner-worker", "impl-3", "--files", "src/c.py",
         )
 
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         self.assertEqual(
             self.run_cli("run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))[0],
             0,

@@ -16,6 +16,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -46,7 +49,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         self.assertIn("independent review", err.lower())
 
         # Failing verification alone does not satisfy binary 0/100
-        fail_cmd = f'"{sys.executable}" -c "import sys; print(\'bad\'); sys.exit(2)"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; print(\'bad\'); sys.exit(2)"'
         v_fail_code, _, _ = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", fail_cmd, "--log-dir", str(self.log_dir),
             "--label", "fail1",
@@ -55,7 +58,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         self.assertNotEqual(self.run_cli("set-task-status", "--id", "T-01", "--status", "done")[0], 0)
 
         # Add passing verification to T-02 and review, but T-01 is still not done
-        pass_cmd = f'"{sys.executable}" -c "print(\'passed\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'passed\')"'
         self.assertEqual(
             self.run_cli(
                 "run-verify", "--task", "T-02", "--cmd", pass_cmd, "--log-dir", str(self.log_dir),
@@ -156,7 +159,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         sub_dir.mkdir()
         (sub_dir / "marker.txt").write_text("hello-verify", encoding="utf-8")
 
-        pass_cmd = f'"{sys.executable}" -c "print(open(\'marker.txt\').read())"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(open(\'marker.txt\').read())"'
         code, out, err = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir),
             "--cwd", str(sub_dir), "--label", "smoke",
@@ -172,7 +175,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         self.assertEqual(summary["log_sha256"], expected_sha)
 
         # Failed run still records log and returns command's non-zero exit code
-        fail_cmd = f'"{sys.executable}" -c "import sys; print(\'err-line\'); sys.exit(4)"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; print(\'err-line\'); sys.exit(4)"'
         f_code, f_out, _ = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", fail_cmd, "--log-dir", str(self.log_dir),
             "--label", "broken",
@@ -242,8 +245,8 @@ class TestPMTrackVerify(PMTrackTestBase):
             "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Freshness Check",
             "--owner-worker", "impl-1", "--files", "src/a.py",
         )
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
-        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(2)"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; sys.exit(2)"'
 
         # 1. Passing verification followed by failing verification -> done must fail
         self.assertEqual(
@@ -349,14 +352,14 @@ class TestPMTrackVerify(PMTrackTestBase):
 
         # Negative timeout rejected
         c_neg, _, err_neg = self.run_cli(
-            "run-verify", "--task", "T-01", "--cmd", f'"{sys.executable}" -c "print(1)"',
+            "run-verify", "--task", "T-01", "--cmd", f'"{sys.executable}" -B -c "print(1)"',
             "--timeout", "-1",
         )
         self.assertNotEqual(c_neg, 0)
         self.assertIn("non-negative", err_neg)
 
         # Non-overwriting -2.log / -3.log + stdin=DEVNULL non-hanging read
-        stdin_cmd = f'"{sys.executable}" -c "import sys; print(repr(sys.stdin.read()))"'
+        stdin_cmd = f'"{sys.executable}" -B -c "import sys; print(repr(sys.stdin.read()))"'
         log_paths: list[str] = []
         for _ in range(3):
             c, out, err = self.run_cli(
@@ -373,7 +376,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         self.assertEqual(len(set(log_paths)), 3)
 
         # Timeout exit 124 (fast <1s)
-        sleep_cmd = f'"{sys.executable}" -c "import time; print(\'start\', flush=True); time.sleep(5)"'
+        sleep_cmd = f'"{sys.executable}" -B -c "import time; print(\'start\', flush=True); time.sleep(5)"'
         t0 = time.monotonic()
         c_to, out_to, _ = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", sleep_cmd, "--log-dir", str(self.log_dir),
@@ -418,7 +421,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         # Modify ONLY the owned file with non-ASCII + space name
         (repo_dir / "src").mkdir()
         (repo_dir / "src" / "café notes.py").write_text("x = 1\n", encoding="utf-8")
-        ok_cmd = f'"{sys.executable}" -c "print(\'verify-ok\')"'
+        ok_cmd = f'"{sys.executable}" -B -c "print(\'verify-ok\')"'
         c_ok, out_ok, err_ok = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", ok_cmd, "--log-dir", str(in_repo_logs),
             "--repo-dir", str(repo_dir), "--check-files", "--label", "wt-ok",
@@ -668,8 +671,8 @@ class TestPMTrackVerify(PMTrackTestBase):
                 "--owner-worker", owner, "--files", fpath,
             )
 
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
-        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; sys.exit(1)"'
 
         # 1. Rollback on verification freshness failure (no passing verify yet)
         before_raw = self.state_file.read_text(encoding="utf-8")
@@ -808,7 +811,7 @@ class TestPMTrackVerify(PMTrackTestBase):
             "--owner-worker", "impl-2", "--files", "old.txt,new.txt",
         )
 
-        ok_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        ok_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
 
         # 1. --base mode catches unauthorized rename source old.txt
         c_base, out_base, _ = self.run_cli(
@@ -946,7 +949,7 @@ class TestPMTrackVerify(PMTrackTestBase):
         self.assertIn("fresh passing independent review after reopen", e_stale)
 
         # Add fresh verification only -> still blocked on fresh review
-        pass_cmd = f'"{sys.executable}" -c "print(\'fresh-ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'fresh-ok\')"'
         self.assertEqual(
             self.run_cli(
                 "run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir),

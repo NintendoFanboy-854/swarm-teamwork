@@ -1,7 +1,7 @@
 {
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/NintendoFanboy-854/swarm-teamwork",
   "description": "Run iterative software engineering workflows on Antigravity swarm across 1 to 3 worker tiers (flat, wave-lead, or program-lead) with schema_version 3 validation, 37 CLI subcommands, 1-task vs multi-task scaling, two-stage core goal anchors, dependency-graph requirement rework controls, unanchored architecture challenge reviews, adversarial verification probes, subtractive code diagnostics, tiered external sources, 4 role guides, and an on-demand technical writing and cold-review guide.",

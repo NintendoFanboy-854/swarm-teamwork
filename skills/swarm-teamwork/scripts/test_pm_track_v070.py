@@ -6,12 +6,16 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import http.server
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import threading
 import unittest
+
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -185,7 +189,7 @@ class TestPMTrackV070(PMTrackTestBase):
             "--owner-worker", "impl-3", "--files", "c.py",
         )
 
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         # T-01: verified on sha0, completed on sha0 -> passes
         rc, out, err = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir)
@@ -299,7 +303,7 @@ class TestPMTrackV070(PMTrackTestBase):
 
         # T-01 wins; T-02 is blocked from becoming done via complete-task or set-task-status
         self.complete_task("T-01", reviewer="ver-1")
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         self.assertEqual(
             self.run_cli("run-verify", "--task", "T-02", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))[0],
             0,
@@ -344,8 +348,8 @@ class TestPMTrackV070(PMTrackTestBase):
             "--owner-worker", "impl-2", "--files", "src/typo.py", "--kind", "bugfix",
         )
 
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
-        fail_cmd = f'"{sys.executable}" -c "import sys; print(\'repro fail\'); sys.exit(1)"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; print(\'repro fail\'); sys.exit(1)"'
 
         # Metric regression forces exit 1 even when shell command exits 0
         rc_reg, out_reg, _ = self.run_cli(
@@ -748,7 +752,7 @@ class TestPMTrackV070(PMTrackTestBase):
 
         # Extended model-stats (first vs reused, scope_violations, escaped_regressions; no by_complexity)
         self.run_cli("record-review", "--task", "T-02", "--reviewer", "ver-weak", "--result", "fail")
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         self.run_cli("run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))
         self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-weak", "--seq", "40")
         self.run_cli(

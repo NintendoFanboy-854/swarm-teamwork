@@ -13,6 +13,9 @@ import sys
 import unittest
 from unittest import mock
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -788,7 +791,7 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             )
 
         # run-verify --check-code fails when stray files exist even if command exits 0
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
         c_vfail, out_vfail, _ = self.run_cli(
             "run-verify", "--task", "T-01", "--cmd", pass_cmd,
             "--log-dir", str(self.log_dir), "--label", "code-fail",

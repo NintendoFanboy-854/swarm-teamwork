@@ -16,6 +16,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -80,7 +83,7 @@ class TestPMTrackMaint(PMTrackTestBase):
         self.assertEqual(self.run_cli("gc", "--artifact-dir", str(art_seq), "--seq", "10")[0], 0)
 
         # Complete T-01 atomically with --seq 24
-        pass_cmd = f'"{sys.executable}" -c "print(\'parser-ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'parser-ok\')"'
         self.assertEqual(
             self.run_cli(
                 "run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir),
@@ -441,7 +444,7 @@ class TestPMTrackMaint(PMTrackTestBase):
             "add-task", "--id", "T-05", "--milestone", "M3", "--title", "Active CLI",
             "--owner-worker", "impl-3", "--files", "src/m3_cli.py", "--deps", "T-04",
         )
-        pass_cmd = f'"{sys.executable}" -c "print(\'m3-ok\')"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'m3-ok\')"'
         self.assertEqual(
             self.run_cli(
                 "run-verify", "--task", "T-04", "--cmd", pass_cmd, "--log-dir", str(self.log_dir),
@@ -531,8 +534,8 @@ class TestPMTrackMaint(PMTrackTestBase):
                 0,
             )
 
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
-        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; sys.exit(1)"'
 
         # T-01 (model-alpha): first-pass done (1 pass verify, 0 fail reviews)
         self.complete_task("T-01", reviewer="crit-1")
@@ -1219,8 +1222,8 @@ class TestPMTrackMaint(PMTrackTestBase):
                 "--owner-worker", "impl-1", "--files", fpath,
             )
 
-        pass_cmd = f'"{sys.executable}" -c "print(\'ok\')"'
-        fail_cmd = f'"{sys.executable}" -c "import sys; sys.exit(1)"'
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        fail_cmd = f'"{sys.executable}" -B -c "import sys; sys.exit(1)"'
 
         # T-01: verify fails on model-v1, review fails on rev-v1 -> switch both -> pass verify on model-v2, pass review on rev-v2 -> done
         self.assertEqual(

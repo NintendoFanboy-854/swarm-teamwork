@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import sys
 from typing import Any
 
 from .storage import (
@@ -16,6 +15,7 @@ from .storage import (
     append_replan_log,
     atomic_write_text,
     compute_file_sha256,
+    err_exit as _err,
     extract_url_host,
     file_lock,
     get_anchor_mirror_path,
@@ -29,11 +29,6 @@ from .storage import (
     sync_runtime_guards,
     utc_now,
 )
-
-def _err(msg: str) -> int:
-    print(f"Error: {msg}", file=sys.stderr)
-    return 1
-
 
 def parse_blocked_domains(raw: str | None) -> list[str]:
     """Parse a comma-separated domain list into deduplicated lowercase domain names."""
