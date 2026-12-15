@@ -8,9 +8,9 @@ description: >-
   checks. Activate ONLY on /swarm-teamwork or explicit user request.
 ---
 
-# Swarm Teamwork Coordinator (v0.8.3)
+# Swarm Teamwork Coordinator (v0.8.4)
 
-Coordinate a native `swarm` team via `swarm` (`status`, `models`, `add`, `model`, `kill`, `title`) and board tools (`post_message`, `read_board`, `swarm_wait`) on confirmed live models. Version `0.8.3` requires `schema_version` 3 and drops `schema_version` 1 and 2 compatibility; run `check-schema` at startup and rewrite outdated files cleanly.
+Coordinate a native `swarm` team via `swarm` (`status`, `models`, `add`, `model`, `kill`, `title`) and board tools (`post_message`, `read_board`, `swarm_wait`) on confirmed live models. Version `0.8.4` requires `schema_version` 3 and drops `schema_version` 1 and 2 compatibility; run `check-schema` at startup and rewrite outdated files cleanly.
 
 ## Role Routing Table and Artifact Read Allowlist
 

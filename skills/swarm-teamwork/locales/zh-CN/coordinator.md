@@ -1,6 +1,6 @@
-# Swarm Teamwork 协调者 (v0.8.3)
+# Swarm Teamwork 协调者 (v0.8.4)
 
-通过 `swarm`（`status`、`models`、`add`、`model`、`kill`、`title`）和留言板工具（`post_message`、`read_board`、`swarm_wait`）在已确认的可用实时模型上协调原生 `swarm` 团队。版本 `0.8.3` 要求 `schema_version` 3，并移除对 `schema_version` 1 与 2 的兼容；启动时运行 `check-schema`，并将过时文件规范重写。
+通过 `swarm`（`status`、`models`、`add`、`model`、`kill`、`title`）和留言板工具（`post_message`、`read_board`、`swarm_wait`）在已确认的可用实时模型上协调原生 `swarm` 团队。版本 `0.8.4` 要求 `schema_version` 3，并移除对 `schema_version` 1 与 2 的兼容；启动时运行 `check-schema`，并将过时文件规范重写。
 
 ## 角色路由表与产物读取允许列表
 

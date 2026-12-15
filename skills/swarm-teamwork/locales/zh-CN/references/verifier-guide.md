@@ -1,4 +1,4 @@
-# 验证员、挑战者与审计员指南 (v0.8.3)
+# 验证员、挑战者与审计员指南 (v0.8.4)
 
 仅阅读第 1 节以及你所属角色的对应章节（`verifier`/`critic`/`sec-auditor`、`challenger`、`isolated-reviewer` 或 `final-auditor`）。
 

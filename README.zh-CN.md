@@ -23,7 +23,7 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 
 ## Schema v3 升级说明
 
-`0.8.3` 版本使用 `schema_version` 3，不再向后兼容 `schema_version` 1 和 2 格式的 `schedule.json` 与 `model-catalog.json`。启动时请运行 `pm_track.py check-schema` 列出过期字段或版本，由 `coordinator` 在正式开工前干净重写为 `schema_version` 3。
+`0.8.4` 版本使用 `schema_version` 3，不再向后兼容 `schema_version` 1 和 2 格式的 `schedule.json` 与 `model-catalog.json`。启动时请运行 `pm_track.py check-schema` 列出过期字段或版本，由 `coordinator` 在正式开工前干净重写为 `schema_version` 3。
 
 ## 包含内容
 
@@ -39,7 +39,7 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 - `hooks.json`：运行期 `PreToolUse` 钩子配置，由 `pm_track.py verify-hooks --use-cache` 自检，强制执行代理读写边界、未注册派生拦截、隔离评审边界、架构挑战隔离与供应商冷却期。
 - 单元测试套件（`skills/swarm-teamwork/scripts/test_pm_track*.py`）：基于标准库 `unittest` 的完整自动化测试。
 
-## 工作流概览（v0.8.3）
+## 工作流概览（v0.8.4）
 
 1. **Block A（启动检查与意图对齐）**：运行 `check-schema` 与 `verify-hooks --use-cache`，调用 `sync-models` 同步实时模型，只读检查仓库与 Python 环境并确认模型路由。通过分歧具体示例澄清需求边界，执行 `init`（并发默认 `--wip-author 3`、`--wip-review 2`，设为 `0` 关闭上限）、`add-req`（`must`/`optional`/`wont`）、可选 `add-milestone --user-check`（`M0` 样板里程碑）并在 Checkpoint 1 执行 `lock-request`。若存在未确认的 `--user-check` 样板里程碑，一句话核心目标先临时锁定，待用户验收 `M0` 并执行 `confirm-intent` 后转为永久锁定；否则在 Checkpoint 1 直接永久锁定。
 2. **Block B（迭代多波次执行）**：使用 `apply-plan` 原子写入波次计划。默认一任务一全新代理、一波次一全新负责人，同时由 `validate` 汇总代理复用与上下文指标。

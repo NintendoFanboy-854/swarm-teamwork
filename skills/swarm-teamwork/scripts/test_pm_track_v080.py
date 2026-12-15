@@ -1727,9 +1727,69 @@ class TestPMTrackV080(PMTrackTestBase):
         self.assertTrue(all(isinstance(k, str) and k.strip() for k in manifest["keywords"]))
 
         prompts = manifest["suggestedPrompts"]
-        self.assertIsInstance(prompts, list)
         self.assertEqual(len(prompts), 3)
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in prompts))
+
+    def test_v084_mixed_language_and_code_block_locale_detection(self) -> None:
+        import swarm_guard  # noqa: PLC0415
+
+        skill_root = SCRIPT_DIR.parent
+        skill_md = skill_root / "SKILL.md"
+        zh_coord = skill_root / "locales" / "zh-CN" / "coordinator.md"
+
+        # (a) English prompt containing 2 Chinese characters -> "en" with NO overwrite
+        mixed_en = "Refactor parser to handle 中文 filenames properly across all unit tests"
+        self.assertEqual(swarm_guard._detect_text_locale(mixed_en), "en")
+        res_en = self._run_guard(
+            {
+                "toolCall": {"id": "t-v84-a", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-v84-a",
+                "cwd": str(self.root),
+                "lastUserInput": mixed_en,
+            }
+        )
+        self.assertEqual(res_en, {"decision": "allow"})
+        self.assertNotIn("overwrite", res_en)
+
+        # (b) Short Chinese prompt + long fenced English traceback -> "zh-CN" WITH overwrite
+        zh_with_tb = (
+            "帮我修复这个报错：\n"
+            "```python\n"
+            "Traceback (most recent call last):\n"
+            '  File "src/service/worker_runner.py", line 142, in execute_pipeline\n'
+            "    result = dispatcher.dispatch_payload(request_context, retry_limit=3)\n"
+            '  File "src/service/dispatcher.py", line 88, in dispatch_payload\n'
+            "    raise RuntimeError('unexpected timeout while waiting for lock acquisition')\n"
+            "RuntimeError: unexpected timeout while waiting for lock acquisition\n"
+            "```"
+        )
+        self.assertEqual(swarm_guard._detect_text_locale(zh_with_tb), "zh-CN")
+        res_tb = self._run_guard(
+            {
+                "toolCall": {"id": "t-v84-b", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-v84-b",
+                "cwd": str(self.root),
+                "lastUserInput": zh_with_tb,
+            }
+        )
+        self.assertEqual(res_tb["decision"], "allow")
+        self.assertIn("overwrite", res_tb)
+        self.assertEqual(Path(res_tb["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        # (c) Chinese prompt with long snake_case identifier -> "zh-CN" WITH overwrite
+        zh_ident = "帮我重构 check_task_done_requirements 里的并发锁"
+        self.assertEqual(swarm_guard._detect_text_locale(zh_ident), "zh-CN")
+        res_ident = self._run_guard(
+            {
+                "toolCall": {"id": "t-v84-c", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-v84-c",
+                "cwd": str(self.root),
+                "lastUserInput": zh_ident,
+            }
+        )
+        self.assertEqual(res_ident["decision"], "allow")
+        self.assertIn("overwrite", res_ident)
+        self.assertEqual(Path(res_ident["overwrite"]["Path"]).resolve(), zh_coord.resolve())
 
 
 if __name__ == "__main__":

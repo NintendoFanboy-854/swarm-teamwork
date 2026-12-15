@@ -1,10 +1,10 @@
-# 启动指南：模型与环境 (v0.8.3)
+# 启动指南：模型与环境 (v0.8.4)
 
 在 Block A 中作为 `coordinator` 或 Block A `explorer` 仅读取一次（绝不传递给负责人、实现者或验证者）。通过 `python -B <plugin_dir>/skills/swarm-teamwork/scripts/pm_track.py -f <artifact_dir>/schedule.json <cmd>` 调用跟踪器命令（使用 `--no-schedule`、`verify-hooks` 和 `sync-models` 时省略 `-f`）。在依赖记忆之前，先用工具或文件验证模型、仓库和环境事实；引用具体来源（官方模型卡片、实时目录输出、文件路径或带退出码的命令日志），使程度词与观察到的证据匹配，未验证时写明 `"cannot be confirmed"` 并指出缺失的证据，且使用平实对等的技术用语，不使用任何感叹号。
 
 ## 1. Schema 检查（`schema_version` 3）与 Hook 验证（仅限 Coordinator）
 
-1. 对 `~/.gemini/config/swarm-teamwork/model-catalog.json`（Windows：`%USERPROFILE%\.gemini\config\swarm-teamwork\model-catalog.json`）运行 `check-schema --no-schedule --catalog <catalog-path>`。恢复项目时省略 `--no-schedule`，并添加 `-f <artifact_dir>/schedule.json --artifact-dir <artifact_dir>`。`0.8.3` 版本已移除对 `schema_version` 1 和 2 的兼容；若退出码为 `1`，请保留已确认的事实，将其干净地重写为 `schema_version` 3，并重新运行直至退出码为 `0`。
+1. 对 `~/.gemini/config/swarm-teamwork/model-catalog.json`（Windows：`%USERPROFILE%\.gemini\config\swarm-teamwork\model-catalog.json`）运行 `check-schema --no-schedule --catalog <catalog-path>`。恢复项目时省略 `--no-schedule`，并添加 `-f <artifact_dir>/schedule.json --artifact-dir <artifact_dir>`。`0.8.4` 版本已移除对 `schema_version` 1 和 2 的兼容；若退出码为 `1`，请保留已确认的事实，将其干净地重写为 `schema_version` 3，并重新运行直至退出码为 `0`。
 2. 运行 `verify-hooks --use-cache`。该命令用于确认运行时规则允许空闲会话、拒绝超出范围的 worker 写入、拒绝 worker 写入 `REQUEST.md`、在 `schedule.json` 存在后（`init` 之后或恢复现有项目时）拒绝未注册的 worker 生成，并保持 hook 错误日志为空。在新项目中，可选的 Block A `explorer` 和 `critic` worker 在 `init` 创建 `schedule.json` 之前运行，且必须在检查点 1（Checkpoint 1）之前终止；在恢复现有项目（`schedule.json` 已存在）或 `init` 之后的任何时候，必须先通过 `add-worker` 注册每个 worker（包括 `explorer` 或 `critic`），再调用 `swarm{action:"add"}`，并在终止它们时记录 `kill-worker`。通过检查的结果会缓存 24 小时，除非插件文件、Python 路径或错误日志发生变化。
 
 ## 2. 实时模型同步与供应商冷却（仅限 Coordinator）

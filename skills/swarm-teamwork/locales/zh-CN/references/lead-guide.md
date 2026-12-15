@@ -1,6 +1,6 @@
-# 波次主管指南 (v0.8.3)
+# 波次主管指南 (v0.8.4)
 
-供 `program-lead`、`orch-m{N}`、`lead-<area>` 或 Block B `coordinator` 阅读。使用 `schema_version` 3 状态管理原生 `swarm` 工作代理（`status`、`models`、`add`、`model`、`kill`；仅 `coordinator` 可使用 `title`）（`v0.8.3` 已移除对 `schema_version` 1 和 2 的兼容）。
+供 `program-lead`、`orch-m{N}`、`lead-<area>` 或 Block B `coordinator` 阅读。使用 `schema_version` 3 状态管理原生 `swarm` 工作代理（`status`、`models`、`add`、`model`、`kill`；仅 `coordinator` 可使用 `title`）（`v0.8.4` 已移除对 `schema_version` 1 和 2 的兼容）。
 
 ## 1. 波次编排、下级路由与范围隔离
 

@@ -1,4 +1,4 @@
-# Verifier, Challenger, and Auditor Guide (v0.8.3)
+# Verifier, Challenger, and Auditor Guide (v0.8.4)
 
 Read Section 1 plus only your role's section (`verifier`/`critic`/`sec-auditor`, `challenger`, `isolated-reviewer`, or `final-auditor`).
 

@@ -78,7 +78,7 @@ _PM_TRACK_CMD_RE = re.compile(r"(?<![A-Za-z0-9_-])pm_track\.py\b", re.IGNORECASE
 _SHELL_SEP_RE = re.compile(r"&&|\|\||[;|\r\n]")
 _TOKEN_SPLIT_RE = re.compile(r"[\s()]+")
 _LOCALE_STRIP_RE = re.compile(
-    r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>|https?://\S+|[A-Za-z]:[\\/][^\s\"'<>`]+"
+    r"```.*?```|`[^`\r\n]+`|<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>|https?://\S+|[A-Za-z]:[\\/][^\s\"'<>`]+"
     r"|(?<![A-Za-z0-9_])/(?:[\w.-]+/)+[\w.-]*|</?USER_REQUEST>|/swarm-teamwork|\[skip-interview\]",
     re.DOTALL | re.IGNORECASE,
 )
@@ -355,12 +355,14 @@ def _detect_text_locale(raw_text: str) -> str:
             cjk += 1
         elif (65 <= code <= 90) or (97 <= code <= 122):
             ascii_letters += 1
-    if kana >= 2:
-        return "ja"
-    if hangul >= 2:
-        return "ko"
-    if cjk >= 2:
-        return "zh-CN"
+    east = kana + hangul + cjk
+    if east >= 2 and ascii_letters <= east * 8:
+        if kana >= 2 and kana >= hangul:
+            return "ja"
+        if hangul >= 2:
+            return "ko"
+        if cjk >= 2:
+            return "zh-CN"
     if ascii_letters >= 12:
         return "en"
     return ""

@@ -1,4 +1,4 @@
-# Implementer Guide (v0.8.3)
+# Implementer Guide (v0.8.4)
 
 Read for `implementer`, `fixer`, or `test-author`. Stay within your task and explicit read/write boundaries.
 
