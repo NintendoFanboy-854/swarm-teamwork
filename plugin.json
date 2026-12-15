@@ -1,13 +1,27 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "0.8.2",
+  "version": "0.8.3",
+  "description": "Coordinate 1 to 3 tiers of Antigravity swarm workers with task graphs, independent adversarial verification, architecture reviews, and code checks.",
   "logo": "assets/logo.svg",
+  "author": "kestrel-works",
+  "homepage": "https://github.com/NintendoFanboy-854/swarm-teamwork#readme",
   "repository": "https://github.com/NintendoFanboy-854/swarm-teamwork",
-  "description": "Run iterative software engineering workflows on Antigravity swarm across 1 to 3 worker tiers (flat, wave-lead, or program-lead) with schema_version 3 validation, 37 CLI subcommands, 1-task vs multi-task scaling, two-stage core goal anchors, dependency-graph requirement rework controls, unanchored architecture challenge reviews, adversarial verification probes, subtractive code diagnostics, tiered external sources, 4 role guides, and an on-demand technical writing and cold-review guide.",
+  "license": "MIT",
+  "keywords": [
+    "swarm",
+    "multi-agent",
+    "software-engineering",
+    "orchestration",
+    "code-review",
+    "verification",
+    "testing",
+    "workflow"
+  ],
   "suggestedPrompts": [
     "/swarm-teamwork Build a feature across multiple modules with live model routing, directed task scheduling, and independent verification",
     "/swarm-teamwork Replace a legacy module incrementally with characterization tests, small batch integration, and an independent final audit",
-    "/swarm-teamwork [skip-interview] Execute the specification in REQUEST.md using a tiered swarm with confirmed live models"
+    "/swarm-teamwork [skip-interview] Audit this repository's structure, write missing integration tests, and fix verified defects with a tiered swarm"
   ]
 }

@@ -5,36 +5,42 @@
       <stop offset="50%" stop-color="#0D9488"/>
       <stop offset="100%" stop-color="#EA580C"/>
     </linearGradient>
+    <mask id="nodeCutout">
+      <rect x="0" y="0" width="256" height="256" fill="#FFFFFF"/>
+      <circle cx="128" cy="74" r="22" fill="#000000"/>
+      <circle cx="86" cy="128" r="18.5" fill="#000000"/>
+      <circle cx="170" cy="128" r="18.5" fill="#000000"/>
+      <circle cx="72" cy="174" r="16" fill="#000000"/>
+      <circle cx="184" cy="174" r="16" fill="#000000"/>
+      <circle cx="128" cy="174" r="17.5" fill="#000000"/>
+    </mask>
   </defs>
 
-  <!-- Outer hexagonal frame with >10% margin on all sides -->
   <polygon points="128,34 210,81 210,175 128,222 46,175 46,81" stroke="url(#ringGrad)" stroke-width="7" stroke-linejoin="round" fill="none"/>
 
-  <!-- Hierarchy and peer-verification edges -->
-  <g stroke="#64748B" stroke-width="5.5" stroke-linecap="round">
-    <line x1="128" y1="74" x2="86" y2="128"/>
-    <line x1="128" y1="74" x2="170" y2="128"/>
-    <line x1="86" y1="128" x2="72" y2="174"/>
-    <line x1="86" y1="128" x2="128" y2="174"/>
-    <line x1="170" y1="128" x2="128" y2="174"/>
-    <line x1="170" y1="128" x2="184" y2="174"/>
+  <g mask="url(#nodeCutout)">
+    <g stroke="#64748B" stroke-width="5.5" stroke-linecap="round">
+      <line x1="128" y1="74" x2="86" y2="128"/>
+      <line x1="128" y1="74" x2="170" y2="128"/>
+      <line x1="86" y1="128" x2="72" y2="174"/>
+      <line x1="86" y1="128" x2="128" y2="174"/>
+      <line x1="170" y1="128" x2="128" y2="174"/>
+      <line x1="170" y1="128" x2="184" y2="174"/>
+    </g>
+    <line x1="72" y1="174" x2="184" y2="174" stroke="#0D9488" stroke-width="4" stroke-dasharray="6 6" stroke-linecap="round"/>
   </g>
-  <line x1="72" y1="174" x2="184" y2="174" stroke="#0D9488" stroke-width="4" stroke-dasharray="6 6" stroke-linecap="round"/>
 
-  <!-- Tier 0: Coordinator node -->
-  <circle cx="128" cy="74" r="18" fill="#4F46E5" stroke="#FFFFFF" stroke-width="3.5"/>
+  <circle cx="128" cy="74" r="18" fill="#4F46E5"/>
   <circle cx="128" cy="74" r="6" fill="#FFFFFF"/>
 
-  <!-- Tier 1: Lead / Orchestrator nodes -->
-  <circle cx="86" cy="128" r="14.5" fill="#0D9488" stroke="#FFFFFF" stroke-width="3"/>
+  <circle cx="86" cy="128" r="14.5" fill="#0D9488"/>
   <circle cx="86" cy="128" r="4.5" fill="#FFFFFF"/>
 
-  <circle cx="170" cy="128" r="14.5" fill="#0D9488" stroke="#FFFFFF" stroke-width="3"/>
+  <circle cx="170" cy="128" r="14.5" fill="#0D9488"/>
   <circle cx="170" cy="128" r="4.5" fill="#FFFFFF"/>
 
-  <!-- Tier 2: Specialist and independent verifier nodes -->
-  <circle cx="72" cy="174" r="12" fill="#2563EB" stroke="#FFFFFF" stroke-width="2.5"/>
-  <circle cx="184" cy="174" r="12" fill="#2563EB" stroke="#FFFFFF" stroke-width="2.5"/>
-  <circle cx="128" cy="174" r="13.5" fill="#EA580C" stroke="#FFFFFF" stroke-width="3"/>
+  <circle cx="72" cy="174" r="12" fill="#2563EB"/>
+  <circle cx="184" cy="174" r="12" fill="#2563EB"/>
+  <circle cx="128" cy="174" r="13.5" fill="#EA580C"/>
   <path d="M123 174 L126.5 177.5 L133.5 170.5" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

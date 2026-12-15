@@ -72,6 +72,14 @@ def _bundled_isolated_review_guides() -> list[str]:
     for path_str in (_bundled_verifier_guide_path(), _bundled_technical_writing_guide_path()):
         if path_str and path_str not in guides:
             guides.append(path_str)
+    locales_dir = Path(__file__).resolve().parents[2] / "locales"
+    if locales_dir.is_dir():
+        for guide_name in ("verifier-guide.md", "technical-writing-guide.md"):
+            for cand in sorted(locales_dir.glob(f"*/references/{guide_name}")):
+                if cand.is_file():
+                    resolved = cand.resolve().as_posix()
+                    if resolved not in guides:
+                        guides.append(resolved)
     return guides
 
 

@@ -1,6 +1,6 @@
-# Wave Lead Guide (v0.8.2)
+# Wave Lead Guide (v0.8.3)
 
-Read as `program-lead`, `orch-m{N}`, `lead-<area>`, or Block B `coordinator`. Manage native `swarm` workers (`status`, `models`, `add`, `model`, `kill`; plus `title` in `coordinator` only) using `schema_version` 3 state (`v0.8.2` drops `schema_version` 1 and 2 compatibility).
+Read as `program-lead`, `orch-m{N}`, `lead-<area>`, or Block B `coordinator`. Manage native `swarm` workers (`status`, `models`, `add`, `model`, `kill`; plus `title` in `coordinator` only) using `schema_version` 3 state (`v0.8.3` drops `schema_version` 1 and 2 compatibility).
 
 ## 1. Wave Orchestration, Subordinate Routing, and Scope Isolation
 

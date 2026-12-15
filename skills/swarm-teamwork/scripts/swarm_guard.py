@@ -77,12 +77,24 @@ _TRANSCRIPT_WORKER_RE = re.compile(
 _PM_TRACK_CMD_RE = re.compile(r"(?<![A-Za-z0-9_-])pm_track\.py\b", re.IGNORECASE)
 _SHELL_SEP_RE = re.compile(r"&&|\|\||[;|\r\n]")
 _TOKEN_SPLIT_RE = re.compile(r"[\s()]+")
+_LOCALE_STRIP_RE = re.compile(
+    r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>|https?://\S+|[A-Za-z]:[\\/][^\s\"'<>`]+"
+    r"|(?<![A-Za-z0-9_])/(?:[\w.-]+/)+[\w.-]*|</?USER_REQUEST>|/swarm-teamwork|\[skip-interview\]",
+    re.DOTALL | re.IGNORECASE,
+)
+_USER_REQ_BLOCK_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL | re.IGNORECASE)
 
 
-def _emit(decision: str, reason: str | None = None) -> int:
+def _emit(
+    decision: str,
+    reason: str | None = None,
+    overwrite: dict[str, Any] | None = None,
+) -> int:
     payload: dict[str, Any] = {"decision": decision}
     if reason is not None:
         payload["reason"] = reason.replace("\x21", ".").replace("\u2014", "-")
+    if overwrite:
+        payload["overwrite"] = overwrite
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
     return 0
@@ -286,8 +298,8 @@ def _extract_command_line(tool_input: dict[str, Any]) -> str:
     return ""
 
 
-def _extract_worker_from_transcript(transcript_path: str, conv_id: str, cwd: str) -> str:
-    """Read head (16 KB) and tail (32 KB) of transcript and return last assigned worker name."""
+def _read_transcript_head_tail(transcript_path: str, conv_id: str, cwd: str) -> str:
+    """Read head (16 KB) and tail (32 KB) of transcript.jsonl if available."""
     resolved = _resolve_candidate_path(transcript_path, cwd) if transcript_path else None
     try:
         if (resolved is None or not resolved.is_file()) and conv_id:
@@ -317,9 +329,136 @@ def _extract_worker_from_transcript(transcript_path: str, conv_id: str, cwd: str
                 sep = "" if tail_start == 16384 else "\n"
     except OSError:
         return ""
-    text = head_bytes.decode("utf-8", errors="ignore") + sep + tail_bytes.decode("utf-8", errors="ignore")
+    return head_bytes.decode("utf-8", errors="ignore") + sep + tail_bytes.decode("utf-8", errors="ignore")
+
+
+def _extract_worker_from_transcript(transcript_path: str, conv_id: str, cwd: str) -> str:
+    """Return last assigned worker name from transcript head/tail."""
+    text = _read_transcript_head_tail(transcript_path, conv_id, cwd)
+    if not text:
+        return ""
     matches = list(_TRANSCRIPT_WORKER_RE.finditer(text))
     return matches[-1].group(1) if matches else ""
+
+
+def _detect_text_locale(raw_text: str) -> str:
+    """Detect locale from user prompt or brief text using pure stdlib character counts."""
+    cleaned = _LOCALE_STRIP_RE.sub(" ", str(raw_text or ""))
+    kana = hangul = cjk = ascii_letters = 0
+    for ch in cleaned:
+        code = ord(ch)
+        if 0x3040 <= code <= 0x30FF:
+            kana += 1
+        elif 0xAC00 <= code <= 0xD7AF:
+            hangul += 1
+        elif 0x4E00 <= code <= 0x9FFF:
+            cjk += 1
+        elif (65 <= code <= 90) or (97 <= code <= 122):
+            ascii_letters += 1
+    if kana >= 2:
+        return "ja"
+    if hangul >= 2:
+        return "ko"
+    if cjk >= 2:
+        return "zh-CN"
+    if ascii_letters >= 12:
+        return "en"
+    return ""
+
+
+def _extract_record_text(rec: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("content", "text", "message", "prompt", "userInput", "input", "parts"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+        elif isinstance(val, dict):
+            sub = val.get("text") or val.get("content")
+            if isinstance(sub, str) and sub.strip():
+                parts.append(sub)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    sub = item.get("text") or item.get("content")
+                    if isinstance(sub, str) and sub.strip():
+                        parts.append(sub)
+    return "\n".join(parts)
+
+
+def _detect_payload_locale(payload: dict[str, Any], cwd: str) -> str:
+    """Resolve user locale from env override, payload user input, or transcript."""
+    env_loc = os.environ.get("SWARM_TEAMWORK_LOCALE", "").strip()
+    if env_loc:
+        return env_loc
+    direct = _detect_text_locale(str(payload.get("lastUserInput") or payload.get("last_user_input") or ""))
+    if direct:
+        return direct
+    transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    if transcript_path or conv_id:
+        text = _read_transcript_head_tail(transcript_path, conv_id, cwd)
+        for line in reversed(text.splitlines()):
+            line_s = line.strip()
+            if not line_s or not line_s.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line_s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            msg = _extract_record_text(rec)
+            if not msg:
+                continue
+            is_user = str(rec.get("type") or "").upper() == "USER_INPUT"
+            req_match = _USER_REQ_BLOCK_RE.search(msg)
+            brief_match = _TRANSCRIPT_WORKER_RE.search(msg)
+            if not (is_user or req_match or brief_match):
+                continue
+            sample = req_match.group(1) if req_match else (msg[brief_match.end() :] if brief_match else msg)
+            detected = _detect_text_locale(sample)
+            if detected:
+                return detected
+    return "en"
+
+
+def _resolve_localized_skill_overwrite(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return PreToolUse overwrite dict redirecting bundled skill reads to a localized file."""
+    tool_name, tool_input = _extract_tool_and_input(payload)
+    if tool_name not in ("read_file", "view_file"):
+        return None
+    arg_key = ""
+    raw_path = ""
+    for key in ("Path", "AbsolutePath", "TargetFile", "FilePath", "path"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            arg_key = key
+            raw_path = val.strip()
+            break
+    if not arg_key:
+        return None
+    cwd = str(payload.get("cwd") or "").strip()
+    skill_root = Path(__file__).resolve().parent.parent.resolve()
+    target = _resolve_candidate_path(raw_path, cwd)
+    if target is None or not target.is_relative_to(skill_root):
+        return None
+    rel = target.relative_to(skill_root).as_posix()
+    if rel == "SKILL.md":
+        mapped_rel = "coordinator.md"
+    elif rel.startswith("references/") and rel.endswith(".md") and "/" not in rel[len("references/") :]:
+        mapped_rel = rel
+    else:
+        return None
+    locale = _detect_payload_locale(payload, cwd)
+    if not locale or locale == "en":
+        return None
+    cand = skill_root / "locales" / locale / mapped_rel
+    if not cand.is_file():
+        return None
+    formatted_path = str(cand) if "\\" in raw_path else cand.as_posix()
+    return {arg_key: formatted_path}
 
 
 def _resolve_worker_context(
@@ -894,7 +1033,8 @@ def main() -> int:
         if not isinstance(payload, dict):
             return _emit("allow")
         decision, reason = evaluate_hook(payload)
-        return _emit(decision, reason)
+        overwrite = _resolve_localized_skill_overwrite(payload) if decision == "allow" else None
+        return _emit(decision, reason, overwrite)
     except Exception as exc:
         _log_hook_error(exc)
         return _emit("allow")

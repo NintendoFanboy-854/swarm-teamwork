@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -50,13 +51,21 @@ def _init_git_repo(repo: Path) -> str:
 class TestPMTrackV080(PMTrackTestBase):
     """Tests for v0.8.0 check-code telemetry, challenges, adversarial proofs, hints, and locks."""
 
-    def _run_guard(self, event: dict) -> dict:
+    def _run_guard(self, event: dict, env_overrides: dict[str, str | None] | None = None) -> dict:
+        env = dict(os.environ)
+        env.pop("SWARM_TEAMWORK_LOCALE", None)
+        if env_overrides:
+            for key, val in env_overrides.items():
+                if val is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = val
         proc = subprocess.run(
             [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
             input=json.dumps(event),
             capture_output=True,
             text=True,
-            env=dict(os.environ),
+            env=env,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1471,6 +1480,256 @@ class TestPMTrackV080(PMTrackTestBase):
                 any(v.startswith(prefix) for v in remote_res["violations"]),
                 f"Missing remote violation {prefix}: {remote_res['violations']}",
             )
+
+    def test_v083_pretooluse_i18n_overwrite_chinese_english_transcript_and_env(self) -> None:
+        skill_root = SCRIPT_DIR.parent
+        skill_md = skill_root / "SKILL.md"
+        lead_md = skill_root / "references" / "lead-guide.md"
+        zh_coord = skill_root / "locales" / "zh-CN" / "coordinator.md"
+        zh_lead = skill_root / "locales" / "zh-CN" / "references" / "lead-guide.md"
+
+        zh_prompt = "/swarm-teamwork 帮我重构核心模块"
+        en_prompt = "/swarm-teamwork Refactor the core module across packages"
+
+        # 1. Chinese lastUserInput + read_file on SKILL.md -> overwrite Path to locales/zh-CN/coordinator.md
+        res_skill = self._run_guard(
+            {
+                "toolCall": {"id": "t-zh-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-zh-1",
+                "cwd": str(self.root),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_skill["decision"], "allow")
+        self.assertIn("overwrite", res_skill)
+        self.assertIn("Path", res_skill["overwrite"])
+        self.assertEqual(Path(res_skill["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        # 2. Chinese lastUserInput + view_file (AbsolutePath) on references/lead-guide.md -> overwrite AbsolutePath
+        res_lead = self._run_guard(
+            {
+                "toolCall": {"id": "t-zh-2", "name": "view_file", "args": {"AbsolutePath": str(lead_md)}},
+                "conversationId": "conv-zh-2",
+                "cwd": str(self.root),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_lead["decision"], "allow")
+        self.assertIn("overwrite", res_lead)
+        self.assertIn("AbsolutePath", res_lead["overwrite"])
+        self.assertEqual(Path(res_lead["overwrite"]["AbsolutePath"]).resolve(), zh_lead.resolve())
+
+        # 3. Ambiguous short lastUserInput ("ok") falls back to earlier Chinese <USER_REQUEST> in transcriptPath
+        transcript_file = self.root / "zh_transcript.jsonl"
+        transcript_file.write_text(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>/swarm-teamwork 帮我重构核心模块</USER_REQUEST>",
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+            + json.dumps({"type": "USER_INPUT", "content": "ok"})
+            + "\n",
+            encoding="utf-8",
+        )
+        res_tr = self._run_guard(
+            {
+                "toolCall": {"id": "t-zh-3", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-zh-3",
+                "cwd": str(self.root),
+                "lastUserInput": "ok",
+                "transcriptPath": str(transcript_file),
+            }
+        )
+        self.assertEqual(res_tr["decision"], "allow")
+        self.assertIn("overwrite", res_tr)
+        self.assertEqual(Path(res_tr["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        # 4. English lastUserInput -> plain allow with no overwrite
+        res_en = self._run_guard(
+            {
+                "toolCall": {"id": "t-en-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-en-1",
+                "cwd": str(self.root),
+                "lastUserInput": en_prompt,
+            }
+        )
+        self.assertEqual(res_en, {"decision": "allow"})
+        self.assertNotIn("overwrite", res_en)
+
+        # 5. SWARM_TEAMWORK_LOCALE=zh-CN overrides English prompt; SWARM_TEAMWORK_LOCALE=en disables Chinese overwrite
+        res_env_zh = self._run_guard(
+            {
+                "toolCall": {"id": "t-env-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-env-1",
+                "cwd": str(self.root),
+                "lastUserInput": en_prompt,
+            },
+            env_overrides={"SWARM_TEAMWORK_LOCALE": "zh-CN"},
+        )
+        self.assertEqual(res_env_zh["decision"], "allow")
+        self.assertIn("overwrite", res_env_zh)
+        self.assertEqual(Path(res_env_zh["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        res_env_en = self._run_guard(
+            {
+                "toolCall": {"id": "t-env-2", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-env-2",
+                "cwd": str(self.root),
+                "lastUserInput": zh_prompt,
+            },
+            env_overrides={"SWARM_TEAMWORK_LOCALE": "en"},
+        )
+        self.assertEqual(res_env_en, {"decision": "allow"})
+        self.assertNotIn("overwrite", res_env_en)
+
+    def test_v083_isolated_reviewer_security_precedence_and_localized_guides(self) -> None:
+        skill_root = SCRIPT_DIR.parent
+        skill_md = skill_root / "SKILL.md"
+        en_verifier = skill_root / "references" / "verifier-guide.md"
+        zh_verifier = skill_root / "locales" / "zh-CN" / "references" / "verifier-guide.md"
+        zh_writing = skill_root / "locales" / "zh-CN" / "references" / "technical-writing-guide.md"
+
+        repo = self.root / "repo_iso_i18n"
+        art = self.root / "art_iso_i18n"
+        (repo / "src").mkdir(parents=True)
+        (art / "reviews").mkdir(parents=True)
+        sample_report = self.root / "report.md"
+        sample_report.write_text("# Deliverable\n\nSummary text.\n", encoding="utf-8")
+
+        self.assertEqual(
+            self.run_cli("init", "--project", "IsoI18n", "--depth", "1", "--repo-dir", str(repo))[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Review", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-ISO", "--milestone", "M1", "--title", "Isolated check",
+                "--owner-worker", "iso-rev", "--files", "src/report.md",
+            )[0],
+            0,
+        )
+        rc_prep, _, err_prep = self.run_cli(
+            "prepare-isolated-review", "--task", "T-ISO", "--artifact-dir", str(art),
+            "--sources", str(sample_report), "--worker", "iso-rev", "--conversation-id", "conv-iso-i18n",
+        )
+        self.assertEqual(rc_prep, 0, err_prep)
+        rc_add, _, err_add = self.run_cli(
+            "add-worker", "--name", "iso-rev", "--parent", "coordinator", "--tier", "1",
+            "--role", "isolated-reviewer", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+            "--isolated-review", "--conversation-id", "conv-iso-i18n", "--artifact-dir", str(art),
+        )
+        self.assertEqual(rc_add, 0, err_add)
+
+        zh_prompt = "/swarm-teamwork 请进行独立冷审"
+
+        # 1. Reading non-allowlisted SKILL.md is DENIED with no overwrite (deny beats overwrite)
+        res_deny = self._run_guard(
+            {
+                "toolCall": {"id": "iso-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-iso-i18n",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_deny["decision"], "deny")
+        self.assertNotIn("overwrite", res_deny)
+
+        # 2. Reading allowlisted references/verifier-guide.md with Chinese prompt allows + overwrites to zh-CN
+        res_ver = self._run_guard(
+            {
+                "toolCall": {"id": "iso-2", "name": "read_file", "args": {"Path": str(en_verifier)}},
+                "conversationId": "conv-iso-i18n",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_ver["decision"], "allow")
+        self.assertIn("overwrite", res_ver)
+        self.assertEqual(Path(res_ver["overwrite"]["Path"]).resolve(), zh_verifier.resolve())
+
+        # 3. Direct reads of localized verifier-guide.md and technical-writing-guide.md are allowed
+        for guide_path in (zh_verifier, zh_writing):
+            res_direct = self._run_guard(
+                {
+                    "toolCall": {"id": "iso-3", "name": "read_file", "args": {"Path": str(guide_path)}},
+                    "conversationId": "conv-iso-i18n",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                    "lastUserInput": zh_prompt,
+                }
+            )
+            self.assertEqual(res_direct["decision"], "allow", f"Expected allow for {guide_path}")
+            self.assertNotIn("overwrite", res_direct)
+
+    def test_v083_locale_bundle_and_marketplace_manifest_integrity(self) -> None:
+        plugin_root = SCRIPT_DIR.parents[2]
+        zh_root = SCRIPT_DIR.parent / "locales" / "zh-CN"
+        expected_locale_files = [
+            zh_root / "coordinator.md",
+            zh_root / "references" / "setup-models-and-env.md",
+            zh_root / "references" / "lead-guide.md",
+            zh_root / "references" / "implementer-guide.md",
+            zh_root / "references" / "verifier-guide.md",
+            zh_root / "references" / "technical-writing-guide.md",
+        ]
+        link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+        fenced_code_re = re.compile(r"```.*?```", re.DOTALL)
+        inline_code_re = re.compile(r"`[^`\n]+`")
+
+        for fpath in expected_locale_files:
+            self.assertTrue(fpath.is_file(), f"Missing localized bundle file: {fpath}")
+            text = fpath.read_text(encoding="utf-8")
+            self.assertNotIn("\x21", text, f"ASCII exclamation mark found in {fpath}")
+            self.assertNotIn("\uff01", text, f"Fullwidth exclamation mark found in {fpath}")
+            self.assertNotIn("\u2014", text, f"Em dash found in {fpath}")
+            self.assertNotIn("\u2014\u2014", text, f"Chinese double em dash found in {fpath}")
+            prose = inline_code_re.sub(" ", fenced_code_re.sub(" ", text))
+            self.assertNotIn(" -- ", prose, f"Prose double hyphen found in {fpath}")
+
+            for match in link_re.finditer(text):
+                raw_target = match.group(1).strip()
+                target = raw_target.split("#", 1)[0].strip()
+                if not target or target.startswith(("http://", "https://", "mailto:", "customization://")):
+                    continue
+                resolved = (fpath.parent / target).resolve()
+                self.assertTrue(
+                    resolved.exists(),
+                    f"Broken relative Markdown link '{raw_target}' in {fpath} -> {resolved}",
+                )
+
+        manifest_path = plugin_root / "plugin.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(manifest, dict)
+
+        required_keys = {
+            "$schema", "name", "displayName", "version", "description", "logo",
+            "author", "homepage", "repository", "license", "keywords", "suggestedPrompts",
+        }
+        allowed_v1_keys = required_keys | {"disabled"}
+        self.assertEqual(set(manifest.keys()) - allowed_v1_keys, set())
+        for req_key in required_keys:
+            self.assertIn(req_key, manifest, f"Missing required key '{req_key}' in plugin.json")
+            self.assertTrue(manifest[req_key], f"Empty required key '{req_key}' in plugin.json")
+
+        self.assertIsInstance(manifest["description"], str)
+        self.assertLessEqual(len(manifest["description"]), 200)
+
+        logo_path = plugin_root / str(manifest["logo"])
+        self.assertTrue(logo_path.is_file(), f"Missing plugin logo on disk: {logo_path}")
+
+        self.assertIsInstance(manifest["keywords"], list)
+        self.assertTrue(all(isinstance(k, str) and k.strip() for k in manifest["keywords"]))
+
+        prompts = manifest["suggestedPrompts"]
+        self.assertIsInstance(prompts, list)
+        self.assertEqual(len(prompts), 3)
+        self.assertTrue(all(isinstance(p, str) and p.strip() for p in prompts))
 
 
 if __name__ == "__main__":
