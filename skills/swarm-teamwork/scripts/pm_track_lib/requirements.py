@@ -98,6 +98,7 @@ def default_request_anchor() -> dict[str, Any]:
         "request_file": None,
         "request_sha256": None,
         "baseline_must": {},
+        "goal_history": [],
         "locked_at": None,
         "updated_at": None,
     }
@@ -108,6 +109,8 @@ def write_anchor_mirror(state_path: Path, anchor: dict[str, Any]) -> Path:
     mirror_path = get_anchor_mirror_path(state_path)
     raw_bm = anchor.get("baseline_must")
     baseline_must = dict(raw_bm) if isinstance(raw_bm, dict) else {}
+    raw_gh = anchor.get("goal_history")
+    goal_history = list(raw_gh) if isinstance(raw_gh, list) else []
     payload = {
         "schema_version": SCHEMA_VERSION,
         "schedule_path": state_path.resolve().as_posix(),
@@ -116,6 +119,7 @@ def write_anchor_mirror(state_path: Path, anchor: dict[str, Any]) -> Path:
         "request_file": anchor.get("request_file"),
         "request_sha256": anchor.get("request_sha256"),
         "baseline_must": baseline_must,
+        "goal_history": goal_history,
         "updated_at": anchor.get("updated_at") or utc_now(),
     }
     atomic_write_text(mirror_path, json.dumps(payload, indent=2) + "\n")
@@ -210,6 +214,8 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
     if not goal:
         return _err("--goal must be non-empty.")
     refresh_hash = bool(getattr(args, "refresh_hash", False))
+    amend_goal = bool(getattr(args, "amend_goal", False))
+    refresh_baseline = bool(getattr(args, "refresh_baseline", False))
     reason = str(getattr(args, "reason", None) or "").strip()
     raw_req_file = getattr(args, "request_file", None)
 
@@ -236,6 +242,7 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                 "request_file": req_file_posix,
                 "request_sha256": req_sha,
                 "baseline_must": baseline_must,
+                "goal_history": [],
                 "locked_at": now,
                 "updated_at": now,
             }
@@ -290,6 +297,55 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             return 0
 
         existing_goal = str(anchor.get("core_goal") or "").strip()
+        if amend_goal:
+            if not reason:
+                return _err("--amend-goal requires a non-empty --reason.")
+            if goal == existing_goal:
+                return _err(
+                    "--amend-goal requires a new --goal that differs from the current core goal."
+                )
+            if raw_req_file and str(raw_req_file).strip():
+                target_raw = str(raw_req_file).strip()
+            else:
+                target_raw = str(anchor.get("request_file") or "").strip()
+            if not target_raw:
+                return _err(
+                    "No request file path configured. Pass --request-file <path>."
+                )
+            req_path = Path(target_raw)
+            if not req_path.is_file():
+                return _err(f"Request file not found: {target_raw}")
+            req_sha = compute_file_sha256(req_path)
+            hist = anchor.get("goal_history")
+            if not isinstance(hist, list):
+                hist = []
+                anchor["goal_history"] = hist
+            hist.append(
+                {
+                    "previous_goal": existing_goal,
+                    "new_goal": goal,
+                    "reason": reason,
+                    "timestamp": now,
+                }
+            )
+            anchor["core_goal"] = goal
+            anchor["request_file"] = req_path.resolve().as_posix()
+            anchor["request_sha256"] = req_sha
+            anchor["updated_at"] = now
+            if refresh_baseline:
+                anchor["baseline_must"] = snapshot_active_must_baseline(data)
+            append_replan_log(
+                data,
+                "amend-core-goal",
+                "request_anchor",
+                f"{existing_goal} -> {goal}",
+                reason,
+            )
+            save_schedule(state_path, data)
+            write_anchor_mirror(state_path, anchor)
+            print(f"Amended locked core goal: '{goal}'.")
+            return 0
+
         if goal != existing_goal:
             return _err(
                 "Core one-sentence goal is locked and cannot be changed in this project. "
@@ -665,7 +721,7 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
 
 
 def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
-    """Record user confirmation on a --user-check sample milestone."""
+    """Record user confirmation on a --user-check or --confirm-before-activate milestone."""
     mid = str(args.milestone or "").strip()
     note = str(args.note or "").strip()
     if not mid:
@@ -687,9 +743,10 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
         if mid not in milestones:
             return _err(f"Milestone '{mid}' not found.")
         ms = milestones[mid]
-        if ms.get("needs_user_check") is not True:
+        if ms.get("needs_user_check") is not True and ms.get("confirm_before_activate") is not True:
             return _err(
-                f"Milestone '{mid}' is not marked with --user-check and does not require intent confirmation."
+                f"Milestone '{mid}' is not marked with --user-check or --confirm-before-activate "
+                "and does not require intent confirmation."
             )
         now = utc_now()
         anchor = data.setdefault("request_anchor", default_request_anchor())

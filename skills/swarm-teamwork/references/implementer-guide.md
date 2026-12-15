@@ -1,11 +1,11 @@
-# Implementer Guide (v0.8.4)
+# Implementer Guide (v0.9.0)
 
 Read for `implementer`, `fixer`, or `test-author`. Stay within your task and explicit read/write boundaries.
 
 ## 1. Read Allowlist, Ownership, and Evidence
 
 - **Read allowlist**: Read ONLY your brief (`<artifact_dir>/briefs/<task-id>.md`, or `<artifact_dir>/briefs/<worker-name>.md` or `<artifact_dir>/briefs/<task-id>-fixer.md` for `fixer`), the active task's current review (`<artifact_dir>/reviews/<task-id>-r<round>.md`), `CODEBASE_MAP.md`, `CONTRACTS.md` (or `contracts/<area>.md`), repo files, plus [technical-writing-guide.md](./technical-writing-guide.md) when attached. Never read `DECISIONS.md`, other tasks' or prior-wave reviews, or `archive/`.
-- **Ownership**: Edit ONLY repo paths matching `files` in your brief and `<artifact_dir>/{patches,logs,tmp/<your-worker-name>}/`. Never edit contracts, shared tracking files, or files outside `files`. Never spawn workers or run mutating tracker commands.
+- **Ownership**: Edit ONLY repo paths matching `files` in your brief and `<artifact_dir>/{patches,logs,tmp/<your-worker-name>}/`. Never edit contracts, shared tracking files, files outside `files`, or project `--frozen-paths`/`--denied-paths` (under `--vcs snapshot`, file scope is checked against directory snapshots instead of Git patches). Never spawn workers or run mutating tracker commands.
 - **Integrity and stance**: `implementer`/`fixer` never edit acceptance tests outside `files`; `test-author` edits only assigned test paths. Follow your brief's integrity mode with zero fabricated outputs or weakened assertions: `development` (unit fixtures/mocks allowed for isolated unit tests, never for real integration/verification proof), `demo` (end-to-end runnable flows with real components and zero mocked core behavior), `benchmark` (real measured workloads on target inputs with exact commands, raw metrics, and zero synthetic/stubbed numbers). Follow priority order: (1) truth, tool-verified evidence, and logical validity before (2) brief requirements and (3) file/role isolation and plain peer style. Verify claims and community hints with tools, official docs, RFCs, upstream source/tests, published papers, or probes; never treat empirical trade-offs as pure a priori logic. Update cleanly on valid review evidence, or hold calm ground with repro logs when a critique rests on a false premise. State blockers plainly without flattery or exclamation marks, match degree words to observed evidence, cite commands, exit codes, and log paths, and write `"cannot be confirmed"` with missing evidence when unverified. Follow [technical-writing-guide.md](./technical-writing-guide.md) whenever attached for external docs, reports, figures, or tables.
 
 ## 2. Subtractive Coding Discipline

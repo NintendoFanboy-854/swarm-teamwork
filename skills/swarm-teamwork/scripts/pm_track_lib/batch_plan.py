@@ -29,6 +29,7 @@ from .storage import (
     VALID_REQ_KINDS,
     VALID_SOURCE_TIERS,
     VALID_TASK_KINDS,
+    VALID_VCS_MODES,
     VALID_WORKSPACES,
     append_replan_log,
     atomic_write_text,
@@ -47,12 +48,17 @@ from .storage import (
     normalize_path,
     parse_csv_list,
     record_seq_snapshot,
+    sanitize_filename_part,
     save_schedule,
     sync_runtime_guards,
     utc_now,
 )
 from .validation import validate_schedule
-from .worker_commands import _check_active_vendor_cooldown
+from .worker_commands import (
+    _bundled_isolated_review_guides,
+    _check_active_vendor_cooldown,
+    _merge_unique_paths,
+)
 
 
 def _is_int(val: Any) -> bool:
@@ -137,6 +143,25 @@ def _build_init_schedule(
     if mode not in VALID_INTEGRITY_MODES:
         errors.append(f"init.integrity_mode '{mode}' is invalid.")
 
+    vcs = _str(init_cfg.get("vcs") or "git").lower()
+    if vcs not in VALID_VCS_MODES:
+        errors.append(
+            f"init.vcs '{vcs}' is invalid (expected one of: {', '.join(VALID_VCS_MODES)})."
+        )
+
+    raw_frozen_items = _parse_str_list(
+        init_cfg.get("frozen_paths"), "init.frozen_paths", errors, normalize_paths=False
+    )
+    unsafe_frozen = [fp for fp in raw_frozen_items if not is_safe_repo_relpath(fp)]
+    if unsafe_frozen:
+        errors.append(f"init.frozen_paths has unsafe path(s): {', '.join(unsafe_frozen)}.")
+    frozen_paths = _parse_str_list(
+        raw_frozen_items, "init.frozen_paths", errors, normalize_paths=True
+    )
+    denied_paths = _parse_str_list(
+        init_cfg.get("denied_paths"), "init.denied_paths", errors, normalize_paths=False
+    )
+
     raw_domains = _parse_str_list(init_cfg.get("blocked_domains"), "init.blocked_domains", errors)
     blocked = parse_blocked_domains(",".join(raw_domains))
 
@@ -161,6 +186,9 @@ def _build_init_schedule(
             "review": wip_review if _is_int(wip_review) else 2,
         },
         "integrity_mode": mode,
+        "vcs": vcs if vcs in VALID_VCS_MODES else "git",
+        "frozen_paths": frozen_paths,
+        "denied_paths": denied_paths,
         "last_milestone_seq": 0,
         "milestones": {},
         "tasks": {},
@@ -253,14 +281,20 @@ def _apply_milestones_and_reqs(
             errors.append(f"Milestone '{mid}' has invalid status '{raw_status}'.")
             continue
         active_in = bool(item.get("active", False))
+        confirm_before_activate = bool(item.get("confirm_before_activate", False))
         status = _str(raw_status) if raw_status is not None else ("active" if active_in else "planned")
+        if confirm_before_activate and (active_in or status == "active"):
+            errors.append(
+                f"Milestone '{mid}' cannot combine active status with confirm_before_activate."
+            )
+            continue
         if status == "active":
             active_flag = True
         elif status in CLOSED_MILESTONE_STATUSES or status in DROPPED_MILESTONE_STATUSES:
             active_flag = False
         else:
             active_flag = active_in
-        milestones[mid] = {
+        ms_entry: dict[str, Any] = {
             "id": mid,
             "title": title,
             "active": active_flag,
@@ -268,6 +302,10 @@ def _apply_milestones_and_reqs(
             "needs_user_check": bool(item.get("user_check", item.get("needs_user_check", False))),
             "intent_confirmed": False,
         }
+        if confirm_before_activate:
+            ms_entry["confirm_before_activate"] = True
+            ms_entry["intent_confirmed"] = False
+        milestones[mid] = ms_entry
         milestones_added += 1
 
     reqs = data.setdefault("requirements", {})
@@ -381,14 +419,77 @@ def _apply_workers(
             "killed_at": None,
         }
         raw_art = _str(item.get("artifact_dir"))
+        art_resolved_str = ""
         if raw_art:
             try:
-                entry["artifact_dir"] = Path(raw_art).resolve().as_posix()
+                art_resolved_str = Path(raw_art).resolve().as_posix()
             except OSError:
-                entry["artifact_dir"] = raw_art.replace("\\", "/")
+                art_resolved_str = raw_art.replace("\\", "/")
+            entry["artifact_dir"] = art_resolved_str
         conv_id = _str(item.get("conversation_id"))
         if conv_id:
             entry["conversation_id"] = conv_id
+
+        raw_deny_in = (
+            item.get("deny_read")
+            if item.get("deny_read") is not None
+            else item.get("denied_read_paths")
+        )
+        raw_deny = _parse_str_list(raw_deny_in, f"workers[{idx}].deny_read", errors)
+        if raw_deny:
+            repo_dir_str = _str(data.get("repo_dir"))
+            resolved_denied: list[str] = []
+            for dp in raw_deny:
+                try:
+                    dp_p = Path(dp)
+                    if dp_p.is_absolute():
+                        cand_dp = dp_p.resolve().as_posix()
+                    elif repo_dir_str:
+                        cand_dp = (Path(repo_dir_str) / dp_p).resolve().as_posix()
+                    else:
+                        cand_dp = dp.replace("\\", "/")
+                except OSError:
+                    cand_dp = dp.replace("\\", "/")
+                if cand_dp not in resolved_denied:
+                    resolved_denied.append(cand_dp)
+            if resolved_denied:
+                entry["denied_read_paths"] = resolved_denied
+
+        is_iso = bool(item.get("isolated_review", False)) or role.lower() == "isolated-reviewer"
+        if is_iso:
+            allow_read_in = (
+                item.get("allow_read")
+                if item.get("allow_read") is not None
+                else item.get("allowed_read_paths")
+            )
+            allow_write_in = (
+                item.get("allow_write")
+                if item.get("allow_write") is not None
+                else item.get("allowed_write_paths")
+            )
+            allow_reads = _parse_str_list(allow_read_in, f"workers[{idx}].allow_read", errors)
+            allow_writes = _parse_str_list(allow_write_in, f"workers[{idx}].allow_write", errors)
+            extra_reads: list[str] = []
+            if art_resolved_str:
+                extra_reads.append(
+                    (Path(art_resolved_str) / "briefs" / f"{sanitize_filename_part(name)}.md")
+                    .resolve()
+                    .as_posix()
+                )
+            resolved_reads = _merge_unique_paths(
+                allow_reads, extra_reads, _bundled_isolated_review_guides()
+            )
+            resolved_writes = _merge_unique_paths(allow_writes)
+            entry["isolated_review"] = True
+            entry["allowed_read_paths"] = resolved_reads
+            entry["allowed_write_paths"] = resolved_writes
+            if conv_id:
+                data.setdefault("isolated_sessions", {})[conv_id] = {
+                    "worker": name,
+                    "allowed_read_paths": resolved_reads,
+                    "allowed_write_paths": resolved_writes,
+                    "updated_at": now,
+                }
         workers[name] = entry
         added += 1
     return added
@@ -444,6 +545,12 @@ def _apply_tasks(
         deps = _parse_str_list(item.get("deps"), f"tasks[{idx}].deps", errors)
         reqs = _parse_str_list(item.get("reqs"), f"tasks[{idx}].reqs", errors)
         srcs = _parse_str_list(item.get("sources"), f"tasks[{idx}].sources", errors)
+        review_lenses = _parse_str_list(
+            item.get("review_lenses"), f"tasks[{idx}].review_lenses", errors
+        )
+        required_metrics = _parse_str_list(
+            item.get("required_metrics"), f"tasks[{idx}].required_metrics", errors
+        )
         link_err = validate_req_and_source_links(data, reqs, srcs)
         if link_err is not None:
             errors.append(f"Task '{tid}': {link_err}")
@@ -468,6 +575,8 @@ def _apply_tasks(
             "deps": deps,
             "reqs": reqs,
             "sources": srcs,
+            "review_lenses": review_lenses,
+            "required_metrics": required_metrics,
             "kind": kind,
             "competitive_group": _str(item.get("competitive_group")) or None,
             "status": "todo",
@@ -496,18 +605,81 @@ def _apply_metrics_and_issues(
     metrics_added = 0
     for idx, item in _iter_section(plan, "metrics", errors):
         name = _str(item.get("name"))
-        op = _str(item.get("op")).lower()
+        raw_op = item.get("op")
+        op = _str(raw_op).lower() if raw_op is not None else ""
         target = item.get("target")
+        min_t = item.get("min_target")
+        max_t = item.get("max_target")
+        unit = _str(item.get("unit"))
+        has_bounds = (min_t is not None) or (max_t is not None)
+        has_legacy = (raw_op is not None) or (target is not None)
+        if not name or name in seen_metrics:
+            errors.append(f"metrics[{idx}] requires a unique non-empty name.")
+            continue
+        if has_bounds and has_legacy:
+            errors.append(
+                f"metrics[{idx}] ('{name}') cannot combine min_target/max_target with op/target."
+            )
+            continue
+        if has_bounds:
+            bad_min = min_t is not None and (
+                isinstance(min_t, bool) or not isinstance(min_t, (int, float))
+            )
+            bad_max = max_t is not None and (
+                isinstance(max_t, bool) or not isinstance(max_t, (int, float))
+            )
+            if bad_min or bad_max:
+                errors.append(f"metrics[{idx}] ('{name}') min_target and max_target must be numeric.")
+                continue
+            if min_t is not None and max_t is not None and float(min_t) > float(max_t):
+                errors.append(
+                    f"metrics[{idx}] ('{name}') min_target cannot exceed max_target."
+                )
+                continue
+            seen_metrics.add(name)
+            if min_t is not None and max_t is not None:
+                min_val, max_val = float(min_t), float(max_t)
+                metrics[name] = {
+                    "name": name,
+                    "op": "range",
+                    "min_target": min_val,
+                    "max_target": max_val,
+                    "target": min_val,
+                    "unit": unit,
+                    "updated_at": now,
+                }
+            elif min_t is not None:
+                min_val = float(min_t)
+                metrics[name] = {
+                    "name": name,
+                    "op": "min",
+                    "target": min_val,
+                    "min_target": min_val,
+                    "unit": unit,
+                    "updated_at": now,
+                }
+            else:
+                max_val = float(max_t)
+                metrics[name] = {
+                    "name": name,
+                    "op": "max",
+                    "target": max_val,
+                    "max_target": max_val,
+                    "unit": unit,
+                    "updated_at": now,
+                }
+            metrics_added += 1
+            continue
         invalid_target = isinstance(target, bool) or not isinstance(target, (int, float))
-        if not name or op not in VALID_METRIC_OPS or invalid_target or name in seen_metrics:
-            errors.append(f"metrics[{idx}] requires unique name, valid op, and numeric target.")
+        if op not in VALID_METRIC_OPS or invalid_target:
+            errors.append(f"metrics[{idx}] requires valid op and numeric target, or min_target/max_target.")
             continue
         seen_metrics.add(name)
         metrics[name] = {
             "name": name,
             "op": op,
             "target": float(target),
-            "unit": _str(item.get("unit")),
+            "unit": unit,
             "updated_at": now,
         }
         metrics_added += 1
@@ -598,6 +770,7 @@ def _apply_lock_request(
             "request_file": req_file_posix,
             "request_sha256": req_sha,
             "baseline_must": {} if provisional else snapshot_active_must_baseline(data),
+            "goal_history": [],
             "locked_at": now,
             "updated_at": now,
         }
@@ -630,10 +803,58 @@ def _apply_lock_request(
         append_replan_log(data, "revise-provisional-goal", "request_anchor", detail, reason)
         return True
 
-    if goal != _str(anchor.get("core_goal")):
+    existing_goal = _str(anchor.get("core_goal"))
+    if bool(cfg.get("amend_goal", False)):
+        if not reason:
+            errors.append("lock_request.amend_goal requires a non-empty reason.")
+            return False
+        if goal == existing_goal:
+            errors.append(
+                "lock_request.amend_goal requires a new goal that differs from the current core goal."
+            )
+            return False
+        target_raw = _str(raw_req_file) or _str(anchor.get("request_file"))
+        if not target_raw:
+            errors.append(
+                "lock_request.amend_goal requires request_file (either in lock_request or already configured)."
+            )
+            return False
+        req_path = Path(target_raw)
+        if not req_path.is_file():
+            errors.append(f"lock_request.request_file not found: {target_raw}")
+            return False
+        req_file_posix = req_path.resolve().as_posix()
+        req_sha = compute_file_sha256(req_path)
+        hist = anchor.get("goal_history")
+        if not isinstance(hist, list):
+            hist = []
+            anchor["goal_history"] = hist
+        hist.append(
+            {
+                "previous_goal": existing_goal,
+                "new_goal": goal,
+                "reason": reason,
+                "timestamp": now,
+            }
+        )
+        anchor["core_goal"] = goal
+        anchor["request_file"] = req_file_posix
+        anchor["request_sha256"] = req_sha
+        anchor["updated_at"] = now
+        if bool(cfg.get("refresh_baseline", False)):
+            anchor["baseline_must"] = snapshot_active_must_baseline(data)
+        append_replan_log(
+            data,
+            "amend-core-goal",
+            "request_anchor",
+            f"{existing_goal} -> {goal}",
+            reason,
+        )
+        return True
+
+    if goal != existing_goal:
         errors.append(
-            "Core one-sentence goal is locked and cannot be changed in this project. "
-            "Close this project and start a new project directory if the core goal itself changed."
+            "Core one-sentence goal is locked and cannot be changed without amend_goal=true."
         )
         return False
     if not reason or not (raw_req_file is not None and _str(raw_req_file)):

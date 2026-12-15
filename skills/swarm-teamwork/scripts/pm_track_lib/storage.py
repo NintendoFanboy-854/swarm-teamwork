@@ -44,6 +44,7 @@ VALID_TASK_STATUSES = (
 )
 INACTIVE_TASK_STATUSES = {"replaced", "cancelled"}
 VALID_WORKSPACES = ("inherit", "share", "branch")
+VALID_VCS_MODES = ("git", "snapshot", "none")
 VALID_INTEGRITY_MODES = ("development", "demo", "benchmark")
 VALID_ISSUE_KINDS = ("risk", "assumption", "issue", "dependency", "dead_end")
 VALID_REQ_KINDS = ("must", "optional", "wont")
@@ -838,6 +839,27 @@ def _remove_worker_isolated_sessions(
     return removed
 
 
+def _extract_project_vcs_and_paths(
+    data: dict[str, Any],
+) -> tuple[str, list[str], list[str]]:
+    """Extract normalized VCS mode, frozen_paths, and denied_paths from schedule data."""
+    raw_vcs = str(data.get("vcs") or "git").strip().lower()
+    vcs = raw_vcs if raw_vcs in VALID_VCS_MODES else "git"
+    raw_frozen = data.get("frozen_paths")
+    frozen_paths = (
+        [str(p).strip() for p in raw_frozen if isinstance(p, str) and str(p).strip()]
+        if isinstance(raw_frozen, list)
+        else []
+    )
+    raw_denied = data.get("denied_paths")
+    denied_paths = (
+        [str(p).strip() for p in raw_denied if isinstance(p, str) and str(p).strip()]
+        if isinstance(raw_denied, list)
+        else []
+    )
+    return vcs, frozen_paths, denied_paths
+
+
 def _build_worker_guards(state_path: Path, data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Build per-active-worker guard records for runtime-guards.json."""
     workers = data.get("workers")
@@ -850,9 +872,26 @@ def _build_worker_guards(state_path: Path, data: dict[str, Any]) -> dict[str, di
     }
     repo_dir = str(data.get("repo_dir") or "").strip()
     default_artifact_dir = state_path.resolve().parent.as_posix()
+    vcs, frozen_paths, raw_project_denied = _extract_project_vcs_and_paths(data)
+
+    project_denied_resolved: list[str] = []
+    for dp in raw_project_denied:
+        try:
+            dp_path = Path(dp)
+            if dp_path.is_absolute():
+                resolved_dp = dp_path.resolve().as_posix()
+            elif repo_dir:
+                resolved_dp = (Path(repo_dir) / dp_path).resolve().as_posix()
+            else:
+                resolved_dp = dp
+        except OSError:
+            resolved_dp = dp
+        if resolved_dp and resolved_dp not in project_denied_resolved:
+            project_denied_resolved.append(resolved_dp)
 
     scopes_by_worker: dict[str, set[str]] = {}
-    for task in tasks.values():
+    tasks_by_worker: dict[str, set[str]] = {}
+    for tid, task in tasks.items():
         if not isinstance(task, dict):
             continue
         if task.get("status") == "done" or is_task_inactive(task):
@@ -862,6 +901,7 @@ def _build_worker_guards(state_path: Path, data: dict[str, Any]) -> dict[str, di
         owner = str(task.get("owner_worker") or "").strip()
         if not owner:
             continue
+        tasks_by_worker.setdefault(owner, set()).add(str(tid))
         bucket = scopes_by_worker.setdefault(owner, set())
         for raw_file in task.get("files", []):
             norm = normalize_path(str(raw_file))
@@ -883,25 +923,40 @@ def _build_worker_guards(state_path: Path, data: dict[str, Any]) -> dict[str, di
             art_dir = default_artifact_dir
         raw_reads = worker.get("allowed_read_paths")
         raw_writes = worker.get("allowed_write_paths")
-        raw_denied = worker.get("denied_read_paths")
-        worker_guards[str(wname)] = {
-            "worker_name": str(wname),
+        raw_worker_denied = worker.get("denied_read_paths")
+        merged_denied: list[str] = []
+        seen_denied: set[str] = set()
+        for dp_item in project_denied_resolved:
+            if dp_item not in seen_denied:
+                seen_denied.add(dp_item)
+                merged_denied.append(dp_item)
+        if isinstance(raw_worker_denied, list):
+            for wp in raw_worker_denied:
+                if isinstance(wp, str) and wp.strip():
+                    cleaned_wp = wp.strip()
+                    if cleaned_wp not in seen_denied:
+                        seen_denied.add(cleaned_wp)
+                        merged_denied.append(cleaned_wp)
+        wkey = str(wname)
+        worker_guards[wkey] = {
+            "worker_name": wkey,
             "conversation_id": str(worker.get("conversation_id") or "").strip(),
             "role": str(worker.get("role") or "").strip(),
             "tier": int(worker.get("tier", 1)),
             "workspace": str(worker.get("workspace") or "").strip(),
             "repo_dir": repo_dir,
             "artifact_dir": art_dir,
-            "allowed_write_scopes": sorted(scopes_by_worker.get(str(wname), set())),
+            "vcs": vcs,
+            "frozen_paths": list(frozen_paths),
+            "assigned_tasks": sorted(tasks_by_worker.get(wkey, set())),
+            "allowed_write_scopes": sorted(scopes_by_worker.get(wkey, set())),
             "allowed_read_paths": [str(p) for p in raw_reads if isinstance(p, str) and p.strip()]
             if isinstance(raw_reads, list)
             else [],
             "allowed_write_paths": [str(p) for p in raw_writes if isinstance(p, str) and p.strip()]
             if isinstance(raw_writes, list)
             else [],
-            "denied_read_paths": [str(p) for p in raw_denied if isinstance(p, str) and p.strip()]
-            if isinstance(raw_denied, list)
-            else [],
+            "denied_read_paths": merged_denied,
             "isolated_review": bool(worker.get("isolated_review", False)),
         }
     return worker_guards
@@ -959,9 +1014,13 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
         ):
             schedules.pop(state_key, None)
         else:
+            vcs, frozen_paths, denied_paths = _extract_project_vcs_and_paths(data)
             schedule_entry: dict[str, Any] = {
                 "updated_at": utc_now(),
                 "repo_dir": str(data.get("repo_dir") or "").strip(),
+                "vcs": vcs,
+                "frozen_paths": frozen_paths,
+                "denied_paths": denied_paths,
                 "vendor_cooldowns": vendor_cooldowns,
                 "paused_until": paused_until,
                 "paused_reason": paused_reason,

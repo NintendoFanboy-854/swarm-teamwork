@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse guard hook, code structure check, and adaptive profile tests."""
+"""Unit tests for PreToolUse guard hook enforcement, isolated review, and i18n routing."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
-import shutil
+import re
 import subprocess
 import sys
 import unittest
@@ -16,16 +16,16 @@ from unittest import mock
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import pm_track  # noqa: E402
-from test_pm_track import PMTrackTestBase  # noqa: E402
+from tests.helpers import PMTrackTestBase, SCRIPT_DIR, v3_catalog_entry  # noqa: E402
 
 
-class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
-    """Tests for swarm_guard.py, hooks.json, check-code, worker guards, and adaptive init."""
+class TestSwarmGuardAndI18n(PMTrackTestBase):
+    """Tests for swarm_guard.py, hooks.json, isolated reviews, leaf guards, and i18n overwrite."""
 
     def _verifier_guide_context(self) -> tuple[Path, contextlib.AbstractContextManager]:
         real_guide = (SCRIPT_DIR.parent / "references" / "verifier-guide.md").resolve()
@@ -40,6 +40,66 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
                 return_value=temp_guide.resolve().as_posix(),
             ),
         )
+
+    def _run_guard_subproc(
+        self, event: dict | str, env_overrides: dict[str, str | None] | None = None
+    ) -> dict:
+        raw_in = event if isinstance(event, str) else json.dumps(event)
+        env = dict(os.environ)
+        if env_overrides:
+            for k, v in env_overrides.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
+            input=raw_in,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parsed = json.loads(proc.stdout)
+        if "reason" in parsed:
+            self.assertNotIn("\x21", parsed["reason"])
+            self.assertNotIn("\u2014", parsed["reason"])
+        return parsed
+
+    def _run_hooks_json_subproc(
+        self, event: dict, env_overrides: dict[str, str | None] | None = None
+    ) -> dict:
+        plugin_root = SCRIPT_DIR.parent.parent.parent
+        hooks_data = json.loads((plugin_root / "hooks.json").read_text(encoding="utf-8"))
+        hook_command = hooks_data["swarm-teamwork-guard"]["PreToolUse"][0]["hooks"][0]["command"]
+        shell_cmd = (
+            ["cmd", "/c", hook_command]
+            if sys.platform == "win32"
+            else ["sh", "-c", hook_command]
+        )
+        env = dict(os.environ)
+        if env_overrides:
+            for k, v in env_overrides.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        proc = subprocess.run(
+            shell_cmd,
+            cwd=str(plugin_root),
+            input=json.dumps(event),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parsed = json.loads(proc.stdout)
+        if "reason" in parsed:
+            self.assertNotIn("\x21", parsed["reason"])
+            self.assertNotIn("\u2014", parsed["reason"])
+        return parsed
 
     def test_prepare_isolated_review_and_swarm_guard_hook(self) -> None:
         # Validate hooks.json exists, parses cleanly, and matches IDE write tools and run_workflow
@@ -156,22 +216,7 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             }
 
         def run_guard(event: dict | str) -> dict:
-            raw_in = event if isinstance(event, str) else json.dumps(event)
-            env = dict(os.environ)
-            proc = subprocess.run(
-                [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
-                input=raw_in,
-                capture_output=True,
-                text=True,
-                env=env,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            parsed = json.loads(proc.stdout)
-            if "reason" in parsed:
-                self.assertNotIn("\x21", parsed["reason"])
-                self.assertNotIn("\u2014", parsed["reason"])
-            return parsed
+            return self._run_guard_subproc(event)
 
         # End-to-end subprocess test running exact hooks.json command from plugin root
         shell_cmd = (
@@ -356,13 +401,13 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             "allow",
         )
 
-        # add-worker --isolated-review requires --conversation-id, registers session, kill-worker cleans it
-        c_no_cid, _, _ = self.run_cli(
+        # add-worker --isolated-review without staging or --allow-read fails; with paths registers session and kill-worker cleans it
+        c_no_allow, _, _ = self.run_cli(
             "add-worker", "--name", "crit-iso2", "--parent", "coordinator", "--tier", "1",
             "--role", "critic", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
             "--isolated-review",
         )
-        self.assertNotEqual(c_no_cid, 0)
+        self.assertNotEqual(c_no_allow, 0)
         with guide_ctx:
             self.assertEqual(
                 self.run_cli(
@@ -495,392 +540,6 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             self.assertIn(extra_rubric.resolve().as_posix(), sess3["allowed_read_paths"])
             self.assertIn(verifier_guide.as_posix(), sess3["allowed_read_paths"])
             self.assertIn((art / "reviews").resolve().as_posix(), sess3["allowed_write_paths"])
-
-    def test_init_default_code_rules_and_rejects_removed_flags(self) -> None:
-        # init persists layer_order in code_rules without removed line-limit fields or profile
-        code, _, err = self.run_cli(
-            "init", "--project", "RulesApp", "--depth", "1",
-            "--layer-order", "storage,service,cli",
-        )
-        self.assertEqual(code, 0, err)
-        state = self.load_state()
-        self.assertEqual(state["schema_version"], 3)
-        self.assertNotIn("profile", state)
-        self.assertNotIn("code_baseline", state)
-        self.assertEqual(
-            state["code_rules"],
-            {
-                "layer_order": ["storage", "service", "cli"],
-            },
-        )
-
-        # Obsolete --profile and removed line-limit flags are rejected on init
-        for bad_init_args in (
-            ("init", "--project", "CustomApp", "--depth", "1", "--profile", "Interface Stubs First"),
-            ("init", "--project", "CustomApp", "--depth", "1", "--max-source-lines", "800"),
-            ("init", "--project", "CustomApp", "--depth", "1", "--max-test-lines", "1600"),
-        ):
-            code_bad, _, _ = self.run_cli(*bad_init_args)
-            self.assertNotEqual(code_bad, 0, f"Expected rejection for {bad_init_args}")
-
-        # Removed flags are rejected on run-verify and check-code
-        for bad_cmd_args in (
-            ("run-verify", "--task", "T-01", "--max-source-lines", "800"),
-            ("run-verify", "--task", "T-01", "--max-test-lines", "1600"),
-            ("check-code", "--max-source-lines", "800"),
-            ("check-code", "--max-test-lines", "1600"),
-            ("check-code", "--save-rules"),
-            ("check-code", "--allow-duplicates"),
-        ):
-            code_bad, _, _ = self.run_cli(*bad_cmd_args)
-            self.assertNotEqual(code_bad, 0, f"Expected rejection for {bad_cmd_args}")
-
-        # apply-plan rejects obsolete init.max_source_lines and init.max_test_lines
-        for bad_key in ("max_source_lines", "max_test_lines"):
-            plan_sched = self.root / f"plan_{bad_key}.json"
-            plan_obj = {
-                "init": {"project": "ObsPlan", "depth": 1, bad_key: 800},
-            }
-            proc = subprocess.run(
-                [
-                    sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
-                    "-f", str(plan_sched), "apply-plan", "--plan-json", json.dumps(plan_obj),
-                ],
-                capture_output=True, text=True, env=dict(os.environ), check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0, f"Expected apply-plan rejection for init.{bad_key}")
-            self.assertIn(f"init.{bad_key}", proc.stderr)
-
-    def test_check_code_baseline_and_layer_order_persistence(self) -> None:
-        code_init, _, err_init = self.run_cli("init", "--project", "BaselineApp", "--depth", "1")
-        self.assertEqual(code_init, 0, err_init)
-
-        repo = self.root / "repo_baseline"
-        (repo / "src").mkdir(parents=True)
-        (repo / "tests").mkdir(parents=True)
-        lower_src = repo / "src" / "lower.py"
-        upper_src = repo / "src" / "upper.py"
-        test_file = repo / "tests" / "test_app.py"
-        lower_src.write_text("\n".join(f"x_{i} = {i}" for i in range(25)) + "\n", encoding="utf-8")
-        upper_src.write_text("from . import lower\nVAL = lower.x_0\n", encoding="utf-8")
-        test_file.write_text("\n".join(f"t_{i} = {i}" for i in range(35)) + "\n", encoding="utf-8")
-
-        rep1 = self.root / "rep_save.json"
-        # --layer-order + --save-baseline persists code_rules.layer_order and repo_baseline cleanly
-        code_save, out_save, err_save = self.run_cli(
-            "check-code", "--repo-dir", str(repo),
-            "--layer-order", "lower,upper", "--save-baseline",
-            "--report-out", str(rep1),
-        )
-        self.assertEqual(code_save, 0, err_save)
-        self.assertLessEqual(len(out_save.splitlines()), 25)
-        self.assertIn("[check-code] PASSED", out_save)
-        self.assertIn("Saved: baseline", out_save)
-        res_save = json.loads(rep1.read_text(encoding="utf-8"))
-        self.assertTrue(res_save["passed"])
-        self.assertTrue(res_save["baseline_saved"])
-        self.assertEqual(res_save["layer_order"], ["lower", "upper"])
-        self.assertNotIn("max_source_lines", res_save)
-        self.assertNotIn("max_test_lines", res_save)
-        self.assertNotIn("rules_saved", res_save)
-
-        state = self.load_state()
-        self.assertNotIn("code_baseline", state)
-        self.assertEqual(state["code_rules"]["layer_order"], ["lower", "upper"])
-        self.assertNotIn("max_source_lines", state["code_rules"])
-        self.assertNotIn("max_test_lines", state["code_rules"])
-        repo_base = state["code_rules"]["repo_baseline"]
-        self.assertEqual(repo_base["source_files"], 2)
-        self.assertEqual(repo_base["source_lines"], 27)
-        self.assertEqual(repo_base["test_files"], 1)
-        self.assertEqual(repo_base["test_lines"], 35)
-        self.assertIn("saved_at", repo_base)
-
-        # Persisted layer_order is reused on subsequent check-code calls and flags upward imports
-        lower_src.write_text(
-            "from . import upper\n" + "\n".join(f"x_{i} = {i}" for i in range(25)) + "\n",
-            encoding="utf-8",
-        )
-        rep2 = self.root / "rep_layer_fail.json"
-        code_layer_fail, out_layer_fail, _ = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--report-out", str(rep2)
-        )
-        self.assertEqual(code_layer_fail, 1)
-        self.assertLessEqual(len(out_layer_fail.splitlines()), 25)
-        res_layer_fail = json.loads(rep2.read_text(encoding="utf-8"))
-        self.assertFalse(res_layer_fail["passed"])
-        self.assertTrue(any("[layer] src/lower.py:1:" in v for v in res_layer_fail["violations"]))
-
-        # Removing upward import and growing file lines passes exit 0 with net delta telemetry
-        lower_src.write_text("\n".join(f"x_{i} = {i}" for i in range(30)) + "\n", encoding="utf-8")
-        rep3 = self.root / "rep_grow_ok.json"
-        code_grow, out_grow, err_grow = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--report-out", str(rep3)
-        )
-        self.assertEqual(code_grow, 0, err_grow)
-        self.assertLessEqual(len(out_grow.splitlines()), 25)
-        self.assertIn("[check-code] PASSED", out_grow)
-        self.assertIn("source_lines=+5", out_grow)
-        res_grow = json.loads(rep3.read_text(encoding="utf-8"))
-        self.assertTrue(res_grow["passed"])
-        self.assertEqual(res_grow["net_delta"]["source_lines"], 5)
-
-    def test_check_code_layer_order_multi_language(self) -> None:
-        repo = self.root / "repo_layers"
-        (repo / "py_pkg").mkdir(parents=True)
-        (repo / "cpp" / "lower").mkdir(parents=True)
-        (repo / "cpp" / "upper").mkdir(parents=True)
-        (repo / "web" / "lower").mkdir(parents=True)
-        (repo / "web" / "upper").mkdir(parents=True)
-        (repo / "rust" / "lower").mkdir(parents=True)
-        (repo / "rust" / "upper").mkdir(parents=True)
-
-        # Upward imports (upper -> lower) and commented lines must pass in all four languages
-        (repo / "py_pkg" / "lower.py").write_text("def base_fn():\n    return 1\n", encoding="utf-8")
-        (repo / "py_pkg" / "upper.py").write_text("from .lower import base_fn\n", encoding="utf-8")
-        (repo / "cpp" / "lower" / "l.h").write_text(
-            '// #include "upper/x.h"\nint low_fn(void);\n', encoding="utf-8"
-        )
-        (repo / "cpp" / "upper" / "u.cpp").write_text('#include "../lower/l.h"\n', encoding="utf-8")
-        (repo / "web" / "lower" / "l.ts").write_text(
-            "/* import { z } from '../upper/x'; */\nexport const v = 1;\n", encoding="utf-8"
-        )
-        (repo / "web" / "upper" / "u.ts").write_text("import { v } from '../lower/l';\n", encoding="utf-8")
-        (repo / "rust" / "lower" / "mod.rs").write_text("pub fn low() {}\n", encoding="utf-8")
-        (repo / "rust" / "upper" / "mod.rs").write_text("use crate::lower::low;\n", encoding="utf-8")
-
-        rep_ok = self.root / "layers_ok.json"
-        code_ok, out_ok, err_ok = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--layer-order", "lower,upper",
-            "--report-out", str(rep_ok),
-        )
-        self.assertEqual(code_ok, 0, err_ok)
-        self.assertLessEqual(len(out_ok.splitlines()), 25)
-        res_ok = json.loads(rep_ok.read_text(encoding="utf-8"))
-        self.assertTrue(res_ok["passed"])
-        self.assertEqual(res_ok["violations"], [])
-
-        # Inject reverse imports (lower -> upper) in Python, C/C++, JS/TS, and Rust
-        (repo / "py_pkg" / "lower.py").write_text("from .upper import top_fn\n", encoding="utf-8")
-        (repo / "cpp" / "lower" / "l.cpp").write_text('#include "upper/x.h"\n', encoding="utf-8")
-        (repo / "web" / "lower" / "l.ts").write_text("import { y } from '../upper/x';\n", encoding="utf-8")
-        (repo / "rust" / "lower" / "mod.rs").write_text("use crate::upper::x;\n", encoding="utf-8")
-
-        rep_bad = self.root / "layers_bad.json"
-        code_bad, out_bad, _ = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--layer-order", "lower,upper",
-            "--report-out", str(rep_bad),
-        )
-        self.assertEqual(code_bad, 1)
-        self.assertLessEqual(len(out_bad.splitlines()), 25)
-        res_bad = json.loads(rep_bad.read_text(encoding="utf-8"))
-        self.assertFalse(res_bad["passed"])
-        viols = res_bad["violations"]
-        for expected_file in (
-            "py_pkg/lower.py",
-            "cpp/lower/l.cpp",
-            "web/lower/l.ts",
-            "rust/lower/mod.rs",
-        ):
-            matching = [v for v in viols if f"[layer] {expected_file}:" in v]
-            self.assertTrue(matching, f"Missing layer violation for {expected_file}: {viols}")
-            self.assertIn("Move shared helpers to a lower layer or invert the dependency.", matching[0])
-
-    def test_check_code_stray_files_and_run_verify_integration(self) -> None:
-        if shutil.which("git") is None:
-            self.skipTest("git executable not found")
-
-        repo = self.root / "repo_git"
-        (repo / "src").mkdir(parents=True)
-        (repo / "src" / "app.py").write_text("def run():\n    return 0\n", encoding="utf-8")
-        for git_args in (
-            ["init"],
-            ["config", "user.name", "Test User"],
-            ["config", "user.email", "test@example.com"],
-            ["add", "src/app.py"],
-            ["commit", "-m", "init"],
-        ):
-            proc = subprocess.run(
-                ["git", "-C", str(repo), *git_args],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-
-        art_dir = self.root / "worker_artifacts"
-        art_dir.mkdir()
-        self.assertEqual(
-            self.run_cli(
-                "init", "--project", "CodeCheckInt", "--depth", "1", "--repo-dir", str(repo),
-                "--layer-order", "core,app",
-            )[0],
-            0,
-        )
-        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Build", "--active")[0], 0)
-        self.assertEqual(
-            self.run_cli(
-                "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
-                "--role", "implementer", "--model", "gemini-3.1-pro-high",
-                "--workspace", "share", "--artifact-dir", str(art_dir),
-            )[0],
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "App logic",
-                "--owner-worker", "impl-1", "--files", "src/app.py",
-            )[0],
-            0,
-        )
-        pm_track.sync_runtime_guards(self.state_file, self.load_state())
-
-        # Verify runtime-guards.json uses schema_version 3 and syncs worker_guards cleanly
-        guards_file = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"])
-        self.assertEqual(guards_file.resolve().parent, self.root.resolve())
-        self.assertTrue(guards_file.exists())
-        guards_payload = json.loads(guards_file.read_text(encoding="utf-8"))
-        self.assertEqual(guards_payload["schema_version"], 3)
-        state_key = self.state_file.resolve().as_posix()
-        self.assertIn(state_key, guards_payload["schedules"])
-        wg = guards_payload["schedules"][state_key]["worker_guards"]
-        self.assertIn("impl-1", wg)
-        self.assertEqual(wg["impl-1"]["worker_name"], "impl-1")
-        self.assertEqual(wg["impl-1"]["role"], "implementer")
-        self.assertEqual(wg["impl-1"]["tier"], 1)
-        self.assertEqual(wg["impl-1"]["workspace"], "share")
-        self.assertEqual(wg["impl-1"]["artifact_dir"], art_dir.resolve().as_posix())
-        self.assertEqual(wg["impl-1"]["allowed_write_scopes"], ["src/app.py"])
-        self.assertFalse(wg["impl-1"]["isolated_review"])
-
-        # Add filesystem and git-untracked stray files inside the repo
-        pycache_dir = repo / "src" / "__pycache__"
-        pycache_dir.mkdir()
-        (pycache_dir / "app.cpython-312.pyc").write_bytes(b"\x00\x01")
-        stray_files = [
-            repo / "orphan.pyc",
-            repo / "merge.orig",
-            repo / "merge.rej",
-            repo / "scratch.tmp",
-            repo / "debug_dump.py",
-            repo / "untracked.log",
-        ]
-        for spath in stray_files:
-            spath.write_text("temp\n", encoding="utf-8")
-
-        # Standalone check-code detects all stray file classes
-        rep_stray = self.root / "stray_report.json"
-        c_stray, out_stray, _ = self.run_cli(
-            "check-code", "--repo-dir", str(repo), "--report-out", str(rep_stray)
-        )
-        self.assertEqual(c_stray, 1)
-        self.assertLessEqual(len(out_stray.splitlines()), 25)
-        viols = json.loads(rep_stray.read_text(encoding="utf-8"))["violations"]
-        for expected_stray in (
-            "src/__pycache__",
-            "orphan.pyc",
-            "merge.orig",
-            "merge.rej",
-            "scratch.tmp",
-            "debug_dump.py",
-            "untracked.log",
-        ):
-            self.assertTrue(
-                any("[stray-file]" in v and expected_stray in v for v in viols),
-                f"Expected stray-file violation for {expected_stray}: {viols}",
-            )
-
-        # run-verify --check-code fails when stray files exist even if command exits 0
-        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
-        c_vfail, out_vfail, _ = self.run_cli(
-            "run-verify", "--task", "T-01", "--cmd", pass_cmd,
-            "--log-dir", str(self.log_dir), "--label", "code-fail",
-            "--check-code", "--repo-dir", str(repo),
-        )
-        self.assertEqual(c_vfail, 1)
-        vfail_res = json.loads(out_vfail)
-        self.assertFalse(vfail_res["code_check_passed"])
-        self.assertIn("[pm_track check-code] FAILED", Path(vfail_res["log_path"]).read_text(encoding="utf-8"))
-
-        # Clean up all stray files and confirm run-verify --check-code passes
-        shutil.rmtree(pycache_dir)
-        for spath in stray_files:
-            spath.unlink()
-
-        c_vok, out_vok, err_vok = self.run_cli(
-            "run-verify", "--task", "T-01", "--cmd", pass_cmd,
-            "--log-dir", str(self.log_dir), "--label", "code-pass",
-            "--check-code", "--repo-dir", str(repo),
-        )
-        self.assertEqual(c_vok, 0, err_vok)
-        vok_res = json.loads(out_vok)
-        self.assertTrue(vok_res["code_check_passed"])
-        self.assertIn("[pm_track check-code] PASSED", Path(vok_res["log_path"]).read_text(encoding="utf-8"))
-
-        # Killing worker removes it from isolated runtime-guards.json
-        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-1")[0], 0)
-        guards_after = json.loads(guards_file.read_text(encoding="utf-8"))
-        self.assertNotIn(state_key, guards_after["schedules"])
-
-    def _run_guard_subproc(
-        self, event: dict | str, env_overrides: dict[str, str | None] | None = None
-    ) -> dict:
-        raw_in = event if isinstance(event, str) else json.dumps(event)
-        env = dict(os.environ)
-        if env_overrides:
-            for k, v in env_overrides.items():
-                if v is None:
-                    env.pop(k, None)
-                else:
-                    env[k] = v
-        proc = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
-            input=raw_in,
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        parsed = json.loads(proc.stdout)
-        if "reason" in parsed:
-            self.assertNotIn("\x21", parsed["reason"])
-            self.assertNotIn("\u2014", parsed["reason"])
-        return parsed
-
-    def _run_hooks_json_subproc(
-        self, event: dict, env_overrides: dict[str, str | None] | None = None
-    ) -> dict:
-        plugin_root = SCRIPT_DIR.parent.parent.parent
-        hooks_data = json.loads((plugin_root / "hooks.json").read_text(encoding="utf-8"))
-        hook_command = hooks_data["swarm-teamwork-guard"]["PreToolUse"][0]["hooks"][0]["command"]
-        shell_cmd = (
-            ["cmd", "/c", hook_command]
-            if sys.platform == "win32"
-            else ["sh", "-c", hook_command]
-        )
-        env = dict(os.environ)
-        if env_overrides:
-            for k, v in env_overrides.items():
-                if v is None:
-                    env.pop(k, None)
-                else:
-                    env[k] = v
-        proc = subprocess.run(
-            shell_cmd,
-            cwd=str(plugin_root),
-            input=json.dumps(event),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        parsed = json.loads(proc.stdout)
-        if "reason" in parsed:
-            self.assertNotIn("\x21", parsed["reason"])
-            self.assertNotIn("\u2014", parsed["reason"])
-        return parsed
 
     def test_fast_idle_allow_skips_pm_track_lib_import(self) -> None:
         idle_dir = self.root / "idle_workspace"
@@ -1182,7 +841,7 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             "python -B pm_track.py set-metric --name fps --op max --target 60",
             "python -B pm_track.py sync-models --models-json models.json",
             "python -B pm_track.py check-code --repo-dir . --save-baseline",
-            "type C:\\Users\\me\\.gemini\\config\\swarm-teamwork\\runtime-guards.json",
+            "cat /home/demo/.gemini/config/swarm-teamwork/runtime-guards.json",
             "git status && python -B skills/swarm-teamwork/scripts/pm_track.py init --project X",
         ]
         for cmd in blocked_cmds:
@@ -1198,9 +857,9 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             )
 
         allowed_cmds = [
-            'python -B -m unittest discover -s skills/swarm-teamwork/scripts -p "test_pm_track_guards.py" -v',
-            'python -B -m unittest discover -s skills/swarm-teamwork/scripts -p "test_pm_track*.py" -v',
-            "pytest skills/swarm-teamwork/scripts/test_pm_track.py -q",
+            'python -B -m unittest discover -s skills/swarm-teamwork/scripts/tests -p "test_swarm_guard_and_i18n.py" -v',
+            'python -B -m unittest discover -s skills/swarm-teamwork/scripts -p "test_*.py" -v',
+            "pytest skills/swarm-teamwork/scripts/tests/test_code_checks.py -q",
             "git status -s",
             "git diff --stat",
             "ssh buildbox 'pytest -q'",
@@ -1723,7 +1382,7 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
                 "deny",
             )
 
-        # 6. Pre-registration and no-fork checks on swarm add
+        # 6. Pre-registration and no-fork checks on swarm add (including monitor)
         res_fork = self._run_guard_subproc(
             make_ev("swarm", {"action": "add", "name": "impl-1", "fork": "coordinator"}, "conv-lead")
         )
@@ -1742,12 +1401,13 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         self.assertEqual(res_shard["decision"], "deny")
         self.assertIn("impl-2", res_shard["reason"])
 
-        self.assertEqual(
-            self._run_guard_subproc(make_ev("swarm", {"action": "add", "name": "monitor"}, "conv-coord"))["decision"],
-            "allow",
+        res_unreg_mon = self._run_guard_subproc(
+            make_ev("swarm", {"action": "add", "name": "monitor"}, "conv-coord")
         )
+        self.assertEqual(res_unreg_mon["decision"], "deny")
+        self.assertIn("add-worker", res_unreg_mon["reason"])
 
-        # 7. Fail-closed on unregistered @unreg-worker in tail of >20 KB transcript; @monitor exempted
+        # 7. Fail-closed on unregistered @unreg-worker and unregistered @monitor; allowed once registered
         tr_dir = self.root / "tr_hard"
         tr_dir.mkdir()
         big_tr = tr_dir / "big_unreg.jsonl"
@@ -1775,6 +1435,30 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
         mon_tr.write_text(
             json.dumps({"role": "user", "content": "recorded on the board as #2 for @monitor:\nWatch."}) + "\n",
             encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_guard_subproc(make_ev("write_file", {"Path": str(art / "tmp" / "mon.txt")}, "conv-mon", mon_tr))["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self._run_guard_subproc(make_ev("run_command", {"CommandLine": "echo ok"}, "conv-mon", mon_tr))["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "monitor", "--parent", "coordinator", "--tier", "1",
+                "--role", "monitor", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+                "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self._run_guard_subproc(make_ev("swarm", {"action": "add", "name": "monitor"}, "conv-coord"))["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            self._run_guard_subproc(make_ev("write_file", {"Path": str(art / "tmp" / "mon.txt")}, "conv-mon", mon_tr))["decision"],
+            "allow",
         )
         self.assertEqual(
             self._run_guard_subproc(make_ev("run_command", {"CommandLine": "echo ok"}, "conv-mon", mon_tr))["decision"],
@@ -1899,6 +1583,809 @@ class TestSwarmGuardAndCodeChecks(PMTrackTestBase):
             "artifactDirectoryPath": str(conv_a_dir),
         }
         self.assertEqual(self._run_guard_subproc(ev_a_stall)["decision"], "deny")
+
+    def test_verify_hooks_use_cache_and_path_invalidation(self) -> None:
+        plugin_root = SCRIPT_DIR.parents[2]
+        rc1, out1, err1 = self.run_cli("verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache")
+        self.assertEqual(rc1, 0, err1)
+        rep1 = json.loads(out1)
+        self.assertTrue(rep1["passed"])
+        self.assertFalse(rep1["cached"])
+
+        rc2, out2, err2 = self.run_cli("verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache")
+        self.assertEqual(rc2, 0, err2)
+        rep2 = json.loads(out2)
+        self.assertTrue(rep2["passed"])
+        self.assertTrue(rep2["cached"])
+
+        extra_dir = self.root / "extra_path_dir"
+        extra_dir.mkdir()
+        env_mod = dict(os.environ)
+        env_mod["PATH"] = env_mod.get("PATH", "") + os.pathsep + str(extra_dir)
+        proc3 = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT_DIR / "pm_track.py"),
+                "verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache",
+            ],
+            capture_output=True, text=True, check=False, env=env_mod,
+        )
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        rep3 = json.loads(proc3.stdout)
+        self.assertTrue(rep3["passed"])
+        self.assertFalse(rep3["cached"])
+
+    def test_challenger_hook_isolation_and_cross_conversation_isolation(self) -> None:
+        repo = self.root / "repo_chal"
+        art = self.root / "art_chal"
+        (repo / "src").mkdir(parents=True)
+        (art / "archive" / "M0").mkdir(parents=True)
+        (art / "reviews").mkdir(parents=True)
+        (art / "logs").mkdir(parents=True)
+
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (art / "PLAN.md").write_text("# Plan\n", encoding="utf-8")
+        (art / "DECISIONS.md").write_text("# Decisions\n", encoding="utf-8")
+        (art / "PROGRESS.md").write_text("# Progress\n", encoding="utf-8")
+        (art / "REQUEST.md").write_text("# Request\n", encoding="utf-8")
+        (art / "CONTRACTS.md").write_text("# Contracts\n", encoding="utf-8")
+        (art / "CODEBASE_MAP.md").write_text("# Map\n", encoding="utf-8")
+        (art / "archive" / "M0" / "notes.md").write_text("old notes\n", encoding="utf-8")
+
+        self.assertEqual(
+            self.run_cli("init", "--project", "ChalGuard", "--depth", "1", "--repo-dir", str(repo))[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "challenger", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+                "--conversation-id", "conv-chal-1", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+
+        def make_ev(tool_name: str, tool_args: dict, conv_id: str, cwd: Path, art_dir: Path) -> dict:
+            return {
+                "toolCall": {"id": "toolu_c", "name": tool_name, "args": tool_args},
+                "conversationId": conv_id,
+                "cwd": str(cwd),
+                "artifactDirectoryPath": str(art_dir),
+            }
+
+        # Challenger is DENIED reading PLAN.md, DECISIONS.md, PROGRESS.md, archive/M0/notes.md
+        for blocked_read in (
+            art / "PLAN.md",
+            art / "DECISIONS.md",
+            art / "PROGRESS.md",
+            art / "archive" / "M0" / "notes.md",
+        ):
+            res = self._run_guard_subproc(
+                make_ev("read_file", {"Path": str(blocked_read)}, "conv-chal-1", repo, art)
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected challenger read deny for {blocked_read}")
+
+        # Challenger is DENIED reading those files via run_command
+        for blocked_cmd in (
+            "cat PLAN.md",
+            "type DECISIONS.md",
+            "cat PROGRESS.md",
+            "type archive/M0/notes.md",
+        ):
+            res_cmd = self._run_guard_subproc(
+                make_ev("run_command", {"CommandLine": blocked_cmd}, "conv-chal-1", repo, art)
+            )
+            self.assertEqual(res_cmd["decision"], "deny", f"Expected challenger cmd deny for {blocked_cmd}")
+
+        # Challenger is DENIED writing repo files
+        res_write = self._run_guard_subproc(
+            make_ev("write_file", {"Path": str(repo / "src" / "app.py")}, "conv-chal-1", repo, art)
+        )
+        self.assertEqual(res_write["decision"], "deny")
+
+        # Challenger is ALLOWED reading REQUEST.md, CONTRACTS.md, CODEBASE_MAP.md, and source files
+        for allowed_read in (
+            art / "REQUEST.md",
+            art / "CONTRACTS.md",
+            art / "CODEBASE_MAP.md",
+            repo / "src" / "app.py",
+        ):
+            res_ok = self._run_guard_subproc(
+                make_ev("read_file", {"Path": str(allowed_read)}, "conv-chal-1", repo, art)
+            )
+            self.assertEqual(res_ok["decision"], "allow", f"Expected challenger read allow for {allowed_read}")
+
+        # Challenger is ALLOWED writing review output under reviews/
+        self.assertEqual(
+            self._run_guard_subproc(
+                make_ev("write_file", {"Path": str(art / "reviews" / "T-01-challenge.md")}, "conv-chal-1", repo, art)
+            )["decision"],
+            "allow",
+        )
+
+        # Cross-conversation isolation still holds for an unrelated conversation
+        other_repo = self.root / "other_repo"
+        other_art = self.root / "other_art"
+        other_repo.mkdir()
+        other_art.mkdir()
+        (other_art / "PLAN.md").write_text("# Other Plan\n", encoding="utf-8")
+        self.assertEqual(
+            self._run_guard_subproc(
+                make_ev("read_file", {"Path": str(other_art / "PLAN.md")}, "conv-other", other_repo, other_art)
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            self._run_guard_subproc(
+                make_ev("write_file", {"Path": str(other_repo / "main.py")}, "conv-other", other_repo, other_art)
+            )["decision"],
+            "allow",
+        )
+
+    def test_v083_pretooluse_i18n_overwrite_chinese_english_transcript_and_env(self) -> None:
+        skill_root = SCRIPT_DIR.parent
+        skill_md = skill_root / "SKILL.md"
+        lead_md = skill_root / "references" / "lead-guide.md"
+        zh_coord = skill_root / "locales" / "zh-CN" / "coordinator.md"
+        zh_lead = skill_root / "locales" / "zh-CN" / "references" / "lead-guide.md"
+
+        zh_prompt = "/swarm-teamwork 帮我重构核心模块"
+        en_prompt = "/swarm-teamwork Refactor the core module across packages"
+
+        # 1. Chinese lastUserInput + read_file on SKILL.md -> overwrite Path to locales/zh-CN/coordinator.md
+        res_skill = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-zh-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-zh-1",
+                "cwd": str(self.root),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_skill["decision"], "allow")
+        self.assertIn("overwrite", res_skill)
+        self.assertIn("Path", res_skill["overwrite"])
+        self.assertEqual(Path(res_skill["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        # 2. Chinese lastUserInput + view_file (AbsolutePath) on references/lead-guide.md -> overwrite AbsolutePath
+        res_lead = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-zh-2", "name": "view_file", "args": {"AbsolutePath": str(lead_md)}},
+                "conversationId": "conv-zh-2",
+                "cwd": str(self.root),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_lead["decision"], "allow")
+        self.assertIn("overwrite", res_lead)
+        self.assertIn("AbsolutePath", res_lead["overwrite"])
+        self.assertEqual(Path(res_lead["overwrite"]["AbsolutePath"]).resolve(), zh_lead.resolve())
+
+        # 3. Ambiguous short lastUserInput ("ok") falls back to earlier Chinese <USER_REQUEST> in transcriptPath
+        transcript_file = self.root / "zh_transcript.jsonl"
+        transcript_file.write_text(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>/swarm-teamwork 帮我重构核心模块</USER_REQUEST>",
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+            + json.dumps({"type": "USER_INPUT", "content": "ok"})
+            + "\n",
+            encoding="utf-8",
+        )
+        res_tr = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-zh-3", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-zh-3",
+                "cwd": str(self.root),
+                "lastUserInput": "ok",
+                "transcriptPath": str(transcript_file),
+            }
+        )
+        self.assertEqual(res_tr["decision"], "allow")
+        self.assertIn("overwrite", res_tr)
+        self.assertEqual(Path(res_tr["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        # 4. English lastUserInput -> plain allow with no overwrite
+        res_en = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-en-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-en-1",
+                "cwd": str(self.root),
+                "lastUserInput": en_prompt,
+            }
+        )
+        self.assertEqual(res_en, {"decision": "allow"})
+        self.assertNotIn("overwrite", res_en)
+
+        # 5. SWARM_TEAMWORK_LOCALE=zh-CN overrides English prompt; SWARM_TEAMWORK_LOCALE=en disables Chinese overwrite
+        res_env_zh = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-env-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-env-1",
+                "cwd": str(self.root),
+                "lastUserInput": en_prompt,
+            },
+            env_overrides={"SWARM_TEAMWORK_LOCALE": "zh-CN"},
+        )
+        self.assertEqual(res_env_zh["decision"], "allow")
+        self.assertIn("overwrite", res_env_zh)
+        self.assertEqual(Path(res_env_zh["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        res_env_en = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-env-2", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-env-2",
+                "cwd": str(self.root),
+                "lastUserInput": zh_prompt,
+            },
+            env_overrides={"SWARM_TEAMWORK_LOCALE": "en"},
+        )
+        self.assertEqual(res_env_en, {"decision": "allow"})
+        self.assertNotIn("overwrite", res_env_en)
+
+    def test_v083_isolated_reviewer_security_precedence_and_localized_guides(self) -> None:
+        skill_root = SCRIPT_DIR.parent
+        skill_md = skill_root / "SKILL.md"
+        en_verifier = skill_root / "references" / "verifier-guide.md"
+        zh_verifier = skill_root / "locales" / "zh-CN" / "references" / "verifier-guide.md"
+        zh_writing = skill_root / "locales" / "zh-CN" / "references" / "technical-writing-guide.md"
+
+        repo = self.root / "repo_iso_i18n"
+        art = self.root / "art_iso_i18n"
+        (repo / "src").mkdir(parents=True)
+        (art / "reviews").mkdir(parents=True)
+        sample_report = self.root / "report.md"
+        sample_report.write_text("# Deliverable\n\nSummary text.\n", encoding="utf-8")
+
+        self.assertEqual(
+            self.run_cli("init", "--project", "IsoI18n", "--depth", "1", "--repo-dir", str(repo))[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Review", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-ISO", "--milestone", "M1", "--title", "Isolated check",
+                "--owner-worker", "iso-rev", "--files", "src/report.md",
+            )[0],
+            0,
+        )
+        rc_prep, _, err_prep = self.run_cli(
+            "prepare-isolated-review", "--task", "T-ISO", "--artifact-dir", str(art),
+            "--sources", str(sample_report), "--worker", "iso-rev", "--conversation-id", "conv-iso-i18n",
+        )
+        self.assertEqual(rc_prep, 0, err_prep)
+        rc_add, _, err_add = self.run_cli(
+            "add-worker", "--name", "iso-rev", "--parent", "coordinator", "--tier", "1",
+            "--role", "isolated-reviewer", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+            "--isolated-review", "--conversation-id", "conv-iso-i18n", "--artifact-dir", str(art),
+        )
+        self.assertEqual(rc_add, 0, err_add)
+
+        zh_prompt = "/swarm-teamwork 请进行独立冷审"
+
+        # 1. Reading non-allowlisted SKILL.md is DENIED with no overwrite (deny beats overwrite)
+        res_deny = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "iso-1", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-iso-i18n",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_deny["decision"], "deny")
+        self.assertNotIn("overwrite", res_deny)
+
+        # 2. Reading allowlisted references/verifier-guide.md with Chinese prompt allows + overwrites to zh-CN
+        res_ver = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "iso-2", "name": "read_file", "args": {"Path": str(en_verifier)}},
+                "conversationId": "conv-iso-i18n",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertEqual(res_ver["decision"], "allow")
+        self.assertIn("overwrite", res_ver)
+        self.assertEqual(Path(res_ver["overwrite"]["Path"]).resolve(), zh_verifier.resolve())
+
+        # 3. Direct reads of localized verifier-guide.md and technical-writing-guide.md are allowed
+        for guide_path in (zh_verifier, zh_writing):
+            res_direct = self._run_guard_subproc(
+                {
+                    "toolCall": {"id": "iso-3", "name": "read_file", "args": {"Path": str(guide_path)}},
+                    "conversationId": "conv-iso-i18n",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                    "lastUserInput": zh_prompt,
+                }
+            )
+            self.assertEqual(res_direct["decision"], "allow", f"Expected allow for {guide_path}")
+            self.assertNotIn("overwrite", res_direct)
+
+    def test_v083_locale_bundle_and_marketplace_manifest_integrity(self) -> None:
+        plugin_root = SCRIPT_DIR.parents[2]
+        zh_root = SCRIPT_DIR.parent / "locales" / "zh-CN"
+        expected_locale_files = [
+            zh_root / "coordinator.md",
+            zh_root / "references" / "setup-models-and-env.md",
+            zh_root / "references" / "lead-guide.md",
+            zh_root / "references" / "implementer-guide.md",
+            zh_root / "references" / "verifier-guide.md",
+            zh_root / "references" / "technical-writing-guide.md",
+        ]
+        link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+        fenced_code_re = re.compile(r"```.*?```", re.DOTALL)
+        inline_code_re = re.compile(r"`[^`\n]+`")
+
+        for fpath in expected_locale_files:
+            self.assertTrue(fpath.is_file(), f"Missing localized bundle file: {fpath}")
+            text = fpath.read_text(encoding="utf-8")
+            self.assertNotIn("\x21", text, f"ASCII exclamation mark found in {fpath}")
+            self.assertNotIn("\uff01", text, f"Fullwidth exclamation mark found in {fpath}")
+            self.assertNotIn("\u2014", text, f"Em dash found in {fpath}")
+            self.assertNotIn("\u2014\u2014", text, f"Chinese double em dash found in {fpath}")
+            prose = inline_code_re.sub(" ", fenced_code_re.sub(" ", text))
+            self.assertNotIn(" -" + "- ", prose, f"Prose double hyphen found in {fpath}")
+
+            for match in link_re.finditer(text):
+                raw_target = match.group(1).strip()
+                target = raw_target.split("#", 1)[0].strip()
+                if not target or target.startswith(("http://", "https://", "mailto:", "customization://")):
+                    continue
+                resolved = (fpath.parent / target).resolve()
+                self.assertTrue(
+                    resolved.exists(),
+                    f"Broken relative Markdown link '{raw_target}' in {fpath} -> {resolved}",
+                )
+
+        manifest_path = plugin_root / "plugin.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(manifest, dict)
+
+        required_keys = {
+            "$schema", "name", "displayName", "version", "description", "logo",
+            "author", "homepage", "repository", "license", "keywords", "suggestedPrompts",
+        }
+        allowed_v1_keys = required_keys | {"disabled"}
+        self.assertEqual(set(manifest.keys()) - allowed_v1_keys, set())
+        for req_key in required_keys:
+            self.assertIn(req_key, manifest, f"Missing required key '{req_key}' in plugin.json")
+            self.assertTrue(manifest[req_key], f"Empty required key '{req_key}' in plugin.json")
+
+        self.assertIsInstance(manifest["description"], str)
+        self.assertLessEqual(len(manifest["description"]), 200)
+
+        logo_path = plugin_root / str(manifest["logo"])
+        self.assertTrue(logo_path.is_file(), f"Missing plugin logo on disk: {logo_path}")
+
+        self.assertIsInstance(manifest["keywords"], list)
+        self.assertTrue(all(isinstance(k, str) and k.strip() for k in manifest["keywords"]))
+
+        prompts = manifest["suggestedPrompts"]
+        self.assertEqual(len(prompts), 3)
+        self.assertTrue(all(isinstance(p, str) and p.strip() for p in prompts))
+
+    def test_v084_mixed_language_and_code_block_locale_detection(self) -> None:
+        import swarm_guard  # noqa: PLC0415
+
+        skill_root = SCRIPT_DIR.parent
+        skill_md = skill_root / "SKILL.md"
+        zh_coord = skill_root / "locales" / "zh-CN" / "coordinator.md"
+
+        # (a) English prompt containing 2 Chinese characters -> "en" with NO overwrite
+        mixed_en = "Refactor parser to handle 中文 filenames properly across all unit tests"
+        self.assertEqual(swarm_guard._detect_text_locale(mixed_en), "en")
+        res_en = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-v84-a", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-v84-a",
+                "cwd": str(self.root),
+                "lastUserInput": mixed_en,
+            }
+        )
+        self.assertEqual(res_en, {"decision": "allow"})
+        self.assertNotIn("overwrite", res_en)
+
+        # (b) Short Chinese prompt + long fenced English traceback -> "zh-CN" WITH overwrite
+        zh_with_tb = (
+            "帮我修复这个报错：\n"
+            "```python\n"
+            "Traceback (most recent call last):\n"
+            '  File "src/service/worker_runner.py", line 142, in execute_pipeline\n'
+            "    result = dispatcher.dispatch_payload(request_context, retry_limit=3)\n"
+            '  File "src/service/dispatcher.py", line 88, in dispatch_payload\n'
+            "    raise RuntimeError('unexpected timeout while waiting for lock acquisition')\n"
+            "RuntimeError: unexpected timeout while waiting for lock acquisition\n"
+            "```"
+        )
+        self.assertEqual(swarm_guard._detect_text_locale(zh_with_tb), "zh-CN")
+        res_tb = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-v84-b", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-v84-b",
+                "cwd": str(self.root),
+                "lastUserInput": zh_with_tb,
+            }
+        )
+        self.assertEqual(res_tb["decision"], "allow")
+        self.assertIn("overwrite", res_tb)
+        self.assertEqual(Path(res_tb["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+        # (c) Chinese prompt with long snake_case identifier -> "zh-CN" WITH overwrite
+        zh_ident = "帮我重构 check_task_done_requirements 里的并发锁"
+        self.assertEqual(swarm_guard._detect_text_locale(zh_ident), "zh-CN")
+        res_ident = self._run_guard_subproc(
+            {
+                "toolCall": {"id": "t-v84-c", "name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-v84-c",
+                "cwd": str(self.root),
+                "lastUserInput": zh_ident,
+            }
+        )
+        self.assertEqual(res_ident["decision"], "allow")
+        self.assertIn("overwrite", res_ident)
+        self.assertEqual(Path(res_ident["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+    def test_leaf_author_explicit_artifact_read_allowlist_frozen_denied_and_out_of_repo_writes(
+        self,
+    ) -> None:
+        repo = self.root / "repo_allowlist"
+        art = self.root / "art_allowlist"
+        outside_dir = self.root / "outside_dir"
+        for d in (
+            repo / "src",
+            repo / "Archive",
+            art / "contracts",
+            art / "briefs",
+            art / "reviews",
+            art / "tmp" / "impl-1",
+            art / "archive",
+            outside_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "src" / "frozen.py").write_text("CONST = 42\n", encoding="utf-8")
+        (repo / "Archive" / "old.py").write_text("legacy = 0\n", encoding="utf-8")
+        secret_file = self.root / "secret_vault.txt"
+        secret_file.write_text("top secret\n", encoding="utf-8")
+
+        for fname in (
+            "PLAN.md",
+            "REQUEST.md",
+            "PROGRESS.md",
+            "HANDOFF.md",
+            "DECISIONS.md",
+            "CODEBASE_MAP.md",
+            "CONTRACTS.md",
+        ):
+            (art / fname).write_text(f"# {fname}\n", encoding="utf-8")
+        (art / "schedule.json").write_text("{}\n", encoding="utf-8")
+        (art / "contracts" / "core.md").write_text("# Core Contract\n", encoding="utf-8")
+        (art / "briefs" / "T-01.md").write_text("T-01 brief\n", encoding="utf-8")
+        (art / "briefs" / "T-02.md").write_text("T-02 brief\n", encoding="utf-8")
+        (art / "reviews" / "T-01-r1.md").write_text("T-01 review\n", encoding="utf-8")
+        (art / "reviews" / "T-02-r1.md").write_text("T-02 review\n", encoding="utf-8")
+        (art / "tmp" / "impl-1" / "note.txt").write_text("own scratch\n", encoding="utf-8")
+        (art / "archive" / "old.md").write_text("archived\n", encoding="utf-8")
+
+        rc_init, _, err_init = self.run_cli(
+            "init", "--project", "AllowlistApp", "--depth", "1",
+            "--repo-dir", str(repo),
+            "--frozen-paths", "src/frozen.py",
+            "--denied-paths", "Archive",
+        )
+        self.assertEqual(rc_init, 0, err_init)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "gemini-3.1-pro-high", "--workspace", "share",
+                "--conversation-id", "conv-impl-1", "--artifact-dir", str(art),
+                "--deny-read", str(secret_file),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "ver-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "verifier", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+                "--conversation-id", "conv-ver-1", "--artifact-dir", str(art),
+                "--deny-read", str(secret_file),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Task 1",
+                "--owner-worker", "impl-1", "--files", "src/app.py,src/frozen.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Task 2",
+                "--owner-worker", "impl-2", "--files", "src/other.py",
+            )[0],
+            0,
+        )
+
+        def make_ev(tool_name: str, tool_args: dict, conv_id: str) -> dict:
+            return {
+                "toolCall": {"id": "toolu_al", "name": tool_name, "args": tool_args},
+                "conversationId": conv_id,
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+            }
+
+        # 1. Leaf author edit_file on --frozen-paths denied; non-frozen scoped file allowed
+        res_frozen = self._run_guard_subproc(
+            make_ev("edit_file", {"Path": str(repo / "src" / "frozen.py")}, "conv-impl-1")
+        )
+        self.assertEqual(res_frozen["decision"], "deny")
+        self.assertIn("frozen", res_frozen["reason"].lower())
+        self.assertEqual(
+            self._run_guard_subproc(
+                make_ev("edit_file", {"Path": str(repo / "src" / "app.py")}, "conv-impl-1")
+            )["decision"],
+            "allow",
+        )
+
+        # 2. All 7 read/search tools on --denied-paths and --deny-read denied for both author and verifier
+        seven_tools = (
+            ("read_file", "Path"),
+            ("view_file", "AbsolutePath"),
+            ("list_dir", "DirectoryPath"),
+            ("view_file_outline", "AbsolutePath"),
+            ("view_code_item", "AbsolutePath"),
+            ("grep_search", "SearchPath"),
+            ("find_by_name", "SearchDirectory"),
+        )
+        for conv_id in ("conv-impl-1", "conv-ver-1"):
+            for target_path in (repo / "Archive" / "old.py", secret_file):
+                for tool_name, arg_key in seven_tools:
+                    res_d = self._run_guard_subproc(
+                        make_ev(tool_name, {arg_key: str(target_path)}, conv_id)
+                    )
+                    self.assertEqual(
+                        res_d["decision"],
+                        "deny",
+                        f"Expected deny for {conv_id} {tool_name} on {target_path}",
+                    )
+
+        # 3. Leaf author explicit artifact read allowlist vs denied docs/sibling tasks
+        for denied_art_read in (
+            art / "PLAN.md",
+            art / "REQUEST.md",
+            art / "PROGRESS.md",
+            art / "HANDOFF.md",
+            art / "DECISIONS.md",
+            art / "schedule.json",
+            art / "archive" / "old.md",
+            art / "reviews" / "T-02-r1.md",
+            art / "briefs" / "T-02.md",
+        ):
+            res_da = self._run_guard_subproc(
+                make_ev("read_file", {"Path": str(denied_art_read)}, "conv-impl-1")
+            )
+            self.assertEqual(
+                res_da["decision"],
+                "deny",
+                f"Expected leaf author read deny for {denied_art_read}",
+            )
+
+        for allowed_art_read in (
+            art / "CODEBASE_MAP.md",
+            art / "CONTRACTS.md",
+            art / "contracts" / "core.md",
+            art / "briefs" / "T-01.md",
+            art / "reviews" / "T-01-r1.md",
+            art / "tmp" / "impl-1" / "note.txt",
+        ):
+            res_aa = self._run_guard_subproc(
+                make_ev("read_file", {"Path": str(allowed_art_read)}, "conv-impl-1")
+            )
+            self.assertEqual(
+                res_aa["decision"],
+                "allow",
+                f"Expected leaf author read allow for {allowed_art_read}",
+            )
+
+        # 4. Leaf author writing outside both repo_dir and art_write_dirs is denied
+        res_out = self._run_guard_subproc(
+            make_ev("write_file", {"Path": str(outside_dir / "escape.txt")}, "conv-impl-1")
+        )
+        self.assertEqual(res_out["decision"], "deny")
+        self.assertIn("outside bound repository", res_out["reason"])
+
+    def test_isolated_reviewer_prespawn_without_conv_id_and_mp4_vision_check(self) -> None:
+        repo = self.root / "repo_iso_pre"
+        art = self.root / "art_iso_pre"
+        (repo / "src").mkdir(parents=True)
+        (art / "briefs").mkdir(parents=True)
+        (art / "reviews").mkdir(parents=True)
+        (repo / "src" / "app.py").write_text("val = 1\n", encoding="utf-8")
+        (art / "briefs" / "iso-1.md").write_text("Isolated review brief\n", encoding="utf-8")
+
+        img_file = self.root / "shot.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\nSHOT")
+        mp4_file = self.root / "demo.mp4"
+        mp4_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+        self.assertEqual(
+            self.run_cli("init", "--project", "IsoPrespawn", "--depth", "1", "--repo-dir", str(repo))[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Review", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Visual check",
+                "--owner-worker", "impl-1", "--files", "src/app.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Video check",
+                "--owner-worker", "impl-2", "--files", "src/video.py",
+            )[0],
+            0,
+        )
+
+        # Stage and pre-register isolated reviewer WITHOUT --conversation-id
+        rc_prep, out_prep, err_prep = self.run_cli(
+            "prepare-isolated-review", "--task", "T-01", "--artifact-dir", str(art),
+            "--sources", str(img_file), "--worker", "iso-1",
+        )
+        self.assertEqual(rc_prep, 0, err_prep)
+        self.assertFalse(json.loads(out_prep)["registered_session"])
+
+        rc_add, _, err_add = self.run_cli(
+            "add-worker", "--name", "iso-1", "--parent", "coordinator", "--tier", "1",
+            "--role", "isolated-reviewer", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+            "--isolated-review", "--artifact-dir", str(art),
+        )
+        self.assertEqual(rc_add, 0, err_add)
+
+        # swarm add for pre-registered iso-1 is allowed
+        res_spawn = self._run_guard_subproc(
+            {
+                "toolCall": {
+                    "id": "toolu_sp",
+                    "name": "swarm",
+                    "args": {"action": "add", "name": "iso-1", "model": "gemini-3.1-pro-high"},
+                },
+                "conversationId": "conv-coord",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+            }
+        )
+        self.assertEqual(res_spawn["decision"], "allow")
+
+        # Turn-1 @iso-1 transcript without matching conversationId enforces isolated boundaries
+        iso_tr = self.root / "iso_1_turn1.jsonl"
+        iso_tr.write_text(
+            json.dumps(
+                {
+                    "role": "user",
+                    "content": "You have just started. Your assignment (recorded on the board as #10 for @iso-1):\nReview.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        def make_iso_ev(tool_name: str, tool_args: dict) -> dict:
+            return {
+                "toolCall": {"id": "toolu_iso1", "name": tool_name, "args": tool_args},
+                "conversationId": "conv-turn1-fresh",
+                "transcriptPath": str(iso_tr),
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+            }
+
+        self.assertEqual(
+            self._run_guard_subproc(make_iso_ev("read_file", {"Path": str(art / "briefs" / "iso-1.md")}))["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            self._run_guard_subproc(
+                make_iso_ev("read_file", {"Path": str(art / "isolated" / "T-01" / "item_01.png")})
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            self._run_guard_subproc(make_iso_ev("read_file", {"Path": str(repo / "src" / "app.py")}))["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self._run_guard_subproc(
+                make_iso_ev("write_file", {"Path": str(art / "reviews" / "T-01-iso.md")})
+            )["decision"],
+            "allow",
+        )
+
+        # .mp4 artifact rejects a supports_vision=False model in add-worker --isolated-review
+        cat_path = self.root / "catalog.json"
+        cat_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "models": {
+                        "text-only-model": v3_catalog_entry(
+                            "Text Only", vendor="other", supports_vision=False
+                        ),
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        rc_prep2, _, err_prep2 = self.run_cli(
+            "prepare-isolated-review", "--task", "T-02", "--artifact-dir", str(art),
+            "--sources", str(mp4_file), "--worker", "iso-vid",
+        )
+        self.assertEqual(rc_prep2, 0, err_prep2)
+        rc_novis, _, err_novis = self.run_cli(
+            "add-worker", "--name", "iso-vid", "--parent", "coordinator", "--tier", "1",
+            "--role", "isolated-reviewer", "--model", "text-only-model", "--workspace", "inherit",
+            "--isolated-review", "--artifact-dir", str(art), "--catalog", str(cat_path),
+        )
+        self.assertNotEqual(rc_novis, 0)
+        self.assertIn("supports_vision", err_novis)
+
+    def test_i18n_overwrite_bypasses_ranged_reads_and_plugin_repo_cwd(self) -> None:
+        import swarm_guard  # noqa: PLC0415
+
+        skill_root = SCRIPT_DIR.parent
+        plugin_root = SCRIPT_DIR.parents[2]
+        skill_md = skill_root / "SKILL.md"
+        zh_coord = skill_root / "locales" / "zh-CN" / "coordinator.md"
+        zh_prompt = "/swarm-teamwork 帮我重构核心模块"
+
+        # Ranged reads (StartLine, EndLine, ByteOffset) return None even in a Chinese session outside plugin root
+        for range_args in (
+            {"Path": str(skill_md), "StartLine": 1},
+            {"Path": str(skill_md), "EndLine": 50},
+            {"Path": str(skill_md), "ByteOffset": 0},
+            {"Path": str(skill_md), "start_line": 1, "end_line": 20},
+        ):
+            res_range = swarm_guard._resolve_localized_skill_overwrite(
+                {
+                    "toolCall": {"name": "read_file", "args": range_args},
+                    "cwd": str(self.root),
+                    "lastUserInput": zh_prompt,
+                }
+            )
+            self.assertIsNone(res_range, f"Expected None for ranged read {range_args}")
+
+        # Full-file reads when cwd is inside the plugin root return None
+        for plugin_cwd in (plugin_root, skill_root, SCRIPT_DIR):
+            res_in_plugin = swarm_guard._resolve_localized_skill_overwrite(
+                {
+                    "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}},
+                    "cwd": str(plugin_cwd),
+                    "lastUserInput": zh_prompt,
+                }
+            )
+            self.assertIsNone(res_in_plugin, f"Expected None when cwd is inside plugin root: {plugin_cwd}")
+
+        # Full-file read in a Chinese session outside plugin root still redirects to zh-CN/coordinator.md
+        res_full = swarm_guard._resolve_localized_skill_overwrite(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}},
+                "cwd": str(self.root),
+                "lastUserInput": zh_prompt,
+            }
+        )
+        self.assertIsNotNone(res_full)
+        self.assertEqual(Path(res_full["Path"]).resolve(), zh_coord.resolve())
 
 
 if __name__ == "__main__":

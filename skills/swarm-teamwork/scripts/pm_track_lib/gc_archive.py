@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 import re
@@ -16,7 +17,7 @@ from .storage import (
     is_task_inactive, is_unsafe_root_dir, load_local_catalog_models, load_schedule, normalize_path,
     record_seq_snapshot, run_git_cmd, sanitize_filename_part, save_schedule, utc_now,
 )
-from .validation import compute_dag_blocking, compute_worker_reuse_facts
+from .validation import compute_dag_blocking, compute_worker_reuse_facts, is_monitor_worker
 
 _WAVE_H2_RE = re.compile(
     r"^##\s+(?:\[([A-Za-z0-9_-]+)\]|Wave\s+([A-Za-z0-9_-]+)\b|([A-Za-z0-9_-]+)\s*:)",
@@ -167,12 +168,425 @@ def _extract_wave_sections_from_doc(
     return "".join(out_lines2), extracted
 
 
+def _is_passing_verif(v: Any) -> bool:
+    """Return True if a verification record passed with a non-empty SHA-256 digest."""
+    return (
+        isinstance(v, dict)
+        and v.get("exit_code") == 0
+        and isinstance(v.get("log_sha256"), str)
+        and bool(v["log_sha256"].strip())
+    )
+
+
+def _is_valid_pass_review(r: Any, owner: str) -> bool:
+    """Return True if a review record is an independent passing review."""
+    return (
+        isinstance(r, dict)
+        and r.get("result") == "pass"
+        and isinstance(r.get("reviewer"), str)
+        and bool(r["reviewer"].strip())
+        and r["reviewer"] != owner
+    )
+
+
+def _snapshot_task_author_model(task: dict[str, Any], workers: dict[str, Any]) -> str:
+    """Resolve a task's author model before any history trimming or worker pruning."""
+    existing = str(task.get("completed_model") or "").strip()
+    if existing:
+        return existing
+    candidates: list[tuple[str, int, str]] = []
+    seq_i = 0
+    for v in task.get("verifications", []):
+        if isinstance(v, dict):
+            raw = str(v.get("owner_model") or "").strip()
+            if raw:
+                candidates.append((str(v.get("timestamp") or "").strip(), seq_i, raw))
+                seq_i += 1
+    for r in task.get("reviews", []):
+        if isinstance(r, dict):
+            raw = str(r.get("author_model") or "").strip()
+            if raw:
+                candidates.append((str(r.get("timestamp") or "").strip(), seq_i, raw))
+                seq_i += 1
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[-1][2]
+    owner = str(task.get("owner_worker") or "").strip()
+    w = workers.get(owner) if owner else None
+    if isinstance(w, dict):
+        return str(w.get("model") or "").strip()
+    return ""
+
+
+def _collect_project_latest_metric_locs(tasks: dict[str, Any]) -> dict[str, set[int]]:
+    """Map task_id -> set of verification indices holding project-wide latest metrics."""
+    latest_all: dict[str, tuple[str, str, int]] = {}
+    latest_pass: dict[str, tuple[str, int, str, int]] = {}
+    obs_seq = 0
+    for tid in sorted(tasks):
+        task = tasks[tid]
+        if not isinstance(task, dict):
+            continue
+        verifs = task.get("verifications", [])
+        min_v = task.get("reopened_at_verify_count")
+        min_v_int = min_v if isinstance(min_v, int) and not isinstance(min_v, bool) else 0
+        inactive = is_task_inactive(task)
+        for idx, v in enumerate(verifs):
+            if not isinstance(v, dict) or not isinstance(v.get("metrics"), dict):
+                continue
+            v_ts = str(v.get("timestamp") or "")
+            is_pass = (not inactive) and idx >= min_v_int and _is_passing_verif(v)
+            for raw_k, raw_val in v["metrics"].items():
+                key = str(raw_k).strip()
+                if not key or isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                    continue
+                prev_all = latest_all.get(key)
+                if prev_all is None or v_ts >= prev_all[0]:
+                    latest_all[key] = (v_ts, tid, idx)
+                if is_pass:
+                    obs_seq += 1
+                    prev_pass = latest_pass.get(key)
+                    if prev_pass is None or (v_ts, obs_seq) >= (prev_pass[0], prev_pass[1]):
+                        latest_pass[key] = (v_ts, obs_seq, tid, idx)
+    keep_by_tid: dict[str, set[int]] = {}
+    for _, tid, idx in latest_all.values():
+        keep_by_tid.setdefault(tid, set()).add(idx)
+    for _, _, tid, idx in latest_pass.values():
+        keep_by_tid.setdefault(tid, set()).add(idx)
+    return keep_by_tid
+
+
+def _select_kept_indices(
+    task: dict[str, Any],
+    protected_metric_indices: set[int],
+) -> tuple[set[int], set[int]]:
+    """Compute (keep_v_indices, keep_r_indices) preserving all completion proofs."""
+    verifs = task.get("verifications", [])
+    revs = task.get("reviews", [])
+    is_done = task.get("status") == "done"
+    owner = str(task.get("owner_worker") or "").strip()
+
+    keep_v: set[int] = set(idx for idx in protected_metric_indices if 0 <= idx < len(verifs))
+    if verifs:
+        keep_v.add(len(verifs) - 1)
+        latest_pass_idx: int | None = None
+        latest_adv_idx: int | None = None
+        latest_fc_idx: int | None = None
+        req_metrics = [
+            str(m).strip() for m in (task.get("required_metrics") or []) if str(m).strip()
+        ]
+        latest_req_metric_idx: dict[str, int] = {}
+        for idx, v in enumerate(verifs):
+            if _is_passing_verif(v):
+                latest_pass_idx = idx
+                if v.get("adversarial") is True:
+                    latest_adv_idx = idx
+                if v.get("file_check_passed") is True:
+                    latest_fc_idx = idx
+                m_dict = v.get("metrics")
+                if req_metrics and isinstance(m_dict, dict):
+                    for m_key in req_metrics:
+                        raw_val = m_dict.get(m_key)
+                        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                            latest_req_metric_idx[m_key] = idx
+        if latest_adv_idx is not None:
+            keep_v.add(latest_adv_idx)
+        if latest_fc_idx is not None:
+            keep_v.add(latest_fc_idx)
+        keep_v.update(latest_req_metric_idx.values())
+        if (
+            str(task.get("kind") or "feature").strip().lower() == "bugfix"
+            and not bool(task.get("repro_checked", False))
+            and latest_pass_idx is not None
+        ):
+            latest_repro_idx: int | None = None
+            for idx in range(latest_pass_idx):
+                v = verifs[idx]
+                if isinstance(v, dict) and v.get("repro_fail") is True and v.get("exit_code") != 0:
+                    latest_repro_idx = idx
+            if latest_repro_idx is not None:
+                keep_v.add(latest_repro_idx)
+
+    keep_r: set[int] = set()
+    if is_done and revs:
+        keep_r.add(len(revs) - 1)
+        req_lenses = [str(x).strip() for x in (task.get("review_lenses") or []) if str(x).strip()]
+        if req_lenses:
+            latest_by_lens: dict[str, int] = {}
+            for idx, r in enumerate(revs):
+                if _is_valid_pass_review(r, owner):
+                    lens_val = str(r.get("lens") or "general").strip() or "general"
+                    if lens_val in req_lenses:
+                        latest_by_lens[lens_val] = idx
+            keep_r.update(latest_by_lens.values())
+
+    return keep_v, keep_r
+
+
+def _compact_closed_state(
+    data: dict[str, Any],
+    archive_dir: Path,
+    inactive_ms: set[str],
+    failures: list[str],
+) -> list[str]:
+    """Losslessly compact closed-milestone task history, killed workers, and replan_log."""
+    compacted_paths: list[str] = []
+    tasks: dict[str, Any] = data.get("tasks", {})
+    workers: dict[str, Any] = data.get("workers", {})
+
+    if inactive_ms:
+        metric_locs = _collect_project_latest_metric_locs(tasks)
+
+        prunable_workers = {
+            wname
+            for wname, w in workers.items()
+            if isinstance(w, dict)
+            and w.get("status") == "killed"
+            and (
+                w.get("milestone") in inactive_ms
+                or (is_monitor_worker(wname, w) and w.get("milestone") is None)
+            )
+        }
+        changed_prune = True
+        while changed_prune:
+            changed_prune = False
+            remaining_parents = {
+                str(w.get("parent") or "")
+                for wname, w in workers.items()
+                if wname not in prunable_workers and isinstance(w, dict)
+            }
+            keep_parents = prunable_workers & remaining_parents
+            if keep_parents:
+                prunable_workers -= keep_parents
+                changed_prune = True
+
+        task_resolved_models: dict[str, str] = {}
+        for tid, task in tasks.items():
+            if not isinstance(task, dict):
+                continue
+            resolved_model = _snapshot_task_author_model(task, workers)
+            task_resolved_models[tid] = resolved_model
+            owner = str(task.get("owner_worker") or "").strip()
+            status = str(task.get("status") or "todo")
+            if (
+                resolved_model
+                and not str(task.get("completed_model") or "").strip()
+                and (status == "done" or (status != "todo" and owner in prunable_workers))
+            ):
+                task["completed_model"] = resolved_model
+            for v in task.get("verifications", []):
+                if isinstance(v, dict) and not str(v.get("owner_model") or "").strip() and resolved_model:
+                    v["owner_model"] = resolved_model
+            for r in task.get("reviews", []):
+                if isinstance(r, dict) and not str(r.get("reviewer_model") or "").strip():
+                    rev_name = str(r.get("reviewer") or "").strip()
+                    rev_w = workers.get(rev_name) if rev_name else None
+                    if isinstance(rev_w, dict):
+                        rev_model = str(rev_w.get("model") or "").strip()
+                        if rev_model:
+                            r["reviewer_model"] = rev_model
+
+        sorted_inactive = sorted(inactive_ms)
+        fallback_mid = sorted_inactive[-1]
+        pruned_names: set[str] = set()
+        for mid in sorted_inactive:
+            safe_ms = sanitize_filename_part(mid)
+            mid_tids = sorted(
+                tid
+                for tid, t in tasks.items()
+                if isinstance(t, dict)
+                and t.get("milestone") == mid
+                and (t.get("status") == "done" or is_task_inactive(t))
+            )
+            mid_prunable = sorted(
+                wname
+                for wname in prunable_workers
+                if wname in workers
+                and (
+                    workers[wname].get("milestone") == mid
+                    or (mid == fallback_mid and workers[wname].get("milestone") is None)
+                )
+            )
+
+            trim_plan: dict[str, tuple[set[int], set[int]]] = {}
+            for tid in mid_tids:
+                t = tasks[tid]
+                keep_v, keep_r = _select_kept_indices(t, metric_locs.get(tid, set()))
+                verifs = t.get("verifications", [])
+                revs = t.get("reviews", [])
+                if len(keep_v) < len(verifs) or len(keep_r) < len(revs):
+                    trim_plan[tid] = (keep_v, keep_r)
+
+            if not trim_plan and not mid_prunable:
+                continue
+
+            archive_path = archive_dir / safe_ms / "state-archive.json"
+            if not is_strictly_within(archive_path, archive_dir):
+                continue
+
+            existing_archive: dict[str, Any] = {
+                "milestone": mid,
+                "archived_at": utc_now(),
+                "tasks": {},
+                "workers": {},
+            }
+            if archive_path.exists() and archive_path.is_file():
+                try:
+                    loaded = json.loads(archive_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing_archive = loaded
+                        existing_archive.setdefault("tasks", {})
+                        existing_archive.setdefault("workers", {})
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+            existing_archive["archived_at"] = utc_now()
+            arch_tasks: dict[str, Any] = existing_archive["tasks"]
+            arch_workers: dict[str, Any] = existing_archive["workers"]
+            for tid in mid_tids:
+                if tid not in arch_tasks:
+                    arch_tasks[tid] = copy.deepcopy(tasks[tid])
+                elif tid in trim_plan:
+                    prev_rec = arch_tasks[tid]
+                    if isinstance(prev_rec, dict):
+                        prev_v = list(prev_rec.get("verifications", []))
+                        seen_v = {json.dumps(x, sort_keys=True) for x in prev_v if isinstance(x, dict)}
+                        for v in tasks[tid].get("verifications", []):
+                            if isinstance(v, dict) and json.dumps(v, sort_keys=True) not in seen_v:
+                                prev_v.append(copy.deepcopy(v))
+                        prev_r = list(prev_rec.get("reviews", []))
+                        seen_r = {json.dumps(x, sort_keys=True) for x in prev_r if isinstance(x, dict)}
+                        for r in tasks[tid].get("reviews", []):
+                            if isinstance(r, dict) and json.dumps(r, sort_keys=True) not in seen_r:
+                                prev_r.append(copy.deepcopy(r))
+                        prev_rec["verifications"] = prev_v
+                        prev_rec["reviews"] = prev_r
+            for wname in mid_prunable:
+                arch_workers[wname] = copy.deepcopy(workers[wname])
+
+            try:
+                atomic_write_text(
+                    archive_path,
+                    json.dumps(existing_archive, indent=2, sort_keys=False) + "\n",
+                )
+            except OSError as exc:
+                failures.append(f"Failed to write state archive '{archive_path.as_posix()}': {exc}")
+                continue
+            compacted_paths.append(archive_path.as_posix())
+
+            for tid, (keep_v, keep_r) in trim_plan.items():
+                t = tasks[tid]
+                verifs = t.get("verifications", [])
+                revs = t.get("reviews", [])
+                resolved_model = task_resolved_models.get(tid) or "unknown"
+
+                total_fail_reviews = sum(
+                    1 for r in revs if isinstance(r, dict) and r.get("result") == "fail"
+                )
+                t["rejection_rounds"] = max(int(t.get("rejection_rounds", 0)), total_fail_reviews)
+
+                arch_stats = t.get("archived_stats")
+                if not isinstance(arch_stats, dict):
+                    arch_stats = {"by_owner_model": {}, "by_reviewer_model": {}}
+                by_owner: dict[str, Any] = arch_stats.setdefault("by_owner_model", {})
+                by_reviewer: dict[str, Any] = arch_stats.setdefault("by_reviewer_model", {})
+
+                for idx, v in enumerate(verifs):
+                    if idx in keep_v or not isinstance(v, dict):
+                        continue
+                    v_model = str(v.get("owner_model") or "").strip() or resolved_model
+                    bucket = by_owner.setdefault(
+                        v_model,
+                        {"verify_runs": 0, "verify_failures": 0, "scope_violations": 0},
+                    )
+                    bucket["verify_runs"] = int(bucket.get("verify_runs", 0)) + 1
+                    if v.get("exit_code") != 0:
+                        bucket["verify_failures"] = int(bucket.get("verify_failures", 0)) + 1
+                    if v.get("file_check_passed") is False:
+                        bucket["scope_violations"] = int(bucket.get("scope_violations", 0)) + 1
+
+                for idx, r in enumerate(revs):
+                    if idx in keep_r or not isinstance(r, dict):
+                        continue
+                    r_model = str(r.get("reviewer_model") or "").strip()
+                    if not r_model:
+                        rev_name = str(r.get("reviewer") or "").strip()
+                        rev_w = workers.get(rev_name) if rev_name else None
+                        if isinstance(rev_w, dict):
+                            r_model = str(rev_w.get("model") or "").strip()
+                    if not r_model:
+                        continue
+                    r_bucket = by_reviewer.setdefault(
+                        r_model,
+                        {"reviews_total": 0, "reviews_rejected": 0},
+                    )
+                    r_bucket["reviews_total"] = int(r_bucket.get("reviews_total", 0)) + 1
+                    if r.get("result") == "fail":
+                        r_bucket["reviews_rejected"] = int(r_bucket.get("reviews_rejected", 0)) + 1
+
+                all_reviewers = {
+                    str(x).strip()
+                    for x in (t.get("archived_reviewers") or [])
+                    if str(x).strip()
+                }
+                for r in revs:
+                    if isinstance(r, dict):
+                        rev_name = str(r.get("reviewer") or "").strip()
+                        if rev_name:
+                            all_reviewers.add(rev_name)
+                if all_reviewers:
+                    t["archived_reviewers"] = sorted(all_reviewers)
+
+                t["archived_stats"] = arch_stats
+                t["verifications"] = [v for idx, v in enumerate(verifs) if idx in keep_v]
+                t["reviews"] = [r for idx, r in enumerate(revs) if idx in keep_r]
+                if t.get("status") == "done":
+                    t.pop("reopened_at_verify_count", None)
+                    t.pop("reopened_at_review_count", None)
+                    kept_rev_len = len(t["reviews"])
+                    for v in t["verifications"]:
+                        if isinstance(v, dict) and isinstance(v.get("after_review_count"), int):
+                            if v["after_review_count"] > kept_rev_len:
+                                v["after_review_count"] = kept_rev_len
+
+            for wname in mid_prunable:
+                workers.pop(wname, None)
+                pruned_names.add(wname)
+
+        if pruned_names:
+            data["archived_workers"] = sorted(set(data.get("archived_workers") or []) | pruned_names)
+
+    replan_log = data.get("replan_log")
+    if isinstance(replan_log, list) and len(replan_log) > 20:
+        replan_archive = archive_dir / "replan_log.jsonl"
+        if is_strictly_within(replan_archive, archive_dir):
+            older = replan_log[:-20]
+            new_lines = "\n".join(json.dumps(entry, separators=(",", ":")) for entry in older) + "\n"
+            try:
+                existing_text = (
+                    replan_archive.read_text(encoding="utf-8")
+                    if replan_archive.exists() and replan_archive.is_file()
+                    else ""
+                )
+                if existing_text and not existing_text.endswith("\n"):
+                    existing_text += "\n"
+                atomic_write_text(replan_archive, existing_text + new_lines)
+                data["replan_log"] = replan_log[-20:]
+                compacted_paths.append(replan_archive.as_posix())
+            except OSError as exc:
+                failures.append(
+                    f"Failed to flush replan_log to '{replan_archive.as_posix()}': {exc}"
+                )
+
+    return compacted_paths
+
+
 def _plan_and_apply_gc(
     data: dict[str, Any],
     artifact_dir: Path,
     state_path: Path,
     args: argparse.Namespace,
-) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str], list[str], list[str]]:
     """Collect removable/archivable paths and optionally apply changes."""
     milestones: dict[str, Any] = data.get("milestones", {})
     tasks: dict[str, Any] = data.get("tasks", {})
@@ -197,6 +611,7 @@ def _plan_and_apply_gc(
 
     protected_abs: set[str] = set()
     protected_rel: set[str] = set()
+    closed_recorded_reviews: dict[str, str] = {}
 
     def _register_protected(raw_ref: Any) -> None:
         if not isinstance(raw_ref, str) or not raw_ref.strip():
@@ -211,18 +626,68 @@ def _plan_and_apply_gc(
             except OSError:
                 pass
 
+    def _register_closed_review(raw_ref: Any, safe_ms: str) -> None:
+        if not isinstance(raw_ref, str) or not raw_ref.strip():
+            return
+        ref_str = raw_ref.strip()
+        norm_ref = normalize_path(ref_str)
+        if norm_ref:
+            closed_recorded_reviews[norm_ref] = safe_ms
+        for cand in (Path(ref_str), artifact_dir / ref_str):
+            try:
+                resolved = cand.resolve().as_posix()
+                closed_recorded_reviews[resolved] = safe_ms
+                try:
+                    rel = normalize_path(
+                        cand.resolve().relative_to(artifact_dir.resolve()).as_posix()
+                    )
+                    if rel:
+                        closed_recorded_reviews[rel] = safe_ms
+                except (ValueError, OSError):
+                    pass
+            except OSError:
+                pass
+
     for task in tasks.values():
-        if (
-            task.get("status") != "done"
-            and not is_task_inactive(task)
-            and task.get("milestone") not in inactive_ms
-        ):
+        if not isinstance(task, dict):
+            continue
+        ms_id = str(task.get("milestone") or "")
+        if ms_id in inactive_ms:
+            safe_ms = sanitize_filename_part(ms_id)
+            for rev in task.get("reviews", []):
+                if isinstance(rev, dict):
+                    _register_closed_review(rev.get("review_file"), safe_ms)
+            for ch_key in ("challenge_reviews", "arch_challenges"):
+                for ch in task.get(ch_key, []):
+                    if isinstance(ch, dict):
+                        _register_closed_review(ch.get("review_file"), safe_ms)
+        elif not is_task_inactive(task):
             for rev in task.get("reviews", []):
                 if isinstance(rev, dict):
                     _register_protected(rev.get("review_file"))
-            for v in task.get("verifications", []):
-                if isinstance(v, dict):
-                    _register_protected(v.get("log_path"))
+            for ch_key in ("challenge_reviews", "arch_challenges"):
+                for ch in task.get(ch_key, []):
+                    if isinstance(ch, dict):
+                        _register_protected(ch.get("review_file"))
+            if task.get("status") != "done":
+                for v in task.get("verifications", []):
+                    if isinstance(v, dict):
+                        _register_protected(v.get("log_path"))
+
+    def match_closed_recorded_review(path: Path) -> str | None:
+        try:
+            resolved = path.resolve().as_posix()
+        except OSError:
+            resolved = ""
+        if resolved and resolved in closed_recorded_reviews:
+            return closed_recorded_reviews[resolved]
+        try:
+            rel = normalize_path(path.resolve().relative_to(artifact_dir.resolve()).as_posix())
+            if rel and rel in closed_recorded_reviews:
+                return closed_recorded_reviews[rel]
+        except (ValueError, OSError):
+            pass
+        return None
 
     def is_actively_referenced(path: Path) -> bool:
         try:
@@ -292,6 +757,9 @@ def _plan_and_apply_gc(
     removed_files: list[Path] = []
     removed_dirs: list[Path] = []
     seen_removed: set[str] = set()
+    archive_moves: list[tuple[Path, Path, str]] = []
+    seen_archived_src: set[str] = set()
+    doc_updates: list[tuple[Path, str, list[tuple[str, str, str]]]] = []
 
     def queue_file(path: Path, expected_parent: Path) -> None:
         if path.exists() and (path.is_file() or path.is_symlink()):
@@ -313,10 +781,24 @@ def _plan_and_apply_gc(
 
     if reviews_dir.is_dir():
         for rev_file in sorted(reviews_dir.glob("*.md"), key=lambda p: p.name):
-            owner_tid = match_owner_tid(rev_file.name)
-            if owner_tid is None or tasks[owner_tid].get("status") not in gc_task_statuses:
+            if not (rev_file.is_file() or rev_file.is_symlink()):
+                continue
+            if not is_strictly_within(rev_file, reviews_dir):
                 continue
             if is_actively_referenced(rev_file):
+                continue
+            closed_ms_safe = match_closed_recorded_review(rev_file)
+            if closed_ms_safe is not None:
+                if args.archive_closed_milestones and not rev_file.is_symlink():
+                    dest_rev = archive_dir / closed_ms_safe / "reviews" / rev_file.name
+                    if is_strictly_within(dest_rev, archive_dir):
+                        src_key = rev_file.resolve().as_posix()
+                        if src_key not in seen_archived_src:
+                            seen_archived_src.add(src_key)
+                            archive_moves.append((rev_file, dest_rev, "review"))
+                continue
+            owner_tid = match_owner_tid(rev_file.name)
+            if owner_tid is None or tasks[owner_tid].get("status") not in gc_task_statuses:
                 continue
             queue_file(rev_file, reviews_dir)
 
@@ -338,10 +820,6 @@ def _plan_and_apply_gc(
                 if key not in seen_removed:
                     seen_removed.add(key)
                     removed_dirs.append(worker_tmp)
-
-    archive_moves: list[tuple[Path, Path, str]] = []
-    seen_archived_src: set[str] = set()
-    doc_updates: list[tuple[Path, str, list[tuple[str, str, str]]]] = []
 
     if args.archive_closed_milestones:
         ordered_ms = sorted(inactive_ms, key=lambda m: (-len(m), m))
@@ -456,22 +934,28 @@ def _plan_and_apply_gc(
                         break
 
         if snapshots_dir.is_dir() and inactive_ms:
+            inactive_pre_snap_map = {
+                f"{sanitize_filename_part(tid)}-pre.json": sanitize_filename_part(
+                    str(t.get("milestone") or "")
+                )
+                for tid, t in tasks.items()
+                if isinstance(t, dict) and t.get("milestone") in inactive_ms
+            }
             for child in sorted(snapshots_dir.iterdir(), key=lambda p: p.name):
-                if not (child.is_dir() and not child.is_symlink()):
+                if child.is_symlink() or not is_strictly_within(child, snapshots_dir):
                     continue
-                if not is_strictly_within(child, snapshots_dir):
+                target_safe_ms: str | None = None
+                if child.is_dir():
+                    for safe_ms, mid in all_safe_milestones:
+                        if child.name == safe_ms or child.name.startswith(f"{safe_ms}-"):
+                            if mid in inactive_ms:
+                                target_safe_ms = safe_ms
+                            break
+                elif child.is_file() and child.name in inactive_pre_snap_map:
+                    target_safe_ms = inactive_pre_snap_map[child.name]
+                if target_safe_ms is None:
                     continue
-                matched_pair: tuple[str, str] | None = None
-                for safe_ms, mid in all_safe_milestones:
-                    if child.name == safe_ms or child.name.startswith(f"{safe_ms}-"):
-                        matched_pair = (safe_ms, mid)
-                        break
-                if matched_pair is None:
-                    continue
-                safe_ms, mid = matched_pair
-                if mid not in inactive_ms:
-                    continue
-                dest_snap = archive_dir / safe_ms / "snapshots" / child.name
+                dest_snap = archive_dir / target_safe_ms / "snapshots" / child.name
                 if not is_strictly_within(dest_snap, archive_dir):
                     continue
                 src_key = child.resolve().as_posix()
@@ -513,6 +997,7 @@ def _plan_and_apply_gc(
             )
 
     docs_compacted: list[str] = []
+    state_compacted_out: list[str] = []
     if args.dry_run:
         removed_out = [p.as_posix() for p in removed_files] + [p.as_posix() for p in removed_dirs]
         archived_out = [dst.as_posix() for _, dst, _ in archive_moves]
@@ -531,6 +1016,8 @@ def _plan_and_apply_gc(
         archived_report_count = 0
         archived_snapshot_count = 0
         archived_extra_count = 0
+        moved_reviews: dict[str, tuple[str, str]] = {}
+        art_resolved = artifact_dir.resolve()
         for fpath in removed_files:
             try:
                 fpath.unlink()
@@ -545,11 +1032,25 @@ def _plan_and_apply_gc(
                 failures.append(f"Failed to remove directory '{dpath.as_posix()}': {exc}")
         for src, dst, kind in archive_moves:
             try:
+                src_abs = src.resolve().as_posix()
+                try:
+                    src_rel = normalize_path(src.resolve().relative_to(art_resolved).as_posix())
+                except (ValueError, OSError):
+                    src_rel = ""
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if dst.exists() and dst.is_dir():
                     shutil.rmtree(dst)
                 shutil.move(str(src), str(dst))
                 archived_out.append(dst.as_posix())
+                if kind == "review":
+                    dst_abs = dst.resolve().as_posix()
+                    try:
+                        dst_rel = normalize_path(dst.resolve().relative_to(art_resolved).as_posix())
+                    except (ValueError, OSError):
+                        dst_rel = dst_abs
+                    moved_reviews[src_abs] = (dst_abs, dst_rel)
+                    if src_rel:
+                        moved_reviews[src_rel] = (dst_abs, dst_rel)
                 if kind == "log":
                     archived_log_count += 1
                 elif kind == "report":
@@ -588,10 +1089,41 @@ def _plan_and_apply_gc(
                 failures.append(f"Failed to compact '{doc_path.as_posix()}': {exc}")
 
         state_changed = False
+        if moved_reviews:
+            for task in tasks.values():
+                if not isinstance(task, dict) or task.get("milestone") not in inactive_ms:
+                    continue
+                for rec_list_key in ("reviews", "challenge_reviews", "arch_challenges"):
+                    for rec in task.get(rec_list_key, []):
+                        if not isinstance(rec, dict):
+                            continue
+                        raw_ref = rec.get("review_file")
+                        if not isinstance(raw_ref, str) or not raw_ref.strip():
+                            continue
+                        ref_str = raw_ref.strip()
+                        hit = moved_reviews.get(normalize_path(ref_str))
+                        if hit is None:
+                            for cand in (Path(ref_str), artifact_dir / ref_str):
+                                try:
+                                    hit = moved_reviews.get(cand.resolve().as_posix())
+                                except OSError:
+                                    hit = None
+                                if hit is not None:
+                                    break
+                        if hit is not None:
+                            dst_abs, dst_rel = hit
+                            rec["review_file"] = dst_abs if Path(ref_str).is_absolute() else dst_rel
+                            state_changed = True
+
+        if args.archive_closed_milestones:
+            state_compacted_out = _compact_closed_state(data, archive_dir, inactive_ms, failures)
+            if state_compacted_out:
+                state_changed = True
+
         if args.seq is not None:
             record_seq_snapshot(data, args.seq)
             state_changed = True
-        if removed_out or archived_out or docs_compacted:
+        if removed_out or archived_out or docs_compacted or state_compacted_out:
             arch_parts = [f"{archived_log_count} log(s)"]
             if archived_report_count:
                 arch_parts.append(f"{archived_report_count} report(s)")
@@ -601,6 +1133,8 @@ def _plan_and_apply_gc(
                 arch_parts.append(f"{archived_extra_count} artifact(s)")
             if docs_compacted:
                 arch_parts.append(f"{len(docs_compacted)} doc(s) compacted")
+            if state_compacted_out:
+                arch_parts.append(f"{len(state_compacted_out)} state archive(s)")
             append_replan_log(
                 data,
                 action="gc",
@@ -612,7 +1146,7 @@ def _plan_and_apply_gc(
         if state_changed:
             save_schedule(state_path, data)
 
-    return removed_out, archived_out, docs_compacted, warnings, failures
+    return removed_out, archived_out, docs_compacted, state_compacted_out, warnings, failures
 
 
 def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
@@ -649,9 +1183,15 @@ def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
             return 1
         default_ssh_host = str(data.get("ssh_host") or "").strip() or None
         default_repo_dir = str(data.get("repo_dir") or "").strip() or None
-        removed_out, archived_out, docs_compacted, warnings, failures = _plan_and_apply_gc(
-            data, artifact_dir, state_path, args
-        )
+        vcs_mode = str(data.get("vcs") or "git").strip().lower()
+        (
+            removed_out,
+            archived_out,
+            docs_compacted,
+            state_compacted_out,
+            warnings,
+            failures,
+        ) = _plan_and_apply_gc(data, artifact_dir, state_path, args)
 
     raw_ssh_arg = getattr(args, "ssh_host", None)
     eff_ssh_host = (
@@ -666,7 +1206,7 @@ def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
     )
 
     linked_worktrees: list[str] = []
-    if eff_repo_dir:
+    if eff_repo_dir and vcs_mode == "git":
         if not args.dry_run:
             if eff_ssh_host:
                 if shutil.which("ssh") is not None:
@@ -697,6 +1237,7 @@ def cmd_gc(args: argparse.Namespace, state_path: Path) -> int:
         "removed": removed_out,
         "archived": archived_out,
         "docs_compacted": docs_compacted,
+        "state_compacted": state_compacted_out,
         "warnings": warnings,
         "linked_worktrees": linked_worktrees,
         "errors": failures,
@@ -738,8 +1279,9 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
     if cat_arg:
         load_local_catalog_models(Path(cat_arg), strict=True)
 
-    head_sha = _read_git_head(eff_repo, ssh_host=eff_ssh) if eff_repo else None
-    worktrees = list_linked_worktrees(eff_repo, ssh_host=eff_ssh) if eff_repo else []
+    vcs_mode = str(data.get("vcs") or "git").strip().lower()
+    head_sha = _read_git_head(eff_repo, ssh_host=eff_ssh) if (eff_repo and vcs_mode == "git") else None
+    worktrees = list_linked_worktrees(eff_repo, ssh_host=eff_ssh) if (eff_repo and vcs_mode == "git") else []
 
     milestones: dict[str, Any] = data.get("milestones", {})
     tasks: dict[str, Any] = data.get("tasks", {})

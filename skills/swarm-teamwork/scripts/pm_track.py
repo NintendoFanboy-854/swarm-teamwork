@@ -29,6 +29,7 @@ from pm_track_lib import (  # noqa: E402
     MODEL_STAT_KEYS,
     RESERVED_WORKER_NAMES,
     SCHEMA_VERSION,
+    SNAPSHOT_SKIP_DIRS,
     UPGRADEABLE_VARIANT_EVIDENCE,
     VALID_DIMENSION_TIERS,
     VALID_INTEGRITY_MODES,
@@ -41,12 +42,14 @@ from pm_track_lib import (  # noqa: E402
     VALID_SOURCE_TIERS,
     VALID_TASK_KINDS,
     VALID_TASK_STATUSES,
+    VALID_VCS_MODES,
     VALID_WORKSPACES,
     WORKER_NAME_RE,
     analyze_code_structure,
     append_replan_log,
     atomic_write_text,
     build_worker_tree_lines,
+    capture_repo_snapshot,
     check_artifact_dir_schema,
     check_catalog_schema,
     check_schedule_schema,
@@ -88,6 +91,7 @@ from pm_track_lib import (  # noqa: E402
     cmd_validate,
     cmd_vendor_cooldown,
     cmd_verify_hooks,
+    cmd_view,
     compute_dag_ancestors,
     compute_dag_blocking,
     compute_file_sha256,
@@ -96,6 +100,7 @@ from pm_track_lib import (  # noqa: E402
     compute_worker_reuse_facts,
     detect_cycles_kahn,
     detect_vacuous_probe_output,
+    diff_task_snapshot,
     emit_jit_hints,
     empty_model_stat_entry,
     escape_md_cell,
@@ -103,10 +108,12 @@ from pm_track_lib import (  # noqa: E402
     evaluate_metrics,
     extract_url_host,
     file_lock,
+    find_frozen_violations,
     find_worker_reuse_warnings,
     format_md_code,
     get_anchor_mirror_path,
     get_guards_path,
+    get_task_snapshot_path,
     host_matches_blocked,
     infer_model_vendor,
     is_cooldown_active,
@@ -134,6 +141,7 @@ from pm_track_lib import (  # noqa: E402
     run_git_cmd,
     sanitize_filename_part,
     save_schedule,
+    save_task_pre_snapshot,
     scopes_overlap,
     sync_runtime_guards,
     utc_now,
@@ -196,6 +204,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional comma-separated external source domains blocked for this project.",
     )
+    p_init.add_argument(
+        "--vcs",
+        choices=VALID_VCS_MODES,
+        default="git",
+        help="Version control mode for file-scope checks (git, snapshot, or none; default: git).",
+    )
+    p_init.add_argument(
+        "--frozen-paths",
+        default="",
+        help="Optional comma-separated repo-relative paths or globs frozen against modification.",
+    )
+    p_init.add_argument(
+        "--denied-paths",
+        default="",
+        help="Optional comma-separated paths denied for worker access and snapshot walks.",
+    )
     p_init.set_defaults(handler=cmd_init)
 
     p_lock = sub.add_parser(
@@ -210,7 +234,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Refresh REQUEST.md SHA-256 while keeping the exact locked core goal.",
     )
-    p_lock.add_argument("--reason", default=None, help="Reason for lock or hash refresh.")
+    p_lock.add_argument(
+        "--amend-goal",
+        action="store_true",
+        help="Amend a locked core goal with an audited goal_history record and refreshed REQUEST.md hash.",
+    )
+    p_lock.add_argument(
+        "--refresh-baseline",
+        action="store_true",
+        help="When used with --amend-goal, refresh baseline_must from current active must requirements.",
+    )
+    p_lock.add_argument("--reason", default=None, help="Reason for lock, amendment, or hash refresh.")
     p_lock.set_defaults(handler=cmd_lock_request)
 
     p_areq = sub.add_parser("add-req", parents=[file_parent], help="Register a structured requirement.")
@@ -312,6 +346,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Require explicit confirm-intent before closing or starting later milestones.",
     )
+    p_ms.add_argument(
+        "--confirm-before-activate",
+        action="store_true",
+        help="Require explicit confirm-intent before activating this milestone.",
+    )
     p_ms.set_defaults(handler=cmd_add_milestone)
 
     p_ams = sub.add_parser("activate-milestone", parents=[file_parent], help="Activate an open milestone or reopen an inactive one.")
@@ -374,6 +413,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Require a fresh passing adversarial verification run before task completion.",
     )
+    p_task.add_argument(
+        "--review-lenses",
+        default="",
+        help="Optional comma-separated required independent review lenses for this task.",
+    )
+    p_task.add_argument(
+        "--required-metrics",
+        default="",
+        help="Optional comma-separated metric names required on passing verification for this task.",
+    )
     p_task.set_defaults(handler=cmd_add_task)
 
     p_utask = sub.add_parser("update-task", parents=[file_parent], help="Update fields of an active non-done task.")
@@ -405,6 +454,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Require a fresh passing adversarial verification run before task completion.",
+    )
+    p_utask.add_argument(
+        "--review-lenses",
+        default=None,
+        help="Comma-separated required independent review lenses (replaces existing list).",
+    )
+    p_utask.add_argument(
+        "--required-metrics",
+        default=None,
+        help="Comma-separated required metric names (replaces existing list).",
     )
     p_utask.add_argument("--reason", default="plan update", help="Reason for the update (default: plan update).")
     p_utask.set_defaults(handler=cmd_update_task)
@@ -459,6 +518,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--cascade",
         action="store_true",
         help="When reopening a done task, also reset transitive done downstream tasks to todo.",
+    )
+    p_status.add_argument(
+        "--refresh-snapshot",
+        action="store_true",
+        help="Recapture pre-task snapshot manifest when transitioning to in_progress in snapshot mode.",
     )
     p_status.set_defaults(handler=cmd_set_task_status)
 
@@ -523,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--result", choices=("pass", "fail"), required=True, help="Review result.")
     p_rev.add_argument("--review-file", default=None, help="Optional path to review report.")
     p_rev.add_argument("--round", type=int, default=None, help="Optional review round number.")
+    p_rev.add_argument("--lens", default="general", help="Review lens label (default: general).")
     p_rev.set_defaults(handler=cmd_record_review)
 
     p_chal = sub.add_parser(
@@ -552,6 +617,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_comp.add_argument("--review-file", default=None, help="Optional path to review report.")
     p_comp.add_argument("--round", type=int, default=None, help="Optional review round number.")
+    p_comp.add_argument("--lens", default="general", help="Review lens label (default: general).")
     p_comp.add_argument("--commit", default=None, help="Optional git commit SHA.")
     p_comp.add_argument(
         "--kill-worker",
@@ -623,6 +689,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--isolated-review", action="store_true", help="Register worker as an isolated review session.")
     p_worker.add_argument("--allow-read", default="", help="Comma-separated paths readable by an isolated review worker.")
     p_worker.add_argument("--allow-write", default="", help="Comma-separated paths writable by an isolated review worker.")
+    p_worker.add_argument("--deny-read", default="", help="Comma-separated paths denied for worker read access.")
     p_worker.add_argument(
         "--artifact-dir",
         default=None,
@@ -710,8 +777,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Register or clear a quantitative metric baseline in schedule.json.",
     )
     p_met.add_argument("--name", required=True, help="Metric name.")
-    p_met.add_argument("--op", choices=VALID_METRIC_OPS, default=None, help="Comparison operator (min or max).")
-    p_met.add_argument("--target", type=float, default=None, help="Numeric baseline target value.")
+    p_met.add_argument("--op", choices=VALID_METRIC_OPS, required=False, default=None, help="Comparison operator (min or max).")
+    p_met.add_argument("--target", type=float, required=False, default=None, help="Numeric baseline target value.")
+    p_met.add_argument("--min-target", type=float, default=None, help="Lower bound for a range or minimum metric baseline.")
+    p_met.add_argument("--max-target", type=float, default=None, help="Upper bound for a range or maximum metric baseline.")
     p_met.add_argument("--unit", default="", help="Optional display unit label.")
     p_met.add_argument("--clear", action="store_true", help="Remove this metric baseline.")
     p_met.set_defaults(handler=cmd_set_metric)
@@ -817,6 +886,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_sm.add_argument("--api-url", default=None, help="Optional OpenRouter models API URL override.")
     p_sm.add_argument("--litellm-url", default=None, help="Optional LiteLLM pricing JSON URL override.")
     p_sm.set_defaults(handler=cmd_sync_models)
+
+    p_view = sub.add_parser(
+        "view",
+        parents=[file_parent],
+        help="Show a compact read-only view of active milestones, one milestone, or one task.",
+    )
+    p_view.add_argument(
+        "--active",
+        action="store_true",
+        help="Show all open (non-closed, non-dropped) milestones (default when no filter is passed).",
+    )
+    p_view.add_argument("--milestone", default=None, help="Inspect a single milestone by ID.")
+    p_view.add_argument("--task", default=None, help="Inspect a single task by ID.")
+    p_view.add_argument("--json", action="store_true", help="Print structured JSON output.")
+    p_view.set_defaults(handler=cmd_view)
 
     return parser
 

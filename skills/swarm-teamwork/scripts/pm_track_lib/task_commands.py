@@ -12,17 +12,19 @@ from .requirements import (
     default_request_anchor, find_req_and_source_warnings, find_unconfirmed_user_check_milestones,
     parse_blocked_domains, validate_req_and_source_links,
 )
+from .snapshot_vcs import get_task_snapshot_path, save_task_pre_snapshot
 from .storage import (
     CLOSED_MILESTONE_STATUSES, DROPPED_MILESTONE_STATUSES, INACTIVE_TASK_STATUSES, SCHEMA_VERSION,
-    VALID_METRIC_OPS, VALID_TASK_KINDS, append_replan_log, atomic_write_text, emit_jit_hints,
+    VALID_METRIC_OPS, VALID_TASK_KINDS, VALID_VCS_MODES, append_replan_log, atomic_write_text, emit_jit_hints,
     err_exit as _err, file_lock, get_progress_renderer, is_milestone_closed, is_milestone_dropped, is_safe_repo_relpath,
     is_task_inactive, load_local_catalog_models, load_schedule, normalize_path, parse_csv_list,
     path_matches_scope, record_seq_snapshot, save_schedule, scopes_overlap, sync_runtime_guards,
     utc_now,
 )
 from .validation import (
-    check_task_done_requirements, compute_dag_ancestors, detect_cycles_kahn,
-    find_competitive_inherit_warnings, find_low_quota_warnings, find_worker_reuse_warnings,
+    check_author_reuse_transition, check_task_done_requirements, compute_dag_ancestors,
+    detect_cycles_kahn, find_competitive_inherit_warnings, find_low_quota_warnings,
+    find_reviewer_other_tasks, find_worker_reuse_warnings, is_monitor_worker,
     same_competitive_group, validate_schedule,
 )
 
@@ -98,6 +100,24 @@ def _downstream_task_ids(tasks: dict[str, Any], root_id: str) -> set[str]:
 def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
     if args.wip_author < 0 or args.wip_review < 0:
         return _err("--wip-author and --wip-review must be non-negative (0 disables).")
+    vcs = str(getattr(args, "vcs", "git") or "git").strip().lower()
+    if vcs not in VALID_VCS_MODES:
+        return _err(f"Invalid --vcs '{vcs}'. Expected one of: {', '.join(VALID_VCS_MODES)}.")
+    raw_frozen = getattr(args, "frozen_paths", None)
+    unsafe_frozen = _find_unsafe_file_paths(raw_frozen)
+    if unsafe_frozen:
+        return _err(
+            f"Unsafe path(s) in --frozen-paths: {', '.join(unsafe_frozen)}. "
+            "Paths must be relative inside the repository without '..' or drive prefixes."
+        )
+    frozen_paths = parse_csv_list(raw_frozen, normalize_paths=True)
+    for fp in frozen_paths:
+        if not is_safe_repo_relpath(fp):
+            return _err(
+                f"Unsafe path in --frozen-paths: '{fp}'. "
+                "Paths must be relative inside the repository without '..' or drive prefixes."
+            )
+    denied_paths = parse_csv_list(getattr(args, "denied_paths", ""), normalize_paths=False)
     ssh_host = str(getattr(args, "ssh_host", None) or "").strip() or None
     repo_dir = str(getattr(args, "repo_dir", None) or "").strip() or None
 
@@ -111,7 +131,9 @@ def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
     data: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION, "project": args.project,
         "depth": args.depth, "wip_limits": {"author": args.wip_author, "review": args.wip_review},
-        "integrity_mode": args.integrity_mode, "last_milestone_seq": 0,
+        "integrity_mode": args.integrity_mode, "vcs": vcs,
+        "frozen_paths": frozen_paths, "denied_paths": denied_paths,
+        "last_milestone_seq": 0,
         "milestones": {}, "tasks": {}, "workers": {}, "issues": {}, "metrics": {},
         "completion_history": [], "replan_log": [], "vendor_cooldowns": {},
         "request_anchor": default_request_anchor(), "requirements": {},
@@ -125,11 +147,19 @@ def cmd_init(args: argparse.Namespace, state_path: Path) -> int:
         data["code_rules"] = code_rules
     with file_lock(state_path):
         save_schedule(state_path, data)
+        if repo_dir or frozen_paths or denied_paths:
+            sync_runtime_guards(state_path, data)
     print(f"Initialized schedule at {state_path} for project '{args.project}'.")
     return 0
 
 
 def cmd_add_milestone(args: argparse.Namespace, state_path: Path) -> int:
+    confirm_before_activate = bool(getattr(args, "confirm_before_activate", False))
+    if confirm_before_activate and (bool(getattr(args, "active", False)) or args.status == "active"):
+        return _err(
+            "Cannot pass both --active and --confirm-before-activate on add-milestone; "
+            "confirm intent before activating."
+        )
     with file_lock(state_path):
         data = load_schedule(state_path)
         milestones = data.setdefault("milestones", {})
@@ -140,10 +170,14 @@ def cmd_add_milestone(args: argparse.Namespace, state_path: Path) -> int:
             True if status == "active"
             else (bool(args.active) if status not in CLOSED_MILESTONE_STATUSES and status not in DROPPED_MILESTONE_STATUSES else False)
         )
-        milestones[args.id] = {
+        ms_entry: dict[str, Any] = {
             "id": args.id, "title": args.title, "active": active_flag, "status": status,
             "needs_user_check": bool(getattr(args, "user_check", False)), "intent_confirmed": False,
         }
+        if confirm_before_activate:
+            ms_entry["confirm_before_activate"] = True
+            ms_entry["intent_confirmed"] = False
+        milestones[args.id] = ms_entry
         save_schedule(state_path, data)
     print(f"Added milestone '{args.id}' ({status}).")
     return 0
@@ -180,10 +214,22 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
             if t.get("milestone") == args.id and t.get("status") != "done" and not is_task_inactive(t)
         )
         blockers.extend(f"active worker '{wname}'" for wname in _find_milestone_active_workers(data, args.id))
+        active_monitors = sorted(
+            wname
+            for wname, w in data.get("workers", {}).items()
+            if isinstance(w, dict)
+            and w.get("status") == "active"
+            and is_monitor_worker(wname, w)
+            and (w.get("milestone") is None or w.get("milestone") == args.id)
+        )
+        for mname in active_monitors:
+            if f"active worker '{mname}'" not in blockers:
+                blockers.append(f"active monitor worker '{mname}' (kill and re-spawn per wave)")
 
         if blockers and not args.force:
             return _err(f"Cannot close milestone '{args.id}': {', '.join(blockers)}. Resolve them first or pass --force.")
         milestones[args.id]["active"], milestones[args.id]["status"] = False, "closed"
+        milestones[args.id]["closed_at"] = utc_now()
         if args.seq is not None:
             record_seq_snapshot(data, args.seq)
         elif int(data.get("last_milestone_seq", 0)) == 0:
@@ -218,6 +264,11 @@ def cmd_activate_milestone(args: argparse.Namespace, state_path: Path) -> int:
                 return _err(f"Milestone '{args.id}' is already open (status '{ms.get('status')}').")
         elif is_inactive:
             return _err(f"Cannot activate milestone '{args.id}' because its status is '{ms.get('status')}'.")
+        if ms.get("confirm_before_activate") is True and not ms.get("intent_confirmed"):
+            return _err(
+                f"Cannot activate milestone '{args.id}' before user confirmation. "
+                f"Run 'confirm-intent --milestone {args.id} --note <text>' first."
+            )
 
         now = utc_now()
         old_status = str(ms.get("status") or "")
@@ -320,6 +371,8 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
     deps = parse_csv_list(args.deps, normalize_paths=False)
     reqs = parse_csv_list(getattr(args, "reqs", ""), normalize_paths=False)
     sources = parse_csv_list(getattr(args, "sources", ""), normalize_paths=False)
+    review_lenses = parse_csv_list(getattr(args, "review_lenses", ""), normalize_paths=False)
+    required_metrics = parse_csv_list(getattr(args, "required_metrics", ""), normalize_paths=False)
 
     with file_lock(state_path):
         data = load_schedule(state_path)
@@ -349,6 +402,7 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
             "id": args.id, "milestone": args.milestone, "title": args.title,
             "owner_worker": args.owner_worker, "files": files, "deps": deps,
             "reqs": reqs, "sources": sources,
+            "review_lenses": review_lenses, "required_metrics": required_metrics,
             "kind": kind, "competitive_group": comp_group,
             "status": "todo",
             "needs_arch_challenge": False,
@@ -431,6 +485,11 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                     f"Cannot start task '{args.id}' while sample milestone(s) {', '.join(unconfirmed)} "
                     f"await user check. Finish the sample milestone and run 'confirm-intent --milestone {unconfirmed[0]} --note <text>' first."
                 )
+
+        if new_status in ("in_progress", "in_review", "done"):
+            reuse_err = check_author_reuse_transition(data, task, target_status=new_status)
+            if reuse_err is not None:
+                return _err(reuse_err)
 
         if new_status in ("in_progress", "in_review"):
             for dep_id in task.get("deps", []):
@@ -527,6 +586,19 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                         incoming_in_progress=active_count + 1,
                     )
                 )
+
+        if (
+            new_status == "in_progress"
+            and str(data.get("vcs") or "git").strip().lower() == "snapshot"
+            and str(data.get("repo_dir") or "").strip()
+        ):
+            snap_path = get_task_snapshot_path(state_path, args.id)
+            refresh_snap = bool(getattr(args, "refresh_snapshot", False))
+            if not snap_path.is_file() or refresh_snap or current_status in ("todo", "done"):
+                try:
+                    save_task_pre_snapshot(state_path, data, args.id)
+                except OSError as exc:
+                    return _err(f"Failed to capture pre-task snapshot for '{args.id}': {exc}")
 
         now = utc_now()
         task["status"] = new_status
@@ -628,6 +700,10 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         raw_reqs, raw_srcs = getattr(args, "reqs", None), getattr(args, "sources", None)
         new_reqs = parse_csv_list(raw_reqs, normalize_paths=False) if raw_reqs is not None else list(task.get("reqs", []))
         new_srcs = parse_csv_list(raw_srcs, normalize_paths=False) if raw_srcs is not None else list(task.get("sources", []))
+        raw_lenses = getattr(args, "review_lenses", None)
+        raw_req_metrics = getattr(args, "required_metrics", None)
+        new_lenses = parse_csv_list(raw_lenses, normalize_paths=False) if raw_lenses is not None else list(task.get("review_lenses", []))
+        new_req_metrics = parse_csv_list(raw_req_metrics, normalize_paths=False) if raw_req_metrics is not None else list(task.get("required_metrics", []))
         if raw_reqs is not None or raw_srcs is not None:
             link_err = validate_req_and_source_links(data, new_reqs if raw_reqs is not None else [], new_srcs if raw_srcs is not None else [])
             if link_err is not None:
@@ -719,6 +795,14 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         if raw_srcs is not None and new_srcs != task.get("sources", []):
             changes.append(f"sources: {task.get('sources', [])} -> {new_srcs}")
             task["sources"] = new_srcs
+        if raw_lenses is not None:
+            if new_lenses != task.get("review_lenses", []):
+                changes.append(f"review_lenses: {task.get('review_lenses', [])} -> {new_lenses}")
+            task["review_lenses"] = new_lenses
+        if raw_req_metrics is not None:
+            if new_req_metrics != task.get("required_metrics", []):
+                changes.append(f"required_metrics: {task.get('required_metrics', [])} -> {new_req_metrics}")
+            task["required_metrics"] = new_req_metrics
 
         task["updated_at"] = utc_now()
         detail = "; ".join(changes) if changes else "no field changes"
@@ -875,12 +959,19 @@ def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
             return _err(
                 f"Challenger '{challenger}' cannot be the owner_worker of task '{task_id}'."
             )
+        other_tids = find_reviewer_other_tasks(data, challenger, task_id)
+        if other_tids:
+            return _err(
+                f"Challenger '{challenger}' was already used on other task(s) ({', '.join(other_tids)}). "
+                "Spawn a fresh challenger."
+            )
 
         now = utc_now()
         challenger_model = str(worker.get("model") or "").strip() or None
         record = {
             "challenger": challenger,
             "challenger_model": challenger_model,
+            "challenged_owner": owner_name,
             "decision": decision,
             "reason": reason,
             "review_file": normalize_path(review_file) if review_file else None,
@@ -994,11 +1085,31 @@ def cmd_set_metric(args: argparse.Namespace, state_path: Path) -> int:
     if not name:
         return _err("--name must be non-empty.")
     clear_flag = bool(getattr(args, "clear", False))
+    op = getattr(args, "op", None)
+    target = getattr(args, "target", None)
+    min_target = getattr(args, "min_target", None)
+    max_target = getattr(args, "max_target", None)
+    has_bounds = (min_target is not None) or (max_target is not None)
+    has_legacy = (op is not None) or (target is not None)
     if not clear_flag:
-        if getattr(args, "op", None) not in VALID_METRIC_OPS:
-            return _err("--op (min or max) is required unless --clear is specified.")
-        if getattr(args, "target", None) is None:
-            return _err("--target is required unless --clear is specified.")
+        if has_bounds and has_legacy:
+            return _err(
+                "Cannot combine --min-target/--max-target with --op/--target. "
+                "Pass either --op with --target, or --min-target and/or --max-target."
+            )
+        if has_bounds:
+            if min_target is not None and max_target is not None and float(min_target) > float(max_target):
+                return _err(
+                    f"--min-target ({float(min_target):g}) cannot exceed --max-target ({float(max_target):g})."
+                )
+        else:
+            if op not in VALID_METRIC_OPS:
+                return _err(
+                    "--op (min or max) with --target, or --min-target/--max-target, "
+                    "is required unless --clear is specified."
+                )
+            if target is None:
+                return _err("--target is required with --op unless --clear is specified.")
     with file_lock(state_path):
         data = load_schedule(state_path)
         metrics = data.setdefault("metrics", {})
@@ -1010,12 +1121,37 @@ def cmd_set_metric(args: argparse.Namespace, state_path: Path) -> int:
             print(f"Cleared metric baseline '{name}'.")
             return 0
         unit = str(getattr(args, "unit", "") or "").strip()
-        target_val = float(args.target)
-        metrics[name] = {
-            "name": name, "op": args.op, "target": target_val, "unit": unit, "updated_at": utc_now(),
-        }
-        sym = ">=" if args.op == "min" else "<="
-        detail = f"{sym} {target_val:g}" + (f" {unit}" if unit else "")
+        now = utc_now()
+        suffix = f" {unit}" if unit else ""
+        if min_target is not None and max_target is not None:
+            min_val = float(min_target)
+            max_val = float(max_target)
+            metrics[name] = {
+                "name": name, "op": "range", "min_target": min_val, "max_target": max_val,
+                "target": min_val, "unit": unit, "updated_at": now,
+            }
+            detail = f"[{min_val:g}, {max_val:g}]{suffix}"
+        elif min_target is not None:
+            min_val = float(min_target)
+            metrics[name] = {
+                "name": name, "op": "min", "target": min_val, "min_target": min_val,
+                "unit": unit, "updated_at": now,
+            }
+            detail = f">= {min_val:g}{suffix}"
+        elif max_target is not None:
+            max_val = float(max_target)
+            metrics[name] = {
+                "name": name, "op": "max", "target": max_val, "max_target": max_val,
+                "unit": unit, "updated_at": now,
+            }
+            detail = f"<= {max_val:g}{suffix}"
+        else:
+            target_val = float(target)
+            metrics[name] = {
+                "name": name, "op": op, "target": target_val, "unit": unit, "updated_at": now,
+            }
+            sym = ">=" if op == "min" else "<="
+            detail = f"{sym} {target_val:g}{suffix}"
         append_replan_log(data, "set-metric", name, detail, "metric baseline update")
         save_schedule(state_path, data)
     print(f"Set metric baseline '{name}': {detail}.")

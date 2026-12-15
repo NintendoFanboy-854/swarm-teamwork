@@ -103,8 +103,19 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
         verifications = task.get("verifications", [])
         reviews = task.get("reviews", [])
         recorded_rej = int(task.get("rejection_rounds", 0))
+        arch_stats = (
+            task.get("archived_stats")
+            if isinstance(task.get("archived_stats"), dict)
+            else None
+        )
 
-        if is_task_inactive(task) and not verifications and not reviews and recorded_rej == 0:
+        if (
+            is_task_inactive(task)
+            and not verifications
+            and not reviews
+            and not arch_stats
+            and recorded_rej == 0
+        ):
             continue
 
         owner = str(task.get("owner_worker", "")).strip()
@@ -186,6 +197,27 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
             r_entry["reviews_total"] += 1
             if r.get("result") == "fail":
                 r_entry["reviews_rejected"] += 1
+
+        if arch_stats:
+            by_owner = arch_stats.get("by_owner_model")
+            if isinstance(by_owner, dict):
+                for m_id, bucket in by_owner.items():
+                    m_clean = str(m_id or "").strip()
+                    if not m_clean or not isinstance(bucket, dict):
+                        continue
+                    m_entry = stats.setdefault(m_clean, _empty_extended_stat_entry())
+                    m_entry["verify_runs"] += int(bucket.get("verify_runs", 0))
+                    m_entry["verify_failures"] += int(bucket.get("verify_failures", 0))
+                    m_entry["scope_violations"] += int(bucket.get("scope_violations", 0))
+            by_reviewer = arch_stats.get("by_reviewer_model")
+            if isinstance(by_reviewer, dict):
+                for m_id, bucket in by_reviewer.items():
+                    m_clean = str(m_id or "").strip()
+                    if not m_clean or not isinstance(bucket, dict):
+                        continue
+                    r_entry = stats.setdefault(m_clean, _empty_extended_stat_entry())
+                    r_entry["reviews_total"] += int(bucket.get("reviews_total", 0))
+                    r_entry["reviews_rejected"] += int(bucket.get("reviews_rejected", 0))
 
     return {k: stats[k] for k in sorted(stats)}, unassigned_todo_tasks
 
@@ -379,7 +411,7 @@ def _fetch_json_url(url: str, timeout: float) -> Any | None:
     """Fetch JSON document over HTTP/HTTPS or file URL using stdlib urllib."""
     try:
         req = urllib.request.Request(
-            url, headers={"User-Agent": "swarm-teamwork/0.8.4", "Accept": "application/json"}
+            url, headers={"User-Agent": "swarm-teamwork/0.9.0", "Accept": "application/json"}
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")

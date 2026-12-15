@@ -1,11 +1,11 @@
-# 实现者指南 (v0.8.4)
+# 实现者指南 (v0.9.0)
 
 供 `implementer`、`fixer` 或 `test-author` 阅读。请严格保持在你的任务范围及明确的读写边界内。
 
 ## 1. 读取白名单、所有权与证据
 
 - **读取白名单**：仅读取你的任务简报（`<artifact_dir>/briefs/<task-id>.md`，或 `<artifact_dir>/briefs/<worker-name>.md`，`fixer` 则读取 `<artifact_dir>/briefs/<task-id>-fixer.md`）、当前活跃任务的本轮评审（`<artifact_dir>/reviews/<task-id>-r<round>.md`）、`CODEBASE_MAP.md`、`CONTRACTS.md`（或 `contracts/<area>.md`）、仓库文件，以及附加时的 [technical-writing-guide.md](./technical-writing-guide.md)。切勿读取 `DECISIONS.md`、其他任务或此前波次的评审，或 `archive/`。
-- **所有权**：仅编辑与你任务简报中 `files` 匹配的仓库路径以及 `<artifact_dir>/{patches,logs,tmp/<your-worker-name>}/`。切勿编辑契约、共享跟踪文件或 `files` 之外的文件。切勿派生工作代理或运行修改跟踪状态的命令。
+- **所有权**：仅编辑与你任务简报中 `files` 匹配的仓库路径以及 `<artifact_dir>/{patches,logs,tmp/<your-worker-name>}/`。切勿编辑契约、共享跟踪文件、`files` 之外的文件或项目的 `--frozen-paths`/`--denied-paths`（在 `--vcs snapshot` 模式下，文件范围通过目录快照而非 Git 补丁核验）。切勿派生工作代理或运行修改跟踪状态的命令。
 - **完整性与立场**：`implementer`/`fixer` 切勿编辑 `files` 之外的验收测试；`test-author` 仅编辑指定的测试路径。遵循任务简报中的完整性模式，严禁伪造输出或弱化断言：`development`（允许在隔离的单元测试中使用单元固件/模拟对象，但绝不用于真实集成/验证证明）、`demo`（使用真实组件的端到端可运行流程，零模拟核心行为）、`benchmark`（在目标输入上实测的真实工作负载，附带精确命令和原始指标，零合成/桩数据）。遵循优先级顺序：(1) 事实、经工具验证的证据和逻辑有效性优先于 (2) 任务简报要求和 (3) 文件/角色隔离及平实同行风格。使用工具、官方文档、RFC、上游源码/测试、已发表论文或探针验证论断和社区提示；切勿将经验权衡视为纯粹的先验逻辑。面对有效的评审证据时利落更新，或当批评基于错误前提时，携带复现日志冷静坚持立场。直白陈述阻塞项，不使用恭维语或感叹号，使程度词与观察到的证据相匹配，引用命令、退出码和日志路径，在未获验证时写明 `"cannot be confirmed"` 并说明缺失的证据。每当为外部文档、报告、图表或表格附加了 [technical-writing-guide.md](./technical-writing-guide.md) 时，均须遵循该指南。
 
 ## 2. 减法编码纪律

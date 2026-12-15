@@ -9,6 +9,7 @@ from typing import Any
 
 from .storage import (
     EPSILON,
+    VALID_VCS_MODES,
     compute_file_sha256,
     extract_url_host,
     get_anchor_mirror_path,
@@ -233,16 +234,186 @@ def compute_worker_reuse_facts(
     return facts
 
 
+def is_monitor_worker(wname: str, worker: dict[str, Any] | None = None) -> bool:
+    """Return True if a worker name or role identifies a monitor worker."""
+    name_low = str(wname or "").strip().lower()
+    role_low = str(worker.get("role") or "").strip().lower() if isinstance(worker, dict) else ""
+    return name_low == "monitor" or name_low.startswith("monitor-") or "monitor" in role_low
+
+
+def _collect_task_reviewers(task: dict[str, Any]) -> set[str]:
+    """Collect all reviewer and challenger worker names recorded on a task."""
+    names: set[str] = set()
+    for r in task.get("reviews") or []:
+        if isinstance(r, dict):
+            val = str(r.get("reviewer") or "").strip()
+            if val:
+                names.add(val)
+    for raw in task.get("archived_reviewers") or []:
+        val = str(raw).strip()
+        if val:
+            names.add(val)
+    for cr in task.get("challenge_reviews") or []:
+        if isinstance(cr, dict):
+            val = str(cr.get("challenger") or "").strip()
+            if val:
+                names.add(val)
+    return names
+
+
+def find_reviewer_other_tasks(data: dict[str, Any], reviewer: str, current_tid: str) -> list[str]:
+    """Return sorted task IDs other than current_tid where reviewer or challenger participated."""
+    clean_rev = str(reviewer or "").strip()
+    if not clean_rev:
+        return []
+    matched: list[str] = []
+    for tid, t in sorted((data.get("tasks") or {}).items()):
+        if tid == current_tid or not isinstance(t, dict):
+            continue
+        if clean_rev in _collect_task_reviewers(t):
+            matched.append(tid)
+    return matched
+
+
+def find_reviewer_other_lenses_on_task(
+    task: dict[str, Any], reviewer: str, lens: str
+) -> list[str]:
+    """Return sorted unique lenses on task already reviewed by reviewer other than lens."""
+    clean_rev = str(reviewer or "").strip()
+    if not clean_rev:
+        return []
+    clean_lens = str(lens or "general").strip() or "general"
+    other_lenses: set[str] = set()
+    for r in task.get("reviews") or []:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("reviewer") or "").strip() != clean_rev:
+            continue
+        r_lens = str(r.get("lens") or "general").strip() or "general"
+        if r_lens != clean_lens:
+            other_lenses.add(r_lens)
+    return sorted(other_lenses)
+
+
+def find_challenged_owners(task: dict[str, Any]) -> set[str]:
+    """Return owner worker names that were active when a challenge was resolved on task."""
+    return {
+        str(cr.get("challenged_owner") or "").strip()
+        for cr in (task.get("challenge_reviews") or [])
+        if isinstance(cr, dict)
+    } - {""}
+
+
+def _tasks_share_file_scope(task_a: dict[str, Any], task_b: dict[str, Any]) -> bool:
+    """Return True if two tasks have any overlapping normalized file scope."""
+    files_a = [
+        norm for f in (task_a.get("files") or []) if str(f).strip() and (norm := normalize_path(str(f)))
+    ]
+    files_b = [
+        norm for f in (task_b.get("files") or []) if str(f).strip() and (norm := normalize_path(str(f)))
+    ]
+    return any(scopes_overlap(f1, f2) for f1 in files_a for f2 in files_b)
+
+
+def check_author_reuse_transition(
+    data: dict[str, Any], task: dict[str, Any], *, target_status: str
+) -> str | None:
+    """Enforce deterministic author-reuse boundaries before a task status transition."""
+    tid = str(task.get("id") or "")
+    owner = str(task.get("owner_worker") or "").strip()
+    ms_id = str(task.get("milestone") or "").strip()
+    if not owner:
+        return None
+    if owner in find_challenged_owners(task):
+        return (
+            f"Task '{tid}' resolved an architecture challenge while owned by '{owner}'. "
+            f"Assign a fresh fixer via 'update-task --id {tid} --owner-worker <new-worker>' before resuming."
+        )
+    milestones = data.get("milestones") or {}
+    dropped_ms = {
+        mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_dropped(m)
+    }
+    my_deps = {str(d).strip() for d in (task.get("deps") or []) if str(d).strip()}
+    prior_done_same_ms: list[tuple[str, dict[str, Any]]] = []
+    for other_id, other in sorted((data.get("tasks") or {}).items()):
+        if (
+            other_id == tid
+            or not isinstance(other, dict)
+            or is_task_inactive(other)
+            or other.get("milestone") in dropped_ms
+        ):
+            continue
+        if str(other.get("owner_worker") or "").strip() != owner:
+            continue
+        if target_status in ("in_progress", "in_review") and other.get("status") in (
+            "in_progress",
+            "in_review",
+        ):
+            return (
+                f"Worker '{owner}' already owns active in-flight task '{other_id}' ({other.get('status')}). "
+                "Finish it first or spawn a fresh implementer."
+            )
+        other_ms = str(other.get("milestone") or "").strip()
+        other_worked = (
+            other.get("status") == "done"
+            or bool(other.get("verifications"))
+            or bool(other.get("reviews"))
+        )
+        if other_worked and other_ms != ms_id:
+            return (
+                f"Cross-milestone author reuse is blocked for '{owner}' on task '{tid}' "
+                f"(milestone '{ms_id}'): '{owner}' already worked on task '{other_id}' "
+                f"in milestone '{other_ms}'. Spawn a fresh implementer."
+            )
+        if other_ms == ms_id and other.get("status") == "done":
+            prior_done_same_ms.append((other_id, other))
+    if prior_done_same_ms and task.get("status") != "done":
+        if not any(
+            pid in my_deps or _tasks_share_file_scope(task, ptask)
+            for pid, ptask in prior_done_same_ms
+        ):
+            prior_list = ", ".join(pid for pid, _ in prior_done_same_ms)
+            return (
+                f"Unrelated same-milestone author reuse is blocked for '{owner}' on task '{tid}': "
+                f"'{tid}' has no direct --deps or --files overlap with '{owner}' completed task(s) "
+                f"({prior_list}). Spawn a fresh implementer."
+            )
+    return None
+
+
 def find_worker_reuse_warnings(
     data: dict[str, Any],
     transcript_dir: Path | str | None = None,
 ) -> list[str]:
     """Emit plain factual warnings for active workers with reuse or post-rejection history."""
     facts = compute_worker_reuse_facts(data, transcript_dir=transcript_dir)
+    milestones = data.get("milestones") or {}
+    closed_ms = sorted(
+        mid
+        for mid, ms in milestones.items()
+        if isinstance(ms, dict) and is_milestone_closed(ms)
+    )
+    max_closed_at = max(
+        (str(milestones[mid].get("closed_at") or "") for mid in closed_ms),
+        default="",
+    )
+    workers = data.get("workers") or {}
     warnings: list[str] = []
     for wname, info in sorted(facts.items()):
-        role_low = info["role"].lower()
-        if wname == "monitor" or "monitor" in role_low:
+        w_rec = workers.get(wname, {}) if isinstance(workers, dict) else {}
+        if is_monitor_worker(wname, w_rec if isinstance(w_rec, dict) else None):
+            if closed_ms:
+                added_at = str(w_rec.get("added_at") or "") if isinstance(w_rec, dict) else ""
+                if not max_closed_at or not added_at or added_at <= max_closed_at:
+                    kb_part = (
+                        f", transcript_kb={info['transcript_kb']}"
+                        if info["transcript_kb"] is not None
+                        else ""
+                    )
+                    warnings.append(
+                        f"[worker-reuse] Active worker '{wname}' spans closed milestone(s) "
+                        f"({', '.join(closed_ms)}{kb_part}); rotate at wave close."
+                    )
             continue
         if info["reused_after_rejection"] or info["tasks_handled"] >= 2:
             parts = [
@@ -307,32 +478,67 @@ def evaluate_metrics(
     for name in sorted(provided):
         val = float(provided[name])
         base = baselines.get(name) if isinstance(baselines, dict) else None
+        handled = False
         if (
             isinstance(base, dict)
-            and base.get("op") in ("min", "max")
-            and base.get("target") is not None
+            and base.get("min_target") is not None
+            and base.get("max_target") is not None
         ):
-            op = str(base["op"])
-            target = float(base["target"])
+            min_t = float(base["min_target"])
+            max_t = float(base["max_target"])
             unit = str(base.get("unit") or "").strip()
-            passed = (val >= target - EPSILON) if op == "min" else (val <= target + EPSILON)
+            passed = (val >= min_t - EPSILON) and (val <= max_t + EPSILON)
             if not passed:
                 all_passed = False
-            sym = ">=" if op == "min" else "<="
             suffix = f" {unit}" if unit else ""
             status = "PASS" if passed else "FAIL"
-            details.append(f"{name}={val:g}{suffix} ({sym} {target:g}{suffix}: {status})")
+            details.append(f"{name}={val:g}{suffix} ([{min_t:g}, {max_t:g}]{suffix}: {status})")
             results.append(
                 {
                     "name": name,
                     "value": val,
-                    "op": op,
-                    "target": target,
+                    "op": "range",
+                    "target": min_t,
+                    "min_target": min_t,
+                    "max_target": max_t,
                     "unit": unit,
                     "passed": passed,
                 }
             )
-        else:
+            handled = True
+        elif isinstance(base, dict):
+            op = base.get("op")
+            target = base.get("target")
+            if op not in ("min", "max") or target is None:
+                if base.get("min_target") is not None:
+                    op = "min"
+                    target = base["min_target"]
+                elif base.get("max_target") is not None:
+                    op = "max"
+                    target = base["max_target"]
+            if op in ("min", "max") and target is not None:
+                op_str = str(op)
+                target_f = float(target)
+                unit = str(base.get("unit") or "").strip()
+                passed = (val >= target_f - EPSILON) if op_str == "min" else (val <= target_f + EPSILON)
+                if not passed:
+                    all_passed = False
+                sym = ">=" if op_str == "min" else "<="
+                suffix = f" {unit}" if unit else ""
+                status = "PASS" if passed else "FAIL"
+                details.append(f"{name}={val:g}{suffix} ({sym} {target_f:g}{suffix}: {status})")
+                results.append(
+                    {
+                        "name": name,
+                        "value": val,
+                        "op": op_str,
+                        "target": target_f,
+                        "unit": unit,
+                        "passed": passed,
+                    }
+                )
+                handled = True
+        if not handled:
             details.append(f"{name}={val:g} (no baseline)")
             results.append(
                 {
@@ -398,8 +604,7 @@ def find_low_quota_warnings(
             if not vendor:
                 continue
             active_vendors.add(vendor)
-            role_low = str(w.get("role") or "").strip().lower()
-            if wname != "monitor" and "monitor" not in role_low:
+            if not is_monitor_worker(wname, w):
                 active_workers_by_vendor[vendor] = active_workers_by_vendor.get(vendor, 0) + 1
     candidate_vendors = [v for v in sorted(quotas) if v in active_vendors] if active_vendors else []
     if not candidate_vendors:
@@ -486,11 +691,33 @@ def _is_passing_verification(v: Any) -> bool:
     )
 
 
+def _collect_latest_passing_metrics(verifs: list[Any]) -> dict[str, float]:
+    """Collect the latest numeric metric values from passing verification records."""
+    latest: dict[str, float] = {}
+    for v in verifs:
+        if not _is_passing_verification(v):
+            continue
+        m_dict = v.get("metrics")
+        if not isinstance(m_dict, dict):
+            continue
+        for raw_k, raw_val in m_dict.items():
+            key = str(raw_k).strip()
+            if key and isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                latest[key] = float(raw_val)
+    return latest
+
+
 def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> list[str]:
     """Verify binary 0/100 completion requirements for a task."""
     errors: list[str] = []
     tid = task.get("id", "<unknown>")
-    owner = task.get("owner_worker", "")
+    owner = str(task.get("owner_worker") or "").strip()
+
+    if owner and owner in find_challenged_owners(task):
+        errors.append(
+            f"Task '{tid}' resolved an architecture challenge while owned by '{owner}'. "
+            f"Assign a fresh fixer via 'update-task --id {tid} --owner-worker <new-worker>' before completing."
+        )
 
     verifications = task.get("verifications", [])
     if not any(_is_passing_verification(v) for v in verifications):
@@ -571,6 +798,64 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
         if not has_fresh_review:
             errors.append(
                 f"Task '{tid}' was reopened and lacks a fresh passing independent review after reopen."
+            )
+
+    fresh_start = max(
+        min_r if isinstance(min_r, int) and not isinstance(min_r, bool) else 0,
+        (last_fail_idx + 1) if last_fail_idx is not None else 0,
+    )
+    fresh_reviews = [
+        r
+        for r in reviews[fresh_start:]
+        if isinstance(r, dict)
+        and r.get("result") == "pass"
+        and isinstance(r.get("reviewer"), str)
+        and r["reviewer"].strip() != ""
+        and r["reviewer"] != owner
+    ]
+
+    req_lenses = [str(x).strip() for x in (task.get("review_lenses") or []) if str(x).strip()]
+    if req_lenses:
+        passed_lenses: set[str] = set()
+        req_set = set(req_lenses)
+        reviewer_req_lenses: dict[str, set[str]] = {}
+        for r in fresh_reviews:
+            lens_val = str(r.get("lens") or "general").strip() or "general"
+            passed_lenses.add(lens_val)
+            if lens_val in req_set:
+                reviewer_req_lenses.setdefault(r["reviewer"].strip(), set()).add(lens_val)
+        missing_lenses = [lens_name for lens_name in req_lenses if lens_name not in passed_lenses]
+        if missing_lenses:
+            errors.append(
+                f"Task '{tid}' is missing fresh passing independent review(s) for required lens(es): "
+                f"{', '.join(missing_lenses)}."
+            )
+        if len(req_set) >= 2:
+            reused_lens_reviewers = sorted(
+                rev for rev, lset in reviewer_req_lenses.items() if len(lset) >= 2
+            )
+            if reused_lens_reviewers:
+                errors.append(
+                    f"Task '{tid}' reviewer(s) {', '.join(reused_lens_reviewers)} covered multiple "
+                    "required lenses; assign a distinct reviewer per lens."
+                )
+            elif not missing_lenses and len(reviewer_req_lenses) < len(req_set):
+                errors.append(
+                    f"Task '{tid}' requires distinct reviewers across required lenses "
+                    f"({', '.join(dict.fromkeys(req_lenses))}); found {len(reviewer_req_lenses)} "
+                    "distinct reviewer(s)."
+                )
+
+    seen_reused_reviewers: set[str] = set()
+    for r in fresh_reviews:
+        rev_name = r["reviewer"].strip()
+        if rev_name in seen_reused_reviewers:
+            continue
+        other_tids = find_reviewer_other_tasks(data, rev_name, str(tid))
+        if other_tids:
+            seen_reused_reviewers.add(rev_name)
+            errors.append(
+                f"Task '{tid}' reviewer '{rev_name}' was reused across other task(s): {', '.join(other_tids)}."
             )
 
     tasks = data.get("tasks", {})
@@ -656,12 +941,35 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
                 "(run-verify --adversarial or complete-task --probe-log) after the latest fail review and reopen."
             )
 
+    req_metrics = [str(x).strip() for x in (task.get("required_metrics") or []) if str(x).strip()]
+    if req_metrics:
+        latest_task_metrics = _collect_latest_passing_metrics(fresh_verifs)
+        missing_m = [m for m in req_metrics if m not in latest_task_metrics]
+        if missing_m:
+            errors.append(
+                f"Task '{tid}' lacks passing verification measurement(s) for required metric(s): "
+                f"{', '.join(missing_m)}."
+            )
+        measured_req = {m: latest_task_metrics[m] for m in req_metrics if m in latest_task_metrics}
+        if measured_req:
+            m_ok, _, m_summary = evaluate_metrics(measured_req, data.get("metrics") or {})
+            if not m_ok:
+                errors.append(
+                    f"Task '{tid}' required metric baseline check failed: {m_summary}."
+                )
+
     bound_repo = str(data.get("repo_dir") or "").strip()
     has_files = any(str(f).strip() for f in task.get("files", []))
-    if bound_repo and has_files and not str(task.get("file_check_skipped_reason") or "").strip():
+    vcs_mode = str(data.get("vcs") or "git").strip().lower()
+    if (
+        bound_repo
+        and has_files
+        and vcs_mode in ("git", "snapshot")
+        and not str(task.get("file_check_skipped_reason") or "").strip()
+    ):
         if not any(_is_passing_verification(v) and v.get("file_check_passed") is True for v in fresh_verifs):
             errors.append(
-                f"Task '{tid}' requires passing git file-scope proof (file_check_passed) for bound repo_dir. "
+                f"Task '{tid}' requires passing {vcs_mode} file-scope proof (file_check_passed) for bound repo_dir. "
                 "Run 'run-verify --check-files', 'complete-task --check-files', or pass '--skip-file-check --reason <text>'."
             )
 
@@ -697,6 +1005,11 @@ def check_anchor_mirror(data: dict[str, Any], state_path: Path | None) -> list[s
         m_bm = mirror.get("baseline_must") if isinstance(mirror.get("baseline_must"), dict) else {}
         if a_bm != m_bm:
             return [f"{prefix} (baseline_must mismatch)."]
+    if "goal_history" in mirror:
+        a_gh = anchor.get("goal_history") or []
+        m_gh = mirror.get("goal_history") or []
+        if a_gh != m_gh:
+            return [f"{prefix} (goal_history mismatch)."]
     return []
 
 
@@ -712,6 +1025,20 @@ def validate_schedule(
     tasks: dict[str, Any] = data.get("tasks", {})
     workers: dict[str, Any] = data.get("workers", {})
     issues: dict[str, Any] = data.get("issues", {})
+
+    vcs_mode = str(data.get("vcs") or "git").strip().lower()
+    if vcs_mode not in VALID_VCS_MODES:
+        errors.append(
+            f"[vcs] Invalid vcs mode '{vcs_mode}' (expected one of: {', '.join(VALID_VCS_MODES)})."
+        )
+    raw_frozen = data.get("frozen_paths")
+    if isinstance(raw_frozen, list):
+        for fp in raw_frozen:
+            if not is_safe_repo_relpath(str(fp)):
+                errors.append(
+                    f"[vcs] Unsafe frozen_paths entry '{fp}': "
+                    "must be a relative path inside the repository without '..' or drive prefixes."
+                )
 
     dropped_milestones = {
         mid for mid, m in milestones.items() if is_milestone_dropped(m)
@@ -835,6 +1162,90 @@ def validate_schedule(
         if task.get("status") == "done":
             for done_err in check_task_done_requirements(data, task):
                 errors.append(f"[binary-100] {done_err}")
+
+    reviewer_tasks: dict[str, set[str]] = {}
+    worked_by_owner: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for tid in sorted(tasks):
+        t = tasks[tid]
+        if not isinstance(t, dict) or is_task_inactive(t) or t.get("milestone") in dropped_milestones:
+            continue
+        owner = str(t.get("owner_worker") or "").strip()
+        if (
+            owner
+            and t.get("status") in ("in_progress", "in_review", "done")
+            and owner in find_challenged_owners(t)
+        ):
+            errors.append(
+                f"[reuse] Task '{tid}' (status '{t.get('status')}') is still owned by challenged worker '{owner}'."
+            )
+        for rv in _collect_task_reviewers(t):
+            reviewer_tasks.setdefault(rv, set()).add(tid)
+        if owner and (
+            t.get("status") in ("in_progress", "in_review", "done")
+            or bool(t.get("verifications"))
+            or bool(t.get("reviews"))
+        ):
+            worked_by_owner.setdefault(owner, []).append((tid, t))
+
+    for rv, tids_set in sorted(reviewer_tasks.items()):
+        if len(tids_set) >= 2:
+            errors.append(
+                f"[reuse] Reviewer '{rv}' was reused across multiple tasks: {', '.join(sorted(tids_set))}."
+            )
+
+    for owner, owned_list in sorted(worked_by_owner.items()):
+        in_flight = [tid for tid, t in owned_list if t.get("status") in ("in_progress", "in_review")]
+        if len(in_flight) >= 2:
+            errors.append(
+                f"[reuse] Worker '{owner}' owns multiple active in-flight tasks: {', '.join(in_flight)}."
+            )
+        owner_milestones = sorted(
+            {
+                str(t.get("milestone") or "").strip()
+                for _, t in owned_list
+                if str(t.get("milestone") or "").strip()
+            }
+        )
+        if len(owner_milestones) >= 2:
+            owned_tids = [tid for tid, _ in owned_list]
+            errors.append(
+                f"[reuse] Worker '{owner}' worked across multiple milestones ({', '.join(owner_milestones)}): "
+                f"{', '.join(owned_tids)}."
+            )
+        done_by_ms: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for tid, t in owned_list:
+            if t.get("status") == "done":
+                done_by_ms.setdefault(str(t.get("milestone") or "").strip(), []).append((tid, t))
+        for ms_id, ms_done in sorted(done_by_ms.items()):
+            if len(ms_done) < 2:
+                continue
+            done_ids = [tid for tid, _ in ms_done]
+            done_map = dict(ms_done)
+            adj: dict[str, set[str]] = {tid: set() for tid in done_ids}
+            for i in range(len(done_ids)):
+                a = done_ids[i]
+                ta = done_map[a]
+                deps_a = {str(d).strip() for d in (ta.get("deps") or []) if str(d).strip()}
+                for j in range(i + 1, len(done_ids)):
+                    b = done_ids[j]
+                    tb = done_map[b]
+                    deps_b = {str(d).strip() for d in (tb.get("deps") or []) if str(d).strip()}
+                    if a in deps_b or b in deps_a or _tasks_share_file_scope(ta, tb):
+                        adj[a].add(b)
+                        adj[b].add(a)
+            visited: set[str] = {done_ids[0]}
+            bfs_q: deque[str] = deque([done_ids[0]])
+            while bfs_q:
+                curr = bfs_q.popleft()
+                for nxt in adj[curr]:
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        bfs_q.append(nxt)
+            if len(visited) < len(done_ids):
+                errors.append(
+                    f"[reuse] Worker '{owner}' completed unrelated tasks in milestone '{ms_id}' "
+                    f"({', '.join(done_ids)}); tasks lack direct --deps or --files overlap."
+                )
 
     comp_done: dict[str, list[str]] = {}
     for tid in sorted(tasks):
@@ -1095,6 +1506,56 @@ def validate_schedule(
                     "[completion] Multi-task project (>= 2 active tasks) requires at least one "
                     "passing adversarial verification run before completion."
                 )
+        metrics_map = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+        if metrics_map:
+            metric_obs: dict[str, tuple[str, int, float]] = {}
+            obs_idx = 0
+            for tid in sorted(tasks):
+                t = tasks[tid]
+                if not isinstance(t, dict) or is_task_inactive(t):
+                    continue
+                t_verifs = t.get("verifications", [])
+                min_v = t.get("reopened_at_verify_count")
+                slice_v = (
+                    t_verifs[min_v:]
+                    if isinstance(min_v, int) and not isinstance(min_v, bool)
+                    else t_verifs
+                )
+                for v in slice_v:
+                    if not _is_passing_verification(v):
+                        continue
+                    m_dict = v.get("metrics")
+                    if not isinstance(m_dict, dict):
+                        continue
+                    ts = str(v.get("timestamp") or "")
+                    for raw_k, raw_val in m_dict.items():
+                        key = str(raw_k).strip()
+                        if key and isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                            obs_idx += 1
+                            prev = metric_obs.get(key)
+                            if prev is None or (ts, obs_idx) >= (prev[0], prev[1]):
+                                metric_obs[key] = (ts, obs_idx, float(raw_val))
+            latest_all_metrics = {k: item[2] for k, item in metric_obs.items()}
+            is_benchmark = str(data.get("integrity_mode") or "").strip().lower() == "benchmark"
+            for m_name in sorted(metrics_map):
+                if m_name not in latest_all_metrics:
+                    if is_benchmark:
+                        errors.append(
+                            f"[completion] Registered metric baseline '{m_name}' has no passing "
+                            "verification measurement in benchmark mode."
+                        )
+                    elif warnings is not None:
+                        warnings.append(
+                            f"[metrics] Registered metric baseline '{m_name}' has no recorded verification measurement."
+                        )
+                else:
+                    m_ok, _, m_summary = evaluate_metrics(
+                        {m_name: latest_all_metrics[m_name]}, metrics_map
+                    )
+                    if not m_ok:
+                        errors.append(
+                            f"[completion] Registered metric baseline '{m_name}' failed on latest measurement ({m_summary})."
+                        )
         if warnings is not None:
             warnings.extend(find_open_assumption_warnings(data))
 

@@ -30,12 +30,15 @@ ISOLATED_DISALLOWED_FILENAMES = {
     "contracts.md", "decisions.md", "plan.md", "request.md",
 }
 
-_VISUAL_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+_VISUAL_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg",
+    ".mp4", ".webm", ".mov", ".mkv", ".avi",
+}
 _KNOWN_VENDORS = {"anthropic", "google", "openai", "qwen", "deepseek"}
 
 
 def _has_visual_artifacts(paths: list[str]) -> bool:
-    """Return True if any path or directory under paths contains a visual image file."""
+    """Return True if any path or directory under paths contains a visual image or video file."""
     for raw in paths:
         p = Path(raw)
         if p.suffix.lower() in _VISUAL_EXTS:
@@ -129,12 +132,13 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
         return _err(f"Tier 1 worker '{args.name}' must have --parent coordinator.")
 
     isolated_review = bool(getattr(args, "isolated_review", False))
+    role_low = str(args.role or "").strip().lower()
+    is_iso = isolated_review or role_low == "isolated-reviewer"
     raw_conv_id = getattr(args, "conversation_id", None)
     conv_id = str(raw_conv_id).strip() if raw_conv_id and str(raw_conv_id).strip() else None
-    if isolated_review and not conv_id:
-        return _err("--isolated-review requires a non-empty --conversation-id.")
     allow_read = parse_csv_list(getattr(args, "allow_read", ""), normalize_paths=False)
     allow_write = parse_csv_list(getattr(args, "allow_write", ""), normalize_paths=False)
+    raw_deny_read = parse_csv_list(getattr(args, "deny_read", ""), normalize_paths=False)
     raw_art_dir = getattr(args, "artifact_dir", None)
     artifact_dir_str: str | None = None
     if raw_art_dir and str(raw_art_dir).strip():
@@ -153,6 +157,12 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
         workers = data.setdefault("workers", {})
         if args.name in workers:
             return _err(f"Worker '{args.name}' already exists.")
+        archived_workers = set(data.get("archived_workers") or [])
+        if args.name in archived_workers:
+            return _err(
+                f"Worker '{args.name}' was already used and archived in an earlier milestone. "
+                "Choose a fresh worker name."
+            )
 
         if args.tier != 1:
             parent_worker = workers.get(args.parent)
@@ -180,13 +190,36 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
                     "Select another vendor model or pass --force."
                 )
 
+        repo_dir_str = str(data.get("repo_dir") or "").strip()
+        denied_read_paths: list[str] = []
+        seen_denied: set[str] = set()
+        for raw_dp in raw_deny_read:
+            cleaned_dp = str(raw_dp or "").strip()
+            if not cleaned_dp:
+                continue
+            try:
+                dp_path = Path(cleaned_dp)
+                if dp_path.is_absolute():
+                    resolved_dp = dp_path.resolve().as_posix()
+                elif repo_dir_str:
+                    resolved_dp = (Path(repo_dir_str) / dp_path).resolve().as_posix()
+                else:
+                    resolved_dp = cleaned_dp.replace("\\", "/")
+            except OSError:
+                resolved_dp = cleaned_dp.replace("\\", "/")
+            if resolved_dp not in seen_denied:
+                seen_denied.add(resolved_dp)
+                denied_read_paths.append(resolved_dp)
+
         resolved_read_paths: list[str] = []
         resolved_write_paths: list[str] = []
         session_task_id: str | None = None
-        if isolated_review and conv_id is not None:
+        if is_iso:
             existing_sessions = data.get("isolated_sessions", {})
             existing_session = (
-                existing_sessions.get(conv_id) if isinstance(existing_sessions, dict) else None
+                existing_sessions.get(conv_id)
+                if conv_id is not None and isinstance(existing_sessions, dict)
+                else None
             )
             existing_reads: list[str] = []
             existing_writes: list[str] = []
@@ -256,6 +289,11 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
                             staged_reads.extend(
                                 str(p) for p in raw_sr if isinstance(p, str) and p.strip()
                             )
+                        raw_sw = rev.get("allowed_write_paths")
+                        if isinstance(raw_sw, list):
+                            staged_writes.extend(
+                                str(p) for p in raw_sw if isinstance(p, str) and p.strip()
+                            )
                         rev_art_dir = str(rev.get("artifact_dir") or "").strip()
                         if rev_art_dir:
                             staged_reads.append(
@@ -304,7 +342,6 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
             if bundled_guides:
                 resolved_read_paths = _merge_unique_paths(resolved_read_paths, bundled_guides)
 
-        role_low = str(args.role or "").strip().lower()
         if any(tok in role_low for tok in ("verifier", "final-auditor", "auditor", "critic", "challenger")):
             if dims.get("critique_discipline") == "weak":
                 role_warnings.append(
@@ -340,19 +377,22 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
             worker_entry["artifact_dir"] = artifact_dir_str
         if conv_id is not None:
             worker_entry["conversation_id"] = conv_id
-        if isolated_review and conv_id is not None:
+        if denied_read_paths:
+            worker_entry["denied_read_paths"] = denied_read_paths
+        if is_iso:
             worker_entry["isolated_review"] = True
             worker_entry["allowed_read_paths"] = resolved_read_paths
             worker_entry["allowed_write_paths"] = resolved_write_paths
-            session_entry: dict[str, Any] = {
-                "worker": args.name,
-                "allowed_read_paths": resolved_read_paths,
-                "allowed_write_paths": resolved_write_paths,
-                "updated_at": now,
-            }
-            if session_task_id is not None:
-                session_entry["task"] = session_task_id
-            data.setdefault("isolated_sessions", {})[conv_id] = session_entry
+            if conv_id is not None:
+                session_entry: dict[str, Any] = {
+                    "worker": args.name,
+                    "allowed_read_paths": resolved_read_paths,
+                    "allowed_write_paths": resolved_write_paths,
+                    "updated_at": now,
+                }
+                if session_task_id is not None:
+                    session_entry["task"] = session_task_id
+                data.setdefault("isolated_sessions", {})[conv_id] = session_entry
         workers[args.name] = worker_entry
         save_schedule(state_path, data)
         sync_runtime_guards(state_path, data)
@@ -875,35 +915,41 @@ def cmd_prepare_isolated_review(args: argparse.Namespace, state_path: Path) -> i
             "reviews_dir": reviews_dir_posix,
             "tmp_root": tmp_root_posix,
         }
+        allowed_write_paths: list[str] = []
         if worker_name:
-            staged_review["worker"] = worker_name
-        data.setdefault("isolated_reviews", {})[args.task] = staged_review
-
-        registered_session = False
-        if worker_name and conv_id:
             safe_worker = sanitize_filename_part(worker_name)
             allowed_write_paths = [
                 reviews_dir_posix,
                 (artifact_dir / "tmp" / safe_worker).resolve().as_posix(),
             ]
-            now = utc_now()
-            data.setdefault("isolated_sessions", {})[conv_id] = {
-                "worker": worker_name,
-                "task": args.task,
-                "allowed_read_paths": list(allowed_read_paths),
-                "allowed_write_paths": list(allowed_write_paths),
-                "updated_at": now,
-            }
+            staged_review["worker"] = worker_name
+            staged_review["allowed_write_paths"] = list(allowed_write_paths)
+        data.setdefault("isolated_reviews", {})[args.task] = staged_review
+
+        registered_session = False
+        updated_worker = False
+        if worker_name:
             worker_rec = data.get("workers", {}).get(worker_name)
             if isinstance(worker_rec, dict):
-                worker_rec["conversation_id"] = conv_id
                 worker_rec["isolated_review"] = True
                 worker_rec["allowed_read_paths"] = list(allowed_read_paths)
                 worker_rec["allowed_write_paths"] = list(allowed_write_paths)
-            registered_session = True
+                if conv_id:
+                    worker_rec["conversation_id"] = conv_id
+                updated_worker = True
+            if conv_id:
+                now = utc_now()
+                data.setdefault("isolated_sessions", {})[conv_id] = {
+                    "worker": worker_name,
+                    "task": args.task,
+                    "allowed_read_paths": list(allowed_read_paths),
+                    "allowed_write_paths": list(allowed_write_paths),
+                    "updated_at": now,
+                }
+                registered_session = True
 
         save_schedule(state_path, data)
-        if registered_session:
+        if registered_session or updated_worker:
             sync_runtime_guards(state_path, data)
 
     summary = {

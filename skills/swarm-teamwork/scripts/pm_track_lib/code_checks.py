@@ -24,6 +24,7 @@ from .storage import (
     load_schedule,
     normalize_path,
     parse_csv_list,
+    path_matches_scope,
     run_git_cmd,
     save_schedule,
     utc_now,
@@ -1182,6 +1183,8 @@ def _compute_diagnose_report(
             or (f"{src_dir}/tests" in test_parents if src_dir != "." else "tests" in test_parents)
             or (f"{src_dir}/test" in test_parents if src_dir != "." else "test" in test_parents)
             or (parent_dir in test_parents and src_dir != ".")
+            or (f"{parent_dir}/tests" in test_parents and parent_dir != ".")
+            or (f"{parent_dir}/test" in test_parents and parent_dir != ".")
         )
         if has_local_test:
             continue
@@ -1219,6 +1222,8 @@ def _run_remote_code_structure_check(
     *,
     layers: list[str],
     ssh_host: str,
+    skip_git: bool = False,
+    ignore_scopes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run code structure checks over non-interactive SSH."""
     empty_mass = {
@@ -1244,6 +1249,7 @@ def _run_remote_code_structure_check(
     remote_script = textwrap.dedent(
         r"""
         import ast
+        import fnmatch
         import json
         import os
         import pathlib
@@ -1258,6 +1264,21 @@ def _run_remote_code_structure_check(
             sys.exit(0)
 
         skip_dirs = set(cfg["skip_dirs"])
+        skip_git = bool(cfg.get("skip_git", False))
+        ignore_scopes = [str(s).strip("/") for s in (cfg.get("ignore_scopes") or []) if str(s).strip("/")]
+
+        def matches_ignore(rel_p):
+            for sc in ignore_scopes:
+                if any(ch in sc for ch in ("*", "?", "[")):
+                    if sc.endswith("/**"):
+                        pref = sc[:-3]
+                        if rel_p == pref or rel_p.startswith(pref + "/"):
+                            return True
+                    if fnmatch.fnmatchcase(rel_p, sc):
+                        return True
+                elif rel_p == sc or rel_p.startswith(sc + "/"):
+                    return True
+            return False
         source_exts = set(cfg["source_exts"])
         cpp_exts = set(cfg["cpp_exts"])
         js_ts_exts = set(cfg["js_ts_exts"])
@@ -1540,6 +1561,8 @@ def _run_remote_code_structure_check(
                 if dpath.is_symlink():
                     continue
                 rel_dir = dpath.relative_to(root).as_posix()
+                if matches_ignore(rel_dir):
+                    continue
                 if dname == "__pycache__":
                     seen_stray.add(rel_dir)
                     violations.append(
@@ -1556,6 +1579,8 @@ def _run_remote_code_structure_check(
                 if fpath.is_symlink():
                     continue
                 rel_file = fpath.relative_to(root).as_posix()
+                if matches_ignore(rel_file):
+                    continue
                 ext = fpath.suffix.lower()
                 if ext in fs_stray:
                     seen_stray.add(rel_file)
@@ -1618,36 +1643,39 @@ def _run_remote_code_structure_check(
                                     "Move shared helpers to a lower layer or invert the dependency."
                                 )
 
-        git_check = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if git_check.returncode == 0:
-            st_proc = subprocess.run(
-                ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        if not skip_git:
+            git_check = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            if st_proc.returncode == 0:
-                for tok in st_proc.stdout.split(b"\x00"):
-                    if len(tok) >= 4 and tok[:2] == b"??":
-                        rel_u = tok[3:].decode("utf-8", errors="replace").replace("\\", "/")
-                        parts = [x for x in rel_u.split("/") if x]
-                        fname = parts[-1].lower() if parts else ""
-                        is_stray = (
-                            any(x == "__pycache__" for x in parts)
-                            or pathlib.Path(fname).suffix.lower() in git_stray
-                            or (
-                                len(parts) == 1
-                                and (fname.startswith("tmp_") or fname.startswith("debug_"))
+            if git_check.returncode == 0:
+                st_proc = subprocess.run(
+                    ["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                if st_proc.returncode == 0:
+                    for tok in st_proc.stdout.split(b"\x00"):
+                        if len(tok) >= 4 and tok[:2] == b"??":
+                            rel_u = tok[3:].decode("utf-8", errors="replace").replace("\\", "/")
+                            if matches_ignore(rel_u):
+                                continue
+                            parts = [x for x in rel_u.split("/") if x]
+                            fname = parts[-1].lower() if parts else ""
+                            is_stray = (
+                                any(x == "__pycache__" for x in parts)
+                                or pathlib.Path(fname).suffix.lower() in git_stray
+                                or (
+                                    len(parts) == 1
+                                    and (fname.startswith("tmp_") or fname.startswith("debug_"))
+                                )
                             )
-                        )
-                        if rel_u not in seen_stray and is_stray:
-                            violations.append(
-                                f"[stray-file] {rel_u}: untracked stray temporary or cache file "
-                                "in git working tree. Remove or move it outside the repository."
-                            )
+                            if rel_u not in seen_stray and is_stray:
+                                violations.append(
+                                    f"[stray-file] {rel_u}: untracked stray temporary or cache file "
+                                    "in git working tree. Remove or move it outside the repository."
+                                )
 
         repo_mass = {
             "source_files": source_files,
@@ -1680,6 +1708,8 @@ def _run_remote_code_structure_check(
             "julia_exts": sorted(_JULIA_EXTS),
             "fs_stray": sorted(_FS_STRAY_EXTS),
             "git_stray": sorted(_GIT_UNTRACKED_STRAY_EXTS),
+            "skip_git": bool(skip_git),
+            "ignore_scopes": list(ignore_scopes or []),
         }
     ).encode("utf-8")
     remote_cmd = f"python3 -B -c {shlex.quote(remote_script)}"
@@ -1759,8 +1789,9 @@ def analyze_code_structure(
     *,
     layer_order: list[str] | tuple[str, ...] | None = None,
     ssh_host: str | None = None,
-    ignore_paths: list[Path] | None = None,
+    ignore_paths: list[Path | str] | None = None,
     diagnose: bool = False,
+    skip_git: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic code checks (layer order, stray files, conflicts) and diagnostics."""
     layers = [str(item).strip() for item in (layer_order or []) if str(item).strip()]
@@ -1768,10 +1799,18 @@ def analyze_code_structure(
 
     host = str(ssh_host).strip() if ssh_host else ""
     if host:
+        remote_scopes: list[str] = []
+        for raw_ign in ignore_paths or []:
+            if isinstance(raw_ign, str) and not Path(raw_ign).is_absolute():
+                norm_sc = normalize_path(raw_ign)
+                if norm_sc and norm_sc not in remote_scopes:
+                    remote_scopes.append(norm_sc)
         return _run_remote_code_structure_check(
             str(repo_dir),
             layers=layers,
             ssh_host=host,
+            skip_git=skip_git,
+            ignore_scopes=remote_scopes,
         )
 
     empty_mass = {
@@ -1797,11 +1836,37 @@ def analyze_code_structure(
     root_resolved = root.resolve()
 
     resolved_ignores: list[Path] = []
+    ignore_scopes: list[str] = []
     for raw_ign in ignore_paths or []:
-        try:
-            resolved_ignores.append(Path(raw_ign).resolve())
-        except OSError:
-            continue
+        if isinstance(raw_ign, Path):
+            try:
+                res_ign = raw_ign.resolve()
+                resolved_ignores.append(res_ign)
+                if res_ign.is_relative_to(root_resolved):
+                    rel_ign = normalize_path(res_ign.relative_to(root_resolved).as_posix())
+                    if rel_ign and rel_ign not in ignore_scopes:
+                        ignore_scopes.append(rel_ign)
+            except OSError:
+                continue
+        else:
+            raw_str = str(raw_ign or "").strip()
+            if not raw_str:
+                continue
+            cand_p = Path(raw_str)
+            if cand_p.is_absolute():
+                try:
+                    res_ign = cand_p.resolve()
+                    resolved_ignores.append(res_ign)
+                    if res_ign.is_relative_to(root_resolved):
+                        rel_ign = normalize_path(res_ign.relative_to(root_resolved).as_posix())
+                        if rel_ign and rel_ign not in ignore_scopes:
+                            ignore_scopes.append(rel_ign)
+                except OSError:
+                    continue
+            else:
+                norm_sc = normalize_path(raw_str)
+                if norm_sc and norm_sc not in ignore_scopes:
+                    ignore_scopes.append(norm_sc)
 
     violations: list[str] = []
     measured_lines: dict[str, int] = {}
@@ -1827,6 +1892,8 @@ def analyze_code_structure(
             if _is_ignored_path(dpath, resolved_ignores):
                 continue
             rel_dir = normalize_path(dpath.relative_to(root_resolved).as_posix())
+            if ignore_scopes and any(path_matches_scope(rel_dir, sc) for sc in ignore_scopes):
+                continue
             if dname == "__pycache__":
                 flagged_stray_paths.add(rel_dir)
                 violations.append(
@@ -1846,6 +1913,8 @@ def analyze_code_structure(
             if _is_ignored_path(fpath, resolved_ignores):
                 continue
             rel_file = normalize_path(fpath.relative_to(root_resolved).as_posix())
+            if ignore_scopes and any(path_matches_scope(rel_file, sc) for sc in ignore_scopes):
+                continue
             ext = fpath.suffix.lower()
             if ext in _FS_STRAY_EXTS:
                 flagged_stray_paths.add(rel_file)
@@ -1931,7 +2000,7 @@ def analyze_code_structure(
     )
 
     git_root: Path | None = None
-    if shutil.which("git") is not None:
+    if not skip_git and shutil.which("git") is not None:
         rev = run_git_cmd(root_resolved, ["rev-parse", "--show-toplevel"])
         if rev.returncode == 0:
             raw_top = rev.stdout.decode("utf-8", errors="replace").strip()
@@ -1964,6 +2033,8 @@ def analyze_code_structure(
                 except (ValueError, OSError):
                     untracked_rel = untracked_git_rel
                 if not untracked_rel or untracked_rel in flagged_stray_paths:
+                    continue
+                if ignore_scopes and any(path_matches_scope(untracked_rel, sc) for sc in ignore_scopes):
                     continue
                 if any(
                     untracked_rel == fl or untracked_rel.startswith(f"{fl}/")
@@ -2020,7 +2091,8 @@ def run_code_structure_check(
     *,
     layer_order: list[str] | tuple[str, ...] | None = None,
     ssh_host: str | None = None,
-    ignore_paths: list[Path] | None = None,
+    ignore_paths: list[Path | str] | None = None,
+    skip_git: bool = False,
 ) -> tuple[bool, str, list[str], dict[str, int]]:
     """Run deterministic code checks on repo_dir and return (passed, report, violations, measured_lines)."""
     res = analyze_code_structure(
@@ -2029,6 +2101,7 @@ def run_code_structure_check(
         ssh_host=ssh_host,
         ignore_paths=ignore_paths,
         diagnose=False,
+        skip_git=skip_git,
     )
     return res["passed"], res["report"], res["violations"], res["measured_lines"]
 
@@ -2211,11 +2284,27 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
         else None
     )
 
+    vcs = str(data.get("vcs") or "git").strip().lower() if isinstance(data, dict) else "git"
+    skip_git = vcs != "git"
+    eff_ignore: list[Path | str] = []
+    if state_path.exists():
+        eff_ignore.append(state_path)
+        eff_ignore.append(state_path.parent / f"{state_path.name}.lock")
+    if isinstance(data, dict):
+        raw_denied = data.get("denied_paths")
+        if isinstance(raw_denied, list):
+            for dp in raw_denied:
+                norm_dp = normalize_path(str(dp))
+                if norm_dp and norm_dp not in eff_ignore:
+                    eff_ignore.append(norm_dp)
+
     result = analyze_code_structure(
         eff_repo,
         layer_order=layer_order,
         ssh_host=eff_ssh,
+        ignore_paths=eff_ignore,
         diagnose=diagnose,
+        skip_git=skip_git,
     )
 
     baseline_saved = False

@@ -1,10 +1,10 @@
-# Startup Guide: Models and Environment (v0.8.4)
+# Startup Guide: Models and Environment (v0.9.0)
 
 Read once in Block A as `coordinator` or Block A `explorer` (never pass to leads, implementers, or verifiers). Invoke tracker commands via `python -B <plugin_dir>/skills/swarm-teamwork/scripts/pm_track.py -f <artifact_dir>/schedule.json <cmd>` (omit `-f` for `--no-schedule`, `verify-hooks`, and `sync-models`). Verify model, repository, and environment facts with tools or files before relying on memory; cite concrete sources (official model cards, live catalog output, file paths, or command logs with exit codes), match degree words to observed evidence, write `"cannot be confirmed"` with missing evidence when unverified, and use plain peer wording with zero exclamation marks.
 
 ## 1. Schema Check (`schema_version` 3) and Hook Verification (Coordinator only)
 
-1. Run `check-schema --no-schedule --catalog <catalog-path>` on `~/.gemini/config/swarm-teamwork/model-catalog.json` (Windows: `%USERPROFILE%\.gemini\config\swarm-teamwork\model-catalog.json`). Omit `--no-schedule` and add `-f <artifact_dir>/schedule.json --artifact-dir <artifact_dir>` when resuming. Version `0.8.4` drops `schema_version` 1 and 2 compatibility; on exit `1`, preserve confirmed facts, rewrite cleanly to `schema_version` 3, and rerun until exit `0`.
+1. Run `check-schema --no-schedule --catalog <catalog-path>` on `~/.gemini/config/swarm-teamwork/model-catalog.json` (Windows: `%USERPROFILE%\.gemini\config\swarm-teamwork\model-catalog.json`). Omit `--no-schedule` and add `-f <artifact_dir>/schedule.json --artifact-dir <artifact_dir>` when resuming. Version `0.9.0` drops `schema_version` 1 and 2 compatibility; on exit `1`, preserve confirmed facts, rewrite cleanly to `schema_version` 3, and rerun until exit `0`.
 2. Run `verify-hooks --use-cache`. It confirms runtime rules allow idle sessions, deny out-of-scope worker writes, deny worker writes to `REQUEST.md`, deny unregistered spawns once `schedule.json` exists (after `init` or when resuming an existing project), and keep the hook error log empty. On a new project, optional Block A `explorer` and `critic` workers run before `init` creates `schedule.json` and must be killed before Checkpoint 1; when resuming an existing project (`schedule.json` already exists) or anytime after `init`, register every worker (including `explorer` or `critic`) via `add-worker` before calling `swarm{action:"add"}` and record `kill-worker` when killing them. Passing checks cache 24 hours unless plugin files, Python paths, or error logs change.
 
 ## 2. Live Model Sync and Vendor Cooldowns (Coordinator only)
@@ -19,7 +19,7 @@ Match effort (`low`, `medium`, `high`, or `xhigh` after repeated failures) to sc
 
 ## 3. Read-Only Repo, Python, and Mirror Checks (Coordinator or explorer)
 
-Verify repo layout, build tools, `git status`, and Python environments with read-only commands without edits or installs:
+Verify repo layout, build tools, `git status` (or non-Git `--vcs snapshot` / `--frozen-paths` / `--denied-paths` needs), and Python environments with read-only commands without edits or installs:
 
 1. Check `CONDA_EXE`, `MAMBA_EXE`, `CONDA_PREFIX`, `VIRTUAL_ENV`, `PATH`, `~/.conda/environments.txt`, Conda/Miniforge folders, `uv`, `poetry`, `pipenv`, and `.venv`/`venv` without `conda init`.
 2. Run Python with `-B` (zero `__pycache__`). Prefer `.venv` or named environments over `base`.

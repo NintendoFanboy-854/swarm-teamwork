@@ -17,13 +17,18 @@ import time
 from typing import Any
 
 from .code_checks import resolve_code_check_config, run_code_structure_check
+from .snapshot_vcs import diff_task_snapshot, find_frozen_violations, get_task_snapshot_path
 from .storage import (
     VALID_PROBE_KINDS, _remove_worker_isolated_sessions, append_replan_log, atomic_write_text,
     emit_jit_hints, err_exit as _err, file_lock, get_progress_renderer, is_milestone_dropped, is_task_inactive,
     load_schedule, normalize_path, path_matches_scope, record_seq_snapshot, run_git_cmd,
     sanitize_filename_part, save_schedule, sync_runtime_guards, utc_now,
 )
-from .validation import check_anchor_mirror, check_task_done_requirements, evaluate_metrics, parse_metrics_input
+from .validation import (
+    check_anchor_mirror, check_author_reuse_transition, check_task_done_requirements,
+    evaluate_metrics, find_reviewer_other_lenses_on_task, find_reviewer_other_tasks,
+    parse_metrics_input,
+)
 
 _HUNK_HEADER_RE = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _GIT_C_ESCAPES: dict[int, int] = {
@@ -36,12 +41,20 @@ _VACUOUS_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b0\s+passed\b", re.IGNORECASE),
     re.compile(r"\bno\s+tests?\s+ran\b", re.IGNORECASE),
     re.compile(r"\b0\s+test\s+cases?\b", re.IGNORECASE),
+    re.compile(r"\brunning\s+0\s+tests\b", re.IGNORECASE),
+    re.compile(r"\[no\s+test\s+files\]", re.IGNORECASE),
+    re.compile(r"\bno\s+tests\s+were\s+found\b", re.IGNORECASE),
+    re.compile(r"\btests:\s+0\s+total\b", re.IGNORECASE),
 )
+_SKIPPED_ONLY_PATTERN = re.compile(r"\b[1-9]\d*\s+skipped\b", re.IGNORECASE)
 _POSITIVE_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bran\s+[1-9]\d*\s+tests?\b", re.IGNORECASE),
     re.compile(r"\b[1-9]\d*\s+passed\b", re.IGNORECASE),
     re.compile(r"\b[1-9]\d*\s+test\s+cases?\s+(?:passed|executed|ran)\b", re.IGNORECASE),
     re.compile(r"\bpassed\s*[:=]\s*[1-9]\d*\b", re.IGNORECASE),
+    re.compile(r"\btest\s+result:\s+ok\.\s+[1-9]\d*\s+passed\b", re.IGNORECASE),
+    re.compile(r"\b100%\s+tests\s+passed,\s+0\s+tests\s+failed\s+out\s+of\s+[1-9]\d*\b", re.IGNORECASE),
+    re.compile(r"(?:^|\n)ok\s+\S+"),
 )
 
 
@@ -49,16 +62,20 @@ def detect_vacuous_probe_output(log_text: str) -> str | None:
     """Return matched vacuous zero-test pattern if no positive executed test count overrides it."""
     if not log_text:
         return None
+    cleaned = log_text
     matched_vacuous: str | None = None
     for pat in _VACUOUS_PROBE_PATTERNS:
-        m = pat.search(log_text)
+        m = pat.search(cleaned)
         if m is not None:
             matched_vacuous = m.group(0)
             break
     if matched_vacuous is None:
+        if _SKIPPED_ONLY_PATTERN.search(cleaned) is not None:
+            if not any(pos_pat.search(cleaned) is not None for pos_pat in _POSITIVE_PROBE_PATTERNS):
+                return "all-skipped test output with zero passing assertions"
         return None
     for pos_pat in _POSITIVE_PROBE_PATTERNS:
-        if pos_pat.search(log_text) is not None:
+        if pos_pat.search(cleaned) is not None:
             return None
     return matched_vacuous
 
@@ -342,12 +359,58 @@ def _resolve_repo_and_ssh(
 
 def _run_verify_file_check(
     *, allowed_scopes: list[str] | set[str], repo_dir: str | Path, base_ref: str | None,
-    patch_file: str | None, state_path: Path, log_dir: Path | None,
+    patch_file: str | None, state_path: Path | None = None, log_dir: Path | None = None,
     ssh_host: str | None = None, commit_sha: str | None = None,
+    vcs: str = "git", frozen_paths: list[str] | None = None,
+    task_id: str = "", denied_paths: list[str] | None = None,
 ) -> tuple[bool, str]:
-    """Check modified files against task ownership via git and return (passed, report)."""
+    """Check modified files against frozen paths and task ownership, returning (passed, report)."""
+    vcs_mode = str(vcs or "git").strip().lower()
     host = str(ssh_host).strip() if ssh_host else ""
-    if patch_file is not None:
+    raw_paths: list[str] = []
+
+    if vcs_mode == "none":
+        if patch_file is None:
+            return True, "[pm_track --check-files] SKIPPED: vcs=none."
+        patch_path = Path(patch_file)
+        if not patch_path.exists() or not patch_path.is_file():
+            return False, f"[pm_track --check-files] FAILED: patch file not found: {patch_file}"
+        try:
+            patch_text = patch_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return False, f"[pm_track --check-files] FAILED: could not read patch file '{patch_file}': {exc}"
+        raw_paths = _parse_patch_header_paths(patch_text.encode("utf-8"))
+    elif vcs_mode == "snapshot":
+        if patch_file is not None:
+            patch_path = Path(patch_file)
+            if not patch_path.exists() or not patch_path.is_file():
+                return False, f"[pm_track --check-files] FAILED: patch file not found: {patch_file}"
+            try:
+                patch_text = patch_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return False, f"[pm_track --check-files] FAILED: could not read patch file '{patch_file}': {exc}"
+            raw_paths = _parse_patch_header_paths(patch_text.encode("utf-8"))
+        else:
+            clean_tid = str(task_id or "").strip()
+            if state_path is None or not clean_tid:
+                return False, "[pm_track --check-files] FAILED: snapshot mode requires state_path and task_id."
+            pre_path = get_task_snapshot_path(state_path, clean_tid)
+            if not pre_path.is_file():
+                return (
+                    False,
+                    f"[pm_track --check-files] FAILED: missing pre-task snapshot for task '{clean_tid}' "
+                    f"at '{pre_path.as_posix()}'. Transition task to in_progress first.",
+                )
+            try:
+                raw_paths = diff_task_snapshot(
+                    pre_path,
+                    Path(str(repo_dir)),
+                    artifact_dir=state_path.resolve().parent,
+                    denied_paths=denied_paths,
+                )
+            except (OSError, ValueError) as exc:
+                return False, f"[pm_track --check-files] FAILED: snapshot diff failed: {exc}"
+    elif patch_file is not None:
         if shutil.which("git") is None:
             return False, "[pm_track --check-files] FAILED: git executable not found on PATH."
         patch_path = Path(patch_file)
@@ -417,8 +480,12 @@ def _run_verify_file_check(
             raw_paths = candidate_paths
         else:
             git_root_local = Path(git_root_raw).resolve()
-            resolved_state = state_path.resolve()
-            resolved_lock = (state_path.parent / f"{state_path.name}.lock").resolve()
+            resolved_state = state_path.resolve() if state_path is not None else None
+            resolved_lock = (
+                (state_path.parent / f"{state_path.name}.lock").resolve()
+                if state_path is not None
+                else None
+            )
             resolved_log_dir = log_dir.resolve() if log_dir is not None else None
             raw_paths = []
             for rel_p in candidate_paths:
@@ -427,7 +494,7 @@ def _run_verify_file_check(
                 except OSError:
                     abs_p = None
                 if abs_p is not None and (
-                    abs_p in (resolved_state, resolved_lock)
+                    (resolved_state is not None and abs_p in (resolved_state, resolved_lock))
                     or (resolved_log_dir is not None and (abs_p == resolved_log_dir or abs_p.is_relative_to(resolved_log_dir)))
                 ):
                     continue
@@ -435,6 +502,12 @@ def _run_verify_file_check(
 
     normalized_scopes = [norm for s in allowed_scopes if (norm := normalize_path(str(s)))]
     touched_norm = sorted({norm for p in raw_paths if (norm := normalize_path(p))})
+    frozen_hits = find_frozen_violations(touched_norm, frozen_paths or [])
+    if frozen_hits:
+        return (
+            False,
+            "[pm_track --check-files] FAILED: frozen path(s) modified: " + ", ".join(frozen_hits),
+        )
     unauthorized = [p for p in touched_norm if not any(path_matches_scope(p, scope) for scope in normalized_scopes)]
     if unauthorized:
         return False, "[pm_track --check-files] FAILED: unauthorized file(s) outside task ownership: " + ", ".join(unauthorized)
@@ -470,10 +543,12 @@ def _attach_verify_metadata(
 def _build_review_entry(
     *, workers: dict[str, Any], owner_name: str, reviewer: str,
     result: str, review_file: str | None, round_num: int, now: str,
+    lens: str = "general",
 ) -> dict[str, Any]:
-    """Build a review entry with author and reviewer model snapshots."""
+    """Build a review entry with lens and author/reviewer model snapshots."""
+    clean_lens = str(lens or "general").strip() or "general"
     entry: dict[str, Any] = {
-        "reviewer": reviewer, "result": result,
+        "reviewer": reviewer, "result": result, "lens": clean_lens,
         "review_file": normalize_path(review_file) if review_file else None,
         "round": int(round_num), "timestamp": now,
     }
@@ -487,24 +562,29 @@ def _build_review_entry(
 def _run_optional_checks(
     *, args: argparse.Namespace, data: dict[str, Any], allowed_scopes: list[str],
     state_path: Path, check_files: bool, check_code: bool, cwd: str | None, log_dir: Path | None,
+    task_id: str = "",
 ) -> tuple[bool | None, bool | None, list[str], str | None]:
     """Run optional --check-files and --check-code checks."""
     file_passed: bool | None = None
     code_check_passed: bool | None = None
     reports: list[str] = []
+    vcs = str(data.get("vcs") or "git").strip().lower()
+    frozen_paths = list(data.get("frozen_paths") or [])
+    denied_paths = list(data.get("denied_paths") or [])
 
     if check_files:
         patch_file = getattr(args, "patch", None)
         eff_repo, eff_ssh, err = _resolve_repo_and_ssh(
             repo_dir_arg=getattr(args, "repo_dir", None), ssh_host_arg=getattr(args, "ssh_host", None),
-            data=data, cwd=cwd, require_repo_for_ssh=(patch_file is None),
+            data=data, cwd=cwd, require_repo_for_ssh=(patch_file is None and vcs != "none"),
         )
         if err is not None or eff_repo is None:
             return None, None, reports, err or "Could not resolve repository directory."
         file_passed, f_report = _run_verify_file_check(
             allowed_scopes=allowed_scopes, repo_dir=eff_repo, base_ref=getattr(args, "base", None),
             patch_file=patch_file, state_path=state_path, log_dir=log_dir, ssh_host=eff_ssh,
-            commit_sha=getattr(args, "commit", None),
+            commit_sha=getattr(args, "commit", None), vcs=vcs, frozen_paths=frozen_paths,
+            task_id=task_id, denied_paths=denied_paths,
         )
         reports.append(f_report)
 
@@ -516,14 +596,19 @@ def _run_optional_checks(
         if err is not None or eff_repo is None:
             return file_passed, None, reports, err or "Could not resolve repository directory."
         layer_order = resolve_code_check_config(args, data)
-        ignore_paths = [state_path, state_path.parent / f"{state_path.name}.lock"]
+        ignore_paths: list[Path | str] = [state_path, state_path.parent / f"{state_path.name}.lock"]
         if log_dir is not None:
             ignore_paths.append(log_dir)
+        for dp in denied_paths:
+            norm_dp = normalize_path(str(dp))
+            if norm_dp and norm_dp not in ignore_paths:
+                ignore_paths.append(norm_dp)
         code_check_passed, c_report, _, _ = run_code_structure_check(
             eff_repo,
             layer_order=layer_order,
             ssh_host=eff_ssh,
             ignore_paths=ignore_paths,
+            skip_git=(vcs != "git"),
         )
         reports.append(c_report)
 
@@ -559,6 +644,7 @@ def _build_verify_log_record(
     file_passed, code_check_passed, reports, chk_err = _run_optional_checks(
         args=args, data=data, allowed_scopes=allowed_scopes, state_path=state_path,
         check_files=check_files, check_code=check_code, cwd=cwd, log_dir=log_dir,
+        task_id=str(task.get("id") or ""),
     )
     if chk_err is not None:
         return None, None, chk_err
@@ -574,13 +660,15 @@ def _build_verify_log_record(
         metric_passed, _, m_report = evaluate_metrics(parsed_metrics, data.get("metrics", {}))
         reports.append(m_report)
 
+    repro_fail_flag = bool(getattr(args, "repro_fail", False))
     vacuous_rejected = False
-    if adversarial:
+    if not repro_fail_flag:
         vac_match = detect_vacuous_probe_output(raw_bytes.decode("utf-8", errors="replace"))
         if vac_match is not None:
             vacuous_rejected = True
+            prefix = "Adversarial probe" if adversarial else "Verification"
             reports.append(
-                f"Adversarial probe cannot pass with zero executed cases (matched '{vac_match}')."
+                f"{prefix} cannot pass with zero executed cases (matched '{vac_match}')."
             )
 
     exit_code = (
@@ -598,11 +686,12 @@ def _build_verify_log_record(
         "log_path": verify_log_path.as_posix(), "log_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "timestamp": utc_now(), "duration_sec": 0.0,
     }
+    vcs = str(data.get("vcs") or "git").strip().lower()
     _apply_optional_verify_fields(
-        record, tested_base=_detect_tested_base(args, data, cwd=cwd),
+        record, tested_base=(_detect_tested_base(args, data, cwd=cwd) if vcs == "git" else None),
         file_passed=file_passed, code_check_passed=code_check_passed,
         metric_passed=metric_passed, parsed_metrics=parsed_metrics,
-        repro_fail=bool(getattr(args, "repro_fail", False)),
+        repro_fail=repro_fail_flag,
         adversarial=adversarial, probe_kind=probe_kind,
         vacuous_probe_rejected=vacuous_rejected,
     )
@@ -740,6 +829,7 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
     file_passed, code_check_passed, reports, chk_err = _run_optional_checks(
         args=args, data=data_snapshot, allowed_scopes=allowed_scopes, state_path=state_path,
         check_files=check_files_flag, check_code=check_code_flag, cwd=cwd, log_dir=log_dir,
+        task_id=args.task,
     )
     if chk_err is not None:
         return _err(chk_err)
@@ -750,12 +840,13 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
 
     vacuous_rejected = False
     vacuous_msg: str | None = None
-    if adversarial_flag:
+    if exit_code == 0 and not repro_fail_flag:
         vac_match = detect_vacuous_probe_output(raw_output.decode("utf-8", errors="replace"))
         if vac_match is not None:
             vacuous_rejected = True
+            prefix = "Adversarial probe" if adversarial_flag else "Verification"
             vacuous_msg = (
-                f"Adversarial probe cannot pass with zero executed cases (matched '{vac_match}')."
+                f"{prefix} cannot pass with zero executed cases (matched '{vac_match}')."
             )
             reports.append(vacuous_msg)
 
@@ -789,8 +880,9 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         "log_sha256": hashlib.sha256(raw_output).hexdigest(), "timestamp": now,
         "duration_sec": duration_sec,
     }
+    vcs = str(data_snapshot.get("vcs") or "git").strip().lower()
     _apply_optional_verify_fields(
-        record, tested_base=_detect_tested_base(args, data_snapshot, cwd=cwd),
+        record, tested_base=(_detect_tested_base(args, data_snapshot, cwd=cwd) if vcs == "git" else None),
         timed_out=timed_out, file_passed=file_passed, code_check_passed=code_check_passed,
         metric_passed=metric_passed, parsed_metrics=parsed_metrics, repro_fail=repro_fail_flag,
         adversarial=adversarial_flag, probe_kind=probe_kind,
@@ -821,6 +913,25 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
     return int(exit_code)
 
 
+def _check_reviewer_reuse(
+    data: dict[str, Any], task: dict[str, Any], task_id: str, reviewer: str, lens: str
+) -> str | None:
+    """Return an error string if reviewer is reused across tasks or lenses."""
+    other_tids = find_reviewer_other_tasks(data, reviewer, task_id)
+    if other_tids:
+        return (
+            f"Reviewer '{reviewer}' already reviewed other task(s) ({', '.join(other_tids)}). "
+            "Spawn a fresh verifier per task."
+        )
+    other_lenses = find_reviewer_other_lenses_on_task(task, reviewer, lens)
+    if other_lenses:
+        return (
+            f"Reviewer '{reviewer}' already reviewed lens(es) {', '.join(other_lenses)} on task '{task_id}'. "
+            "Assign a distinct reviewer per lens."
+        )
+    return None
+
+
 def cmd_record_review(args: argparse.Namespace, state_path: Path) -> int:
     reviewer = args.reviewer.strip()
     if not reviewer:
@@ -837,6 +948,11 @@ def cmd_record_review(args: argparse.Namespace, state_path: Path) -> int:
         if reviewer == owner_name:
             return _err(f"Self-review rejected for task '{args.task}'. Reviewer '{reviewer}' matches owner_worker.")
 
+        lens = str(getattr(args, "lens", None) or "general").strip() or "general"
+        rev_reuse_err = _check_reviewer_reuse(data, task, args.task, reviewer, lens)
+        if rev_reuse_err is not None:
+            return _err(rev_reuse_err)
+
         reviews = task.setdefault("reviews", [])
         round_num = args.round if args.round is not None else len(reviews) + 1
         now = utc_now()
@@ -844,6 +960,7 @@ def cmd_record_review(args: argparse.Namespace, state_path: Path) -> int:
             _build_review_entry(
                 workers=workers, owner_name=owner_name, reviewer=reviewer,
                 result=args.result, review_file=args.review_file, round_num=round_num, now=now,
+                lens=lens,
             )
         )
         task["rejection_rounds"] = int(task.get("rejection_rounds", 0)) + 1 if args.result == "fail" else 0
@@ -872,7 +989,8 @@ def cmd_record_review(args: argparse.Namespace, state_path: Path) -> int:
 
     loop_breaker = rej >= 3
     print(json.dumps({
-        "task": args.task, "reviewer": reviewer, "result": args.result, "round": int(round_num),
+        "task": args.task, "reviewer": reviewer, "result": args.result, "lens": lens,
+        "round": int(round_num),
         "consecutive_rejection_rounds": rej, "loop_breaker_triggered": loop_breaker,
         "needs_arch_challenge": needs_challenge,
     }, indent=2))
@@ -988,16 +1106,27 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
         if reviewer == owner_name:
             return _err(f"Self-review rejected for task '{args.id}'. Reviewer '{reviewer}' matches owner_worker.")
 
+        lens = str(getattr(args, "lens", None) or "general").strip() or "general"
+        rev_reuse_err = _check_reviewer_reuse(data, task, args.id, reviewer, lens)
+        if rev_reuse_err is not None:
+            return _err(rev_reuse_err)
+        reuse_err = check_author_reuse_transition(data, task, target_status="done")
+        if reuse_err is not None:
+            return _err(reuse_err)
+
         if skip_file_check:
             task["file_check_skipped_reason"] = skip_reason
 
         verify_log_arg = getattr(args, "verify_log", None)
         check_files_flag = bool(getattr(args, "check_files", False))
         check_code_flag = bool(getattr(args, "check_code", False))
+        vcs = str(data.get("vcs") or "git").strip().lower()
+        bound_repo = bool(str(data.get("repo_dir") or "").strip())
         auto_check_files = (
             not check_files_flag
-            and bool(str(data.get("repo_dir") or "").strip())
+            and bound_repo
             and any(str(f).strip() for f in task.get("files", []))
+            and vcs in ("git", "snapshot")
             and not skip_file_check
             and not str(task.get("file_check_skipped_reason") or "").strip()
             and not _has_relevant_file_check_pass(task)
@@ -1033,6 +1162,7 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
             f_pass, c_pass, reports, chk_err = _run_optional_checks(
                 args=args, data=data, allowed_scopes=allowed_scopes, state_path=state_path,
                 check_files=eff_check_files, check_code=check_code_flag, cwd=None, log_dir=None,
+                task_id=args.id,
             )
             if chk_err is not None:
                 return _err(chk_err)
@@ -1066,9 +1196,12 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
         if bool(getattr(args, "repro_checked", False)):
             task["repro_checked"] = True
 
-        stale_err, stale_override = _check_merge_queue_base(args, data, task)
-        if stale_err is not None:
-            return _err(stale_err)
+        stale_err: str | None = None
+        stale_override: tuple[str, str, str] | None = None
+        if vcs == "git":
+            stale_err, stale_override = _check_merge_queue_base(args, data, task)
+            if stale_err is not None:
+                return _err(stale_err)
 
         reviews = task.setdefault("reviews", [])
         round_num = args.round if args.round is not None else len(reviews) + 1
@@ -1077,6 +1210,7 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
             _build_review_entry(
                 workers=workers, owner_name=owner_name, reviewer=reviewer,
                 result="pass", review_file=args.review_file, round_num=round_num, now=now,
+                lens=lens,
             )
         )
         task["rejection_rounds"] = 0
@@ -1122,7 +1256,7 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
             atomic_write_text(Path(args.render_out), markdown)
 
     print(json.dumps({
-        "task": args.id, "status": "done", "reviewer": reviewer, "result": "pass",
+        "task": args.id, "status": "done", "reviewer": reviewer, "result": "pass", "lens": lens,
         "round": int(round_num), "commit": task.get("commit"), "owner_worker": owner_name,
         "worker_killed": worker_killed, "worker_kill_skipped_reason": worker_kill_skipped_reason,
         "seq": args.seq, "rendered_to": Path(args.render_out).as_posix() if args.render_out else None,

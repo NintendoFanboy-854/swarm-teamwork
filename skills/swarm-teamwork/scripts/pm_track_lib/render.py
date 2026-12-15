@@ -223,14 +223,17 @@ def render_progress_markdown(
             for rid, rec in requirements.items()
             if isinstance(rec, dict) and rec.get("status") == "active" and rec.get("kind") == "must"
         ]
-        must_done = sum(
-            1
-            for rid in must_reqs
-            if any(
-                t.get("status") == "done" and isinstance(t.get("reqs"), list) and rid in t["reqs"]
-                for t in active_tasks.values()
-            )
-        )
+        must_done = 0
+        for rid in must_reqs:
+            linked_must = [
+                tid
+                for tid, t in active_tasks.items()
+                if isinstance(t.get("reqs"), list) and rid in t["reqs"]
+            ]
+            if linked_must and all(
+                active_tasks[tid].get("status") == "done" for tid in linked_must
+            ):
+                must_done += 1
         lines.append(f"| MUST Requirements Verified | `{must_done}/{len(must_reqs)}` |")
     lines.append(f"| Replaced or Cancelled Tasks | `{inactive_tasks_count}` |")
     lines.append(f"| Active Milestone Scope | {escape_md_cell(scope_label)} |")
@@ -280,7 +283,7 @@ def render_progress_markdown(
             linked_str = ", ".join(linked) or "-"
             if rec.get("kind") == "wont" or rec.get("status") == "dropped":
                 ver_str = "n/a"
-            elif any(active_tasks[tid].get("status") == "done" for tid in linked):
+            elif linked and all(active_tasks[tid].get("status") == "done" for tid in linked):
                 ver_str = "yes"
             else:
                 ver_str = "no"
@@ -738,20 +741,34 @@ def render_progress_markdown(
             base = metrics_baselines[m_name]
             if not isinstance(base, dict):
                 continue
-            op = str(base.get("op") or "min")
-            target = float(base.get("target", 0.0))
             unit = str(base.get("unit") or "-")
-            sym = ">=" if op == "min" else "<="
             meas = latest_measured.get(m_name)
-            if meas is None:
-                meas_str, st_str = "-", "unmeasured"
+            if base.get("min_target") is not None and base.get("max_target") is not None:
+                min_t = float(base["min_target"])
+                max_t = float(base["max_target"])
+                rule_str = "range"
+                target_str = f"[{min_t:g}, {max_t:g}]"
+                if meas is None:
+                    meas_str, st_str = "-", "unmeasured"
+                else:
+                    val = meas[1]
+                    passed = (val >= min_t - EPSILON) and (val <= max_t + EPSILON)
+                    meas_str = f"{val:g}"
+                    st_str = "`PASS`" if passed else "`FAIL`"
             else:
-                val = meas[1]
-                passed = (val >= target - EPSILON) if op == "min" else (val <= target + EPSILON)
-                meas_str = f"{val:g}"
-                st_str = "`PASS`" if passed else "`FAIL`"
+                op = str(base.get("op") or "min")
+                target = float(base.get("target", 0.0))
+                rule_str = ">=" if op == "min" else "<="
+                target_str = f"{target:g}"
+                if meas is None:
+                    meas_str, st_str = "-", "unmeasured"
+                else:
+                    val = meas[1]
+                    passed = (val >= target - EPSILON) if op == "min" else (val <= target + EPSILON)
+                    meas_str = f"{val:g}"
+                    st_str = "`PASS`" if passed else "`FAIL`"
             lines.append(
-                f"| {format_md_code(m_name)} | `{sym}` | `{target:g}` | {escape_md_cell(unit)} | {meas_str} | {st_str} |"
+                f"| {format_md_code(m_name)} | `{rule_str}` | `{target_str}` | {escape_md_cell(unit)} | {meas_str} | {st_str} |"
             )
     lines.append("")
 

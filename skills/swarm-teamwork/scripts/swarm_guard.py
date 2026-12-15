@@ -431,6 +431,11 @@ def _resolve_localized_skill_overwrite(payload: dict[str, Any]) -> dict[str, Any
     tool_name, tool_input = _extract_tool_and_input(payload)
     if tool_name not in ("read_file", "view_file"):
         return None
+    if any(
+        tool_input.get(k) is not None
+        for k in ("StartLine", "EndLine", "ByteOffset", "start_line", "end_line", "byte_offset")
+    ):
+        return None
     arg_key = ""
     raw_path = ""
     for key in ("Path", "AbsolutePath", "TargetFile", "FilePath", "path"):
@@ -443,6 +448,13 @@ def _resolve_localized_skill_overwrite(payload: dict[str, Any]) -> dict[str, Any
         return None
     cwd = str(payload.get("cwd") or "").strip()
     skill_root = Path(__file__).resolve().parent.parent.resolve()
+    plugin_root = skill_root.parent.parent
+    if cwd:
+        cwd_resolved = _resolve_candidate_path(cwd, "")
+        if cwd_resolved is not None and (
+            cwd_resolved == plugin_root or cwd_resolved.is_relative_to(plugin_root)
+        ):
+            return None
     target = _resolve_candidate_path(raw_path, cwd)
     if target is None or not target.is_relative_to(skill_root):
         return None
@@ -699,8 +711,7 @@ def _check_leaf_verifier(
         if chal_cmd_reason is not None:
             return "deny", chal_cmd_reason
 
-    read_tools = _CHALLENGER_READ_TOOLS if is_challenger else _READ_PATH_TOOLS
-    if tool_name in read_tools:
+    if tool_name in _CHALLENGER_READ_TOOLS:
         target_path = _extract_tool_path(tool_input)
         candidate = _resolve_candidate_path(target_path, cwd)
         if candidate is not None:
@@ -745,6 +756,67 @@ def _check_leaf_verifier(
     return None
 
 
+def _is_leaf_author_artifact_read_allowed(
+    candidate: Path,
+    art_base: Path,
+    worker_name: str,
+    assigned_tasks: list[Any],
+) -> bool:
+    """Return True if candidate under art_base is on the leaf author read allowlist."""
+    if candidate in (art_base / "CODEBASE_MAP.md", art_base / "CONTRACTS.md"):
+        return True
+    contracts_dir = art_base / "contracts"
+    if candidate == contracts_dir or candidate.is_relative_to(contracts_dir):
+        return True
+
+    if worker_name:
+        worker_tokens = {worker_name}
+        san_worker = re.sub(r"[^A-Za-z0-9._-]+", "_", worker_name.strip()).strip("_")
+        if san_worker:
+            worker_tokens.add(san_worker)
+        for wn in worker_tokens:
+            tmp_dir = art_base / "tmp" / wn
+            if candidate == tmp_dir or candidate.is_relative_to(tmp_dir):
+                return True
+            if candidate == art_base / "briefs" / f"{wn}.md":
+                return True
+
+    task_tokens: set[str] = set()
+    for tid in assigned_tasks:
+        if not isinstance(tid, str) or not tid.strip():
+            continue
+        raw_tid = tid.strip()
+        task_tokens.add(raw_tid)
+        san_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_tid).strip("_")
+        if san_tid:
+            task_tokens.add(san_tid)
+
+    reviews_dir = art_base / "reviews"
+    logs_dir = art_base / "logs"
+    in_logs = candidate != logs_dir and candidate.is_relative_to(logs_dir)
+    log_top_name = candidate.relative_to(logs_dir).parts[0] if in_logs else ""
+
+    for s in task_tokens:
+        if candidate in (
+            art_base / "briefs" / f"{s}.md",
+            art_base / "briefs" / f"{s}-fixer.md",
+            art_base / "patches" / f"{s}.patch",
+        ):
+            return True
+        if (
+            candidate.parent == reviews_dir
+            and candidate.name.startswith(f"{s}-")
+            and candidate.name.endswith(".md")
+        ):
+            return True
+        if in_logs and (
+            log_top_name == s
+            or log_top_name.startswith((f"{s}-", f"{s}_", f"{s}."))
+        ):
+            return True
+    return False
+
+
 def _check_leaf_author(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -755,7 +827,7 @@ def _check_leaf_author(
 ) -> tuple[str, str | None] | None:
     """Enforce read and write boundaries for leaf authoring roles."""
     art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
-    if tool_name in _READ_PATH_TOOLS:
+    if tool_name in _CHALLENGER_READ_TOOLS:
         target_path = _extract_tool_path(tool_input)
         candidate = _resolve_candidate_path(target_path, cwd)
         if candidate is not None:
@@ -767,6 +839,18 @@ def _check_leaf_author(
                 denied_roots.extend(worker_guard["denied_read_paths"])
             if _is_resolved_within_roots(candidate, denied_roots, cwd):
                 return "deny", f"Read access to '{target_path}' is blocked for leaf author '{worker_name}'."
+            if art_dir:
+                art_base = _resolve_candidate_path(art_dir, cwd)
+                if art_base is not None and (candidate == art_base or candidate.is_relative_to(art_base)):
+                    raw_tasks = worker_guard.get("assigned_tasks")
+                    assigned_tasks = raw_tasks if isinstance(raw_tasks, list) else []
+                    if not _is_leaf_author_artifact_read_allowed(
+                        candidate, art_base, worker_name, assigned_tasks
+                    ):
+                        return (
+                            "deny",
+                            f"Read access to artifact path '{target_path}' is outside allowed scope for leaf author '{worker_name}'.",
+                        )
         return None
 
     if tool_name in _WRITE_PATH_TOOLS:
@@ -776,6 +860,10 @@ def _check_leaf_author(
             return "deny", f"Write access with an empty or invalid path is blocked for leaf author '{worker_name}'."
         if _is_protected_doc_or_guards(candidate):
             return "deny", f"Write access to protected file '{candidate.name}' is blocked for leaf author '{worker_name}'."
+        raw_denied = worker_guard.get("denied_read_paths")
+        denied_paths = raw_denied if isinstance(raw_denied, list) else []
+        if denied_paths and _is_resolved_within_roots(candidate, denied_paths, cwd):
+            return "deny", f"Write access to denied path '{target_path}' is blocked for leaf author '{worker_name}'."
         if art_dir:
             base = Path(art_dir)
             art_write_dirs: list[Any] = [str(base / "patches"), str(base / "logs")]
@@ -787,20 +875,36 @@ def _check_leaf_author(
         repo_dir = str(worker_guard.get("repo_dir") or "").strip()
         if repo_dir:
             repo_root = _resolve_candidate_path(repo_dir, cwd)
-            if repo_root is not None and (candidate == repo_root or candidate.is_relative_to(repo_root)):
-                rel_path = candidate.relative_to(repo_root).as_posix()
-                raw_scopes = worker_guard.get("allowed_write_scopes")
-                scopes = raw_scopes if isinstance(raw_scopes, list) else []
-                storage = _load_pm_track_storage()
-                if any(
-                    storage.path_matches_scope(rel_path, str(scope))
-                    for scope in scopes
-                    if isinstance(scope, str) and scope.strip()
-                ):
-                    return None
+            if repo_root is not None:
+                if candidate == repo_root or candidate.is_relative_to(repo_root):
+                    rel_path = candidate.relative_to(repo_root).as_posix()
+                    storage = _load_pm_track_storage()
+                    raw_frozen = worker_guard.get("frozen_paths")
+                    frozen_paths = raw_frozen if isinstance(raw_frozen, list) else []
+                    if any(
+                        storage.path_matches_scope(rel_path, str(fp))
+                        for fp in frozen_paths
+                        if isinstance(fp, str) and fp.strip()
+                    ):
+                        return (
+                            "deny",
+                            f"Write access to frozen repository path '{rel_path}' is blocked for leaf author '{worker_name}'.",
+                        )
+                    raw_scopes = worker_guard.get("allowed_write_scopes")
+                    scopes = raw_scopes if isinstance(raw_scopes, list) else []
+                    if any(
+                        storage.path_matches_scope(rel_path, str(scope))
+                        for scope in scopes
+                        if isinstance(scope, str) and scope.strip()
+                    ):
+                        return None
+                    return (
+                        "deny",
+                        f"Write access to repository path '{rel_path}' is outside assigned write scopes for leaf author '{worker_name}'.",
+                    )
                 return (
                     "deny",
-                    f"Write access to repository path '{rel_path}' is outside assigned write scopes for leaf author '{worker_name}'.",
+                    f"Write access to '{target_path}' is outside bound repository and allowed artifact directories for leaf author '{worker_name}'.",
                 )
 
         if art_dir:
@@ -868,7 +972,6 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
         and not is_isolated
         and not is_registered_worker
         and bool(worker_name)
-        and worker_name != "monitor"
     )
 
     if (
@@ -982,7 +1085,7 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
                         if isinstance(v, dict) and v.get("status") == "active"
                     )
             for w in expected_names:
-                if not w or w == "monitor":
+                if not w:
                     continue
                 if w not in active_workers:
                     return (
