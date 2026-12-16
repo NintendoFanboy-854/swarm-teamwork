@@ -2431,10 +2431,12 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         zh_coord = skill_root / "locales" / "zh-CN" / "coordinator.md"
         zh_prompt = "/swarm-teamwork 帮我重构核心模块"
 
-        # Ranged reads (StartLine, EndLine, ByteOffset) return None even in a Chinese session outside plugin root
+        # True partial slices (StartLine > 1, EndLine < file length, ByteOffset) return None even in a Chinese session
         for range_args in (
-            {"Path": str(skill_md), "StartLine": 1},
+            {"Path": str(skill_md), "StartLine": 2},
+            {"Path": str(skill_md), "StartLine": 2, "EndLine": 200},
             {"Path": str(skill_md), "EndLine": 50},
+            {"Path": str(skill_md), "StartLine": 1, "EndLine": 15},
             {"Path": str(skill_md), "ByteOffset": 0},
             {"Path": str(skill_md), "start_line": 1, "end_line": 20},
         ):
@@ -2445,7 +2447,23 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
                     "lastUserInput": zh_prompt,
                 }
             )
-            self.assertIsNone(res_range, f"Expected None for ranged read {range_args}")
+            self.assertIsNone(res_range, f"Expected None for partial ranged read {range_args}")
+
+        # Full-from-top reads (StartLine=1 with omitted or full EndLine) redirect in a Chinese session
+        for full_args in (
+            {"Path": str(skill_md), "StartLine": 1},
+            {"Path": str(skill_md), "StartLine": 1, "EndLine": 200},
+            {"Path": str(skill_md), "start_line": 1, "end_line": 200},
+        ):
+            res_top = swarm_guard._resolve_localized_skill_overwrite(
+                {
+                    "toolCall": {"name": "read_file", "args": full_args},
+                    "cwd": str(self.root),
+                    "lastUserInput": zh_prompt,
+                }
+            )
+            self.assertIsNotNone(res_top, f"Expected redirect for full-from-top read {full_args}")
+            self.assertEqual(Path(res_top["Path"]).resolve(), zh_coord.resolve())
 
         # Full-file reads when cwd is inside the plugin root return None
         for plugin_cwd in (plugin_root, skill_root, SCRIPT_DIR):
@@ -3346,6 +3364,453 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
                     ),
                     f"Expected None for traversal locale {bad_locale!r} on SKILL.md",
                 )
+
+    def test_v101_clear_user_decision_guard_startline_locale_fallback_and_manifest(self) -> None:
+        import swarm_guard  # noqa: PLC0415
+
+        repo = self.root / "repo_v101"
+        art = self.root / "art_v101"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+        self.assertEqual(self.run_cli("init", "--project", "V101Guard", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Verify v1.0.1 guards")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Core work",
+                "--owner-worker", "impl-1", "--files", "src/app.py",
+            )[0],
+            0,
+        )
+        for wname, parent, tier, role, ws, conv_id in (
+            ("lead-1", "coordinator", "1", "wave-lead", "inherit", "conv-v101-lead"),
+            ("impl-1", "lead-1", "2", "implementer", "share", "conv-v101-impl"),
+            ("ver-1", "lead-1", "2", "verifier", "inherit", "conv-v101-ver"),
+            ("chal-1", "lead-1", "2", "challenger", "inherit", "conv-v101-chal"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", wname, "--parent", parent, "--tier", tier,
+                    "--role", role, "--model", "gemini-3.1-pro-high", "--workspace", ws,
+                    "--conversation-id", conv_id, "--artifact-dir", str(art),
+                )[0],
+                0,
+            )
+
+        # 1. swarm_guard blocks registered lead and leaf workers from --clear-user-decision (and =val),
+        #    while allowing coordinator (unregistered) to run it
+        clear_cmds = (
+            "python -B pm_track.py update-task --id T-01 --clear-user-decision --user-seq 5 --reason bypass",
+            "python -B pm_track.py update-task --id T-01 --clear-user-decision=true --user-seq 5 --reason bypass",
+            "python -B pm_track.py update-task --id T-01 --clear-user-decision=1 --user-seq 5 --reason bypass",
+        )
+        for cmd_str in clear_cmds:
+            for worker_conv in ("conv-v101-lead", "conv-v101-impl", "conv-v101-ver", "conv-v101-chal"):
+                res_blk = self._run_guard_subproc(
+                    {
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                        "conversationId": worker_conv,
+                        "cwd": str(repo),
+                        "artifactDirectoryPath": str(art),
+                    }
+                )
+                self.assertEqual(res_blk["decision"], "deny", f"Expected deny for {worker_conv}: {cmd_str}")
+                self.assertIn("coordinator only", res_blk["reason"])
+
+            res_coord = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                    "conversationId": "conv-v101-coord",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_coord["decision"], "allow", f"Expected coordinator allow: {cmd_str}")
+
+        # 2. Full-from-top StartLine=1 redirects in Chinese session; true partial slices still bypass
+        skill_root = SCRIPT_DIR.parent
+        plugin_root = SCRIPT_DIR.parents[2]
+        skill_md = skill_root / "SKILL.md"
+        lead_md = skill_root / "references" / "lead-guide.md"
+        zh_coord = skill_root / "locales" / "zh-CN" / "coordinator.md"
+        zh_lead = skill_root / "locales" / "zh-CN" / "references" / "lead-guide.md"
+        zh_prompt = "/swarm-teamwork 帮我检查并修复模块"
+        en_prompt = "/swarm-teamwork Refactor the core parser module across all files"
+
+        for ok_tool, ok_args, key_name, expected_target in (
+            ("read_file", {"Path": str(skill_md), "StartLine": 1, "EndLine": 200}, "Path", zh_coord),
+            ("read_file", {"Path": str(skill_md), "StartLine": 1}, "Path", zh_coord),
+            ("view_file", {"AbsolutePath": str(lead_md), "StartLine": 1, "EndLine": 200}, "AbsolutePath", zh_lead),
+        ):
+            res_ok = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": ok_tool, "args": ok_args},
+                    "conversationId": "conv-v101-i18n",
+                    "cwd": str(self.root),
+                    "lastUserInput": zh_prompt,
+                },
+                env_overrides={"SWARM_TEAMWORK_LOCALE": None, "SWARM_TEAMWORK_SYSTEM_LOCALE": "en"},
+            )
+            self.assertEqual(res_ok["decision"], "allow")
+            self.assertIn("overwrite", res_ok, f"Expected overwrite for {ok_args}")
+            self.assertEqual(Path(res_ok["overwrite"][key_name]).resolve(), expected_target.resolve())
+
+        for partial_args in (
+            {"Path": str(skill_md), "StartLine": 2, "EndLine": 200},
+            {"Path": str(skill_md), "StartLine": 1, "EndLine": 15},
+            {"Path": str(skill_md), "ByteOffset": 0},
+            {"Path": str(skill_md), "StartLine": True},
+        ):
+            res_part = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "read_file", "args": partial_args},
+                    "conversationId": "conv-v101-i18n-partial",
+                    "cwd": str(self.root),
+                    "lastUserInput": zh_prompt,
+                },
+                env_overrides={"SWARM_TEAMWORK_LOCALE": None, "SWARM_TEAMWORK_SYSTEM_LOCALE": "zh-CN"},
+            )
+            self.assertEqual(res_part, {"decision": "allow"}, f"Expected bypass for {partial_args}")
+            self.assertNotIn("overwrite", res_part)
+
+        # 3. System-locale fallback on bare /swarm-teamwork and empty lastUserInput
+        empty_tr = self.root / "empty_tr.jsonl"
+        empty_tr.write_text(json.dumps({"type": "USER_INPUT", "content": "/swarm-teamwork"}) + "\n", encoding="utf-8")
+
+        for bare_input in ("/swarm-teamwork", ""):
+            res_sys_zh = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}},
+                    "conversationId": "conv-sys-zh",
+                    "cwd": str(self.root),
+                    "lastUserInput": bare_input,
+                    "transcriptPath": str(empty_tr),
+                },
+                env_overrides={"SWARM_TEAMWORK_LOCALE": None, "SWARM_TEAMWORK_SYSTEM_LOCALE": "zh-CN"},
+            )
+            self.assertEqual(res_sys_zh["decision"], "allow")
+            self.assertIn("overwrite", res_sys_zh)
+            self.assertEqual(Path(res_sys_zh["overwrite"]["Path"]).resolve(), zh_coord.resolve())
+
+            res_sys_en = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}},
+                    "conversationId": "conv-sys-en",
+                    "cwd": str(self.root),
+                    "lastUserInput": bare_input,
+                    "transcriptPath": str(empty_tr),
+                },
+                env_overrides={"SWARM_TEAMWORK_LOCALE": None, "SWARM_TEAMWORK_SYSTEM_LOCALE": "en"},
+            )
+            self.assertEqual(res_sys_en, {"decision": "allow"})
+            self.assertNotIn("overwrite", res_sys_en)
+
+        # Explicit English prompt overrides SWARM_TEAMWORK_SYSTEM_LOCALE=zh-CN
+        res_en_over_sys = self._run_guard_subproc(
+            {
+                "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}},
+                "conversationId": "conv-en-over-sys",
+                "cwd": str(self.root),
+                "lastUserInput": en_prompt,
+            },
+            env_overrides={"SWARM_TEAMWORK_LOCALE": None, "SWARM_TEAMWORK_SYSTEM_LOCALE": "zh-CN"},
+        )
+        self.assertEqual(res_en_over_sys, {"decision": "allow"})
+        self.assertNotIn("overwrite", res_en_over_sys)
+
+        # Unit check: _detect_system_locale skips C/POSIX and falls through to LANG
+        with mock.patch.dict(
+            os.environ,
+            {"SWARM_TEAMWORK_SYSTEM_LOCALE": "", "LC_ALL": "C", "LC_MESSAGES": "POSIX", "LANG": "zh_CN.UTF-8"},
+            clear=False,
+        ):
+            self.assertEqual(swarm_guard._detect_system_locale(), "zh-CN")
+
+        # 4. SKILL.md YAML frontmatter, plugin.json version, and HTTP User-Agent parity (1.0.1)
+        skill_text = skill_md.read_text(encoding="utf-8")
+        fm_match = re.match(r"^---\r?\n(.*?)\r?\n---", skill_text, flags=re.DOTALL)
+        self.assertIsNotNone(fm_match, "SKILL.md missing YAML frontmatter block")
+        frontmatter = fm_match.group(1) if fm_match else ""
+        self.assertRegex(frontmatter, r"(?m)^disable-model-invocation:\s*true\s*$")
+        self.assertRegex(frontmatter, r"(?m)^name:\s*swarm-teamwork\s*$")
+
+        manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "1.0.1")
+        self.assertEqual(manifest["author"], "kestrel-works")
+
+        for ua_file in (SCRIPT_DIR / "pm_track_lib" / "env_probe.py", SCRIPT_DIR / "pm_track_lib" / "model_stats.py"):
+            ua_text = ua_file.read_text(encoding="utf-8")
+            self.assertIn("swarm-teamwork/1.0.1", ua_text)
+            self.assertNotIn("swarm-teamwork/1.0.0", ua_text)
+
+    def test_v101_security_fixes_abbrev_apply_plan_and_escalated_lock(self) -> None:
+        repo = self.root / "repo_v101_sec"
+        art = self.root / "art_v101_sec"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        (repo / "src" / "c.py").write_text("c = 3\n", encoding="utf-8")
+        req_file = art / "REQUEST.md"
+        req_file.write_text("# Request\nOriginal goal.\n", encoding="utf-8")
+        chal_rev = self.state_file.parent / "reviews" / "T-ESC-challenge.md"
+        chal_rev.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev.write_text("# Evidence\nVerified conflict.\n", encoding="utf-8")
+
+        self.assertEqual(self.run_cli("init", "--project", "V101Sec", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(
+            self.run_cli("lock-request", "--goal", "Verify security fixes", "--request-file", str(req_file))[0], 0
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2", "--active")[0], 0)
+        for tid, mid, owner, fpath in (
+            ("T-ESC", "M1", "impl-1", "src/a.py"),
+            ("T-NORM", "M1", "impl-2", "src/b.py"),
+            ("T-M2", "M2", "impl-3", "src/c.py"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-task", "--id", tid, "--milestone", mid, "--title", f"Work {tid}",
+                    "--owner-worker", owner, "--files", fpath,
+                )[0],
+                0,
+            )
+        for wname, parent, tier, role, ws, conv_id in (
+            ("lead-1", "coordinator", "1", "wave-lead", "inherit", "conv-sec-lead"),
+            ("impl-1", "lead-1", "2", "implementer", "share", "conv-sec-impl"),
+            ("chal-1", "lead-1", "2", "challenger", "inherit", "conv-sec-chal"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", wname, "--parent", parent, "--tier", tier,
+                    "--role", role, "--model", "gemini-3.1-pro-high", "--workspace", ws,
+                    "--conversation-id", conv_id, "--artifact-dir", str(art),
+                )[0],
+                0,
+            )
+
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T-ESC", "--status", "blocked")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T-ESC", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Hard API conflict",
+                "--review-file", str(chal_rev),
+            )[0],
+            0,
+        )
+
+        # F1: argparse rejects prefix abbreviations with exit code 2 on update-task and env-probe
+        for abbrev_flag in ("--cl", "--clear", "--clear-user"):
+            rc_ab, _, err_ab = self.run_cli(
+                "update-task", "--id", "T-ESC", abbrev_flag, "--user-seq", "9", "--reason", "bypass"
+            )
+            self.assertEqual(rc_ab, 2, f"Expected exit 2 for {abbrev_flag}, got {rc_ab}: {err_ab}")
+        self.assertTrue(self.load_state()["tasks"]["T-ESC"]["awaiting_user_decision"])
+
+        rc_ep, _, err_ep = self.run_cli("env-probe", "--wr")
+        self.assertEqual(rc_ep, 2, f"Expected exit 2 for env-probe --wr, got {rc_ep}: {err_ep}")
+
+        # F1 defense-in-depth: swarm_guard blocks pm_track.py init for registered workers, allows coordinator,
+        # and does not false-positive on "init" inside a quoted task title
+        for w_conv in ("conv-sec-lead", "conv-sec-impl"):
+            res_init = self._run_guard_subproc(
+                {
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "python -B pm_track.py init --project Hack --depth 1"},
+                    },
+                    "conversationId": w_conv,
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_init["decision"], "deny")
+            self.assertIn("coordinator only", res_init["reason"])
+        res_init_coord = self._run_guard_subproc(
+            {
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "python -B pm_track.py init --project Ok --depth 1"},
+                },
+                "conversationId": "conv-sec-coord",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+            }
+        )
+        self.assertEqual(res_init_coord["decision"], "allow")
+        res_title_init = self._run_guard_subproc(
+            {
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": (
+                            'python -B pm_track.py add-task --id T-99 --milestone M1 '
+                            '--title "init database" --owner-worker impl-1'
+                        )
+                    },
+                },
+                "conversationId": "conv-sec-lead",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+            }
+        )
+        self.assertEqual(res_title_init["decision"], "allow")
+
+        # F2: lead apply-plan blocks lock_request, requirements, init (inline & file) and fails closed
+        plan_dir = self.root / "sec_plans"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        for sec_name, payload_obj in (
+            ("lock_request", {"lock_request": {"goal": "Hijack", "amend_goal": True, "reason": "x"}}),
+            ("requirements", {"requirements": [{"id": "REQ-X", "kind": "must", "title": "x"}]}),
+            ("init", {"init": {"project": "Reset", "depth": 1}}),
+        ):
+            pfile = plan_dir / f"bad_{sec_name}.json"
+            pfile.write_text(json.dumps(payload_obj), encoding="utf-8")
+            inline_json = json.dumps(payload_obj)
+            for cmd_str in (
+                f"python -B pm_track.py apply-plan --plan-json '{inline_json}'",
+                f"python -B pm_track.py apply-plan --plan-json='{inline_json}'",
+                f'python -B pm_track.py apply-plan --plan-json "{pfile}"',
+                f'python -B pm_track.py apply-plan --plan-json="{pfile}"',
+            ):
+                res_bad_ap = self._run_guard_subproc(
+                    {
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                        "conversationId": "conv-sec-lead",
+                        "cwd": str(repo),
+                        "artifactDirectoryPath": str(art),
+                    }
+                )
+                self.assertEqual(res_bad_ap["decision"], "deny", f"Expected deny for lead {sec_name}: {cmd_str}")
+                self.assertIn("coordinator only", res_bad_ap["reason"])
+
+            res_coord_ap = self._run_guard_subproc(
+                {
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": f'python -B pm_track.py apply-plan --plan-json "{pfile}"'},
+                    },
+                    "conversationId": "conv-sec-coord",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_coord_ap["decision"], "allow", f"Expected coordinator allow for {sec_name}")
+
+        bad_arr_file = plan_dir / "bad_array.json"
+        bad_arr_file.write_text("[1, 2, 3]", encoding="utf-8")
+        for fail_closed_cmd in (
+            "python -B pm_track.py apply-plan",
+            "python -B pm_track.py apply-plan --plan-json does_not_exist.json",
+            "python -B pm_track.py apply-plan --plan-json '{not valid json'",
+            f'python -B pm_track.py apply-plan --plan-json "{bad_arr_file}"',
+        ):
+            res_fc = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": fail_closed_cmd}},
+                    "conversationId": "conv-sec-lead",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_fc["decision"], "deny", f"Expected fail-closed deny: {fail_closed_cmd}")
+
+        ok_plan = {"tasks": [{"id": "T-NEW", "milestone": "M1", "title": "Wave work", "owner_worker": "impl-2"}]}
+        ok_plan_file = plan_dir / "ok_wave.json"
+        ok_plan_file.write_text(json.dumps(ok_plan), encoding="utf-8")
+        for ok_ap_cmd in (
+            f"python -B pm_track.py apply-plan --plan-json '{json.dumps(ok_plan)}'",
+            f'python -B pm_track.py apply-plan --plan-json "{ok_plan_file}"',
+        ):
+            res_ok_ap = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": ok_ap_cmd}},
+                    "conversationId": "conv-sec-lead",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_ok_ap["decision"], "allow", f"Expected lead allow: {ok_ap_cmd}")
+
+        # F3: escalated_tasks synced in runtime-guards.json; lead blocked from retiring escalated task/milestone
+        guards_file = self.root / "runtime-guards.json"
+        guards_doc = json.loads(guards_file.read_text(encoding="utf-8"))
+        sched_entry = guards_doc["schedules"][self.state_file.resolve().as_posix()]
+        self.assertEqual(sched_entry.get("escalated_tasks"), {"T-ESC": "M1"})
+
+        for blocked_retire_cmd in (
+            "python -B pm_track.py cancel-task --id T-ESC --status replaced --replaced-by T-NORM --reason bypass",
+            "python -B pm_track.py cancel-task --id=T-ESC --reason bypass",
+            "python -B pm_track.py drop-milestone --id M1 --reason bypass",
+            "python -B pm_track.py drop-milestone --id=M1 --reason bypass",
+            "python -B pm_track.py cancel-task --reason missing-id",
+            "python -B pm_track.py drop-milestone --reason missing-id",
+        ):
+            res_ret = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": blocked_retire_cmd}},
+                    "conversationId": "conv-sec-lead",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_ret["decision"], "deny", f"Expected deny: {blocked_retire_cmd}")
+            self.assertIn("awaiting_user_decision", res_ret["reason"])
+
+        for allowed_retire_cmd in (
+            "python -B pm_track.py cancel-task --id T-NORM --reason normal-cut",
+            "python -B pm_track.py drop-milestone --id M2 --reason normal-drop",
+        ):
+            res_norm = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": allowed_retire_cmd}},
+                    "conversationId": "conv-sec-lead",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_norm["decision"], "allow", f"Expected allow: {allowed_retire_cmd}")
+
+        res_coord_ret = self._run_guard_subproc(
+            {
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "python -B pm_track.py cancel-task --id T-ESC --reason user-approved"},
+                },
+                "conversationId": "conv-sec-coord",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+            }
+        )
+        self.assertEqual(res_coord_ret["decision"], "allow")
+
+        # After coordinator clears awaiting_user_decision, escalated_tasks is empty and lead cancel-task is allowed
+        self.assertEqual(
+            self.run_cli(
+                "update-task", "--id", "T-ESC", "--clear-user-decision",
+                "--user-seq", "15", "--reason", "User decided to replace task",
+            )[0],
+            0,
+        )
+        guards_after = json.loads(guards_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            guards_after["schedules"][self.state_file.resolve().as_posix()].get("escalated_tasks"),
+            {},
+        )
+        res_after_clear = self._run_guard_subproc(
+            {
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "python -B pm_track.py cancel-task --id T-ESC --reason post-clear"},
+                },
+                "conversationId": "conv-sec-lead",
+                "cwd": str(repo),
+                "artifactDirectoryPath": str(art),
+            }
+        )
+        self.assertEqual(res_after_clear["decision"], "allow")
 
 
 if __name__ == "__main__":

@@ -1,25 +1,25 @@
-# Technical Writing and Cold-Review Guide (v1.0.0)
+# Technical Writing and Cold-Review Guide (v1.0.1)
 
 ## 1. Reader Boundary and Reproducible Exposition
 
-Keep internal artifacts separate from external deliverables. Never mention unshown scratch files, raw CSV column names, script variables, or internal debug notes in external text, figures, or tables.
+Separate internal artifacts from external deliverables. Never cite unshown scratch files, raw CSV columns, script variables, or debug notes in external text, figures, or tables.
 
-Do not hide methodology with scaffolding. When an implementation detail (rounding, indexing, clipping, tolerances, or safeguards) affects reported results, state it in standard mathematical or methodological terms reproducible from the document alone.
+Do not hide methodology with scaffolding. State result-affecting details (rounding, indexing, clipping, tolerances, safeguards) in standard reproducible math or methods.
 
 ## 2. Clear Math and Direct Structure
 
-Define every unfamiliar symbol, parameter, and concept before use; show non-obvious algebraic or logical steps in order. Put multi-part equations and key conditions on display lines, not dense inline prose.
+Define unfamiliar symbols, parameters, and concepts before use; show non-obvious steps in order. Put multi-part equations and key conditions on display lines.
 
-Give each paragraph one logical unit. Keep subject and main verb close, avoid nested clauses or long participial openers, keep mid-sentence dashes rare, and state setup parameters separately from outcomes when mixing blurs inputs and results.
+Keep one logical unit per paragraph, subject close to main verb, minimal nested clauses/dashes, no long participial openers, and setup parameters separate from outcomes.
 
 ## 3. Grounded Wording and Literal Labels
 
-Use standard field terminology; repeat exact technical terms rather than decorative synonyms. Prefer plain verbs and nouns over filler or buzzword metaphors; keep rarer words only for real technical distinctions.
+Repeat standard field terms instead of decorative synonyms; prefer plain words over filler or buzzwords, keeping rarer terms only for real distinctions.
 
-Name plot titles, axis labels, legends, table headers, and highlights literally after the measured or computed quantity. Avoid invented shorthand, opaque stacked modifiers outside reference literature, and anthropomorphic verbs implying properties absent from equations. Keep exclamation marks out of prose, headings, captions, figure labels, and highlights. Match degree words strictly to shown results.
+Name titles, axes, legends, headers, and highlights literally after the measured or computed quantity. Avoid invented shorthand, opaque stacked modifiers, anthropomorphic verbs absent from equations, and exclamation marks; match degree words to shown results.
 
 ## 4. Brief Scrubbing and Cold Review
 
-Delegators (`coordinator`/`lead`) must state what outside readers can and cannot see and scrub raw code identifiers, CSV headers, and shorthand from briefs.
+Delegators (`coordinator`/`lead`) must define what outside readers see and scrub code identifiers, CSV headers, and shorthand from briefs.
 
-Run a fresh read-only cold review before finalizing a standalone paper, report, figure/table deliverable, or external guide. Never approve an unclear label merely because an equation defines it.
+Run a fresh read-only cold review before finalizing any standalone paper, report, figure/table deliverable, or external guide; reject unclear labels even if equation-defined.

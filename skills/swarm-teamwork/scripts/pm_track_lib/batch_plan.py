@@ -15,6 +15,7 @@ from .gc_archive import _plan_and_apply_gc, list_linked_worktrees, render_handof
 from .model_stats import _merge_catalog_model_stats, compute_model_stats
 from .requirements import (
     _resolve_existing_file,
+    clear_awaiting_user_decision_tasks,
     default_request_anchor,
     has_unconfirmed_user_check,
     parse_blocked_domains,
@@ -605,6 +606,7 @@ def _apply_tasks(
             "competitive_group": _str(item.get("competitive_group")) or None,
             "status": "todo",
             "needs_arch_challenge": False,
+            "awaiting_user_decision": False,
             "challenge_reviews": [],
             "require_adversarial": bool(item.get("require_adversarial", False)),
             "require_cold_review": bool(item.get("require_cold_review", False)),
@@ -784,6 +786,10 @@ def _apply_lock_request(
         if finalized:
             detail += "; finalized"
         append_replan_log(data, "revise-provisional-goal", "request_anchor", detail, reason)
+        if bool(cfg.get("amend_goal", False)):
+            clear_awaiting_user_decision_tasks(
+                data, "unlocked by lock-request --amend-goal", reason, now
+            )
         return True
 
     existing_goal = _str(anchor.get("core_goal"))
@@ -837,6 +843,9 @@ def _apply_lock_request(
             "request_anchor",
             f"{existing_goal} -> {goal}",
             reason,
+        )
+        clear_awaiting_user_decision_tasks(
+            data, "unlocked by lock-request --amend-goal", reason, now
         )
         return True
 
@@ -1049,6 +1058,16 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
             return _err(
                 f"Cannot close milestone '{args.id}' before user intent is confirmed. "
                 f"Run 'confirm-intent --milestone {args.id} --note <text>' first."
+            )
+        esc_tids = sorted(
+            tid for tid, t in data.get("tasks", {}).items()
+            if isinstance(t, dict) and t.get("milestone") == args.id
+            and not is_task_inactive(t) and t.get("awaiting_user_decision") is True
+        )
+        if esc_tids:
+            return _err(
+                f"Cannot close milestone '{args.id}' while task(s) have awaiting_user_decision is True: "
+                f"{', '.join(esc_tids)}."
             )
 
         blockers = [

@@ -281,6 +281,12 @@ def check_schedule_schema(path: Path) -> list[str]:
                 conflicts.append(
                     f"{label}: tasks.{tid}.status is 'superseded' (use 'replaced' or 'cancelled')."
                 )
+            if "awaiting_user_decision" in task and not isinstance(
+                task.get("awaiting_user_decision"), bool
+            ):
+                conflicts.append(
+                    f"{label}: tasks.{tid}.awaiting_user_decision must be a boolean."
+                )
             for old_key, hint in _OBSOLETE_TASK_KEYS.items():
                 if old_key in task:
                     conflicts.append(
@@ -518,7 +524,8 @@ def _target_schema_summary() -> str:
         "  - task entries: id, milestone, title, owner_worker, files, deps, kind "
         "(feature|bugfix|refactor|spike|test|benchmark), competitive_group, "
         "status (todo|in_progress|in_review|done|blocked|replaced|cancelled), "
-        "needs_arch_challenge, challenge_reviews, require_adversarial, require_cold_review, "
+        "needs_arch_challenge, awaiting_user_decision (optional bool), challenge_reviews, "
+        "require_adversarial, require_cold_review, "
         "commit, verifications (with after_review_count, owner_model, code_check_passed, adversarial, probe_kind), "
         "reviews (with reviewer, result, review_file, round, timestamp, reviewer_model, author_model), "
         "rejection_rounds, created_at, updated_at.\n"

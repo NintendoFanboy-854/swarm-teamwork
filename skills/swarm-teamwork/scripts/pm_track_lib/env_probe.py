@@ -81,7 +81,7 @@ def _probe_pypi(url: str = _DEFAULT_PYPI_URL, timeout: float = _DEFAULT_PYPI_TIM
     req = urllib.request.Request(
         url,
         method="HEAD",
-        headers={"User-Agent": "swarm-teamwork/1.0.0"},
+        headers={"User-Agent": "swarm-teamwork/1.0.1"},
     )
     t0 = time.monotonic()
     try:

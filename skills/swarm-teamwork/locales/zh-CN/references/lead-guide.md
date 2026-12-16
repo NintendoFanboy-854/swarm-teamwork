@@ -1,11 +1,11 @@
-# 波次负责人指南（v1.0.0）
+# 波次负责人指南（v1.0.1）
 
 适用于 `program-lead`、`orch-m{N}`、`lead-<area>` 或 Block B `coordinator`。运行 `pm_track.py <cmd> --help` 查看全部 40 条子命令；需求或核心目标修改须上报 `@coordinator`。
 
 ## 1. 规划与简报
 
 - 使用 `pm_track.py view --active`（或 `--milestone`/`--task`）查看状态，替代直接读取完整 `schedule.json`。
-- 保持并行任务的 `--files` 互不重叠（A/B 对比使用 `--competitive-group <id>`），共享文件任务通过 `--deps` 排定先后。
+- 将计划视为可修订假设：仅细化当前活跃波次的具体任务，保持并行任务 `--files` 互不重叠（并行 A/B 探索使用 `--competitive-group <id>`），共享文件任务通过 `--deps` 排定先后。
 - 默认一任务一全新代理、一波次一全新负责人；结合 `validate` 复用指标与 `HANDOFF.md` 轮换长会话代理。
 - 在 `add-task` / `apply-plan` 中：多视角评审传入 `--review-lenses <csv>`，高风险任务传入 `--require-adversarial`，外部交付物传入 `--require-cold-review`。
 - 通过 `set-metric --name <n> [--min <v>] [--max <v>]` 登记指标阈值。先通过 `add-worker --task <tid>`（或 `apply-plan` 的 `workers` 数组）注册代理，再运行 `apply-plan --write-briefs`（任务 JSON 键 `external_deliverable`）或 `write-brief --external-deliverable` 生成简报，最后将返回的 `board_pointer` 传入 `swarm{action:"add"}` 派生代理。
@@ -14,7 +14,8 @@
 ## 2. 评审、架构挑战与合入
 
 - 收到 `FAIL` 时运行 `record-review --result fail`，用 `add-issue --blocking` 记录阻塞缺陷，并将第 1 轮局部修复派回 `@<author>`。
-- 触发 `needs_arch_challenge` 时派生全新 `challenger`，审阅其报告并运行 `resolve-challenge --decision <replan|continue>`（选 `replan` 时先更新契约或任务）。
+- 收到实现者因假设证伪或缺失依赖上报的 `[blocked]` 时，修订任务或契约（`update-task`、`add-task`、`cancel-task`、`drop-milestone`、`set-task-status --reopen --reason`），或在怀疑需求与现实冲突时派生只读 `challenger`，切勿强推原简报。
+- 触发 `needs_arch_challenge` 或 `[blocked]` 现实冲突时派生全新 `challenger`，审阅其报告并运行 `resolve-challenge --decision <continue|replan|escalate-user>`（选 `replan` 时先更新契约或任务；选 `escalate-user` 须附 `--review-file`，并锁定 `awaiting_user_decision` 交由 `@coordinator` 上报用户）。
 - 合入前确认 `git status --short` 干净，合入提交以推进 `HEAD`，运行 `run-verify --check-files --check-code` 后执行 `complete-task`。
 
 ## 3. 清理、关闭波次与配额恢复

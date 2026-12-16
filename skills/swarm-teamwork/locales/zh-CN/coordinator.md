@@ -1,4 +1,4 @@
-# Swarm Teamwork 主控协调指南（v1.0.0）
+# Swarm Teamwork 主控协调指南（v1.0.1）
 
 在已确认的实时模型上使用 `schema_version` 4 状态协调原生多代理（旧版状态文件须在启动时干净重写；运行 `pm_track.py --help` 查看全部 40 条子命令）。
 
@@ -40,16 +40,18 @@
 1. **先初始化**：在派生任何 `explorer` 或 `critic` 前，依次运行 `check-schema`、`verify-hooks --use-cache`、`env-probe --write-python-path` 与 `pm_track.py init`。
 2. **模型与环境**：调用 `swarm{action:"models", all:true}` 并运行 `sync-models`，只读检查仓库（按需派生已注册的 `explorer`），向用户确认模型与推理档位。
 3. **意图澄清**：仅在 `[skip-interview]` 时跳过提问。区分核心问题与实现步骤，用分歧具体示例与 `wont` 排除项探测边界，需求草稿含糊时派生已注册的 `critic`。
-4. **Checkpoint 1**：运行 `add-req` 以及可选 `add-milestone --user-check`（`M0` 样板）或 `--confirm-before-activate`。展示汇总并暂停，销毁 Block A 代理后执行 `lock-request`（`M0` 经用户确认后运行 `confirm-intent` 转为永久锁定）。
+4. **Checkpoint 1**：运行 `add-req` 以及可选 `add-milestone --user-check`（`M0` 样板）或 `--confirm-before-activate`。若只读探测暴露用户前提与仓库/运行环境的冲突，须在 Checkpoint 1 直接汇报复现证据，切勿锁定错误目标；否则展示汇总并暂停，销毁 Block A 代理后执行 `lock-request`（`M0` 经用户确认后运行 `confirm-intent` 转为永久锁定）。
 
 ## Block B：迭代波次执行
 
 按 `lead-guide.md` 推进执行：
 
-1. **规划与派生**：先通过 `add-worker --task <tid>`（含 `monitor-m{N}`）或 `apply-plan` 中的 `workers` 数组注册代理，再通过 `apply-plan --write-briefs` 或 `write-brief` 生成简报，随后将 `board_pointer` 传入 `swarm{action:"add"}` 派生代理。设置 `title`，单独一行输出 `swarm add`/`status` 返回的留言板链接字符串（`open_board`）后调用 `swarm_wait`。
-2. **评审与外部文档**：盲审视觉/交互/评分标准时使用 `prepare-isolated-review`；外部独立交付物须启用 `--require-cold-review` 并附加 `technical-writing-guide.md`。
-3. **需求变更与挑战**：仅 `coordinator` 可在用户批准后运行 `lock-request --amend-goal` 或执行 `update-req`。触发 `needs_arch_challenge` 时派生全新 `challenger` 并记录 `resolve-challenge`。
-4. **波次收尾**：完成 `complete-task` 后自底向上销毁波次代理与 `monitor-m{N}`、登记 `kill-worker`，再执行 `close-milestone --id <mid> --seq <seq> --close-wave`。
+1. **波次规划**：采用**滚动波次规划**，将计划视为可修订假设；仅细化当前活跃波次的具体任务，后续里程碑保持粗略，并在 `M0`、波次关闭或假设被证伪后修订、裁剪或重开（`apply-plan`、`update-task`、`cancel-task`、`drop-milestone`、`activate-milestone --reopen`、`set-task-status --reopen`），避免预先锁死多波次瀑布计划。
+2. **注册与派生**：先通过 `add-worker --task <tid>`（含 `monitor-m{N}`）或 `apply-plan` 中的 `workers` 数组注册代理，再通过 `apply-plan --write-briefs` 或 `write-brief` 生成简报，随后将 `board_pointer` 传入 `swarm{action:"add"}` 派生代理。设置 `title`，单独一行输出 `swarm add`/`status` 返回的留言板链接字符串（`open_board`）后调用 `swarm_wait`。
+3. **评审与外部文档**：盲审视觉/交互/评分标准时使用 `prepare-isolated-review`；外部独立交付物须启用 `--require-cold-review` 并附加 `technical-writing-guide.md`。
+4. **需求变更与挑战**：仅 `coordinator` 可运行 `lock-request --amend-goal`（经用户批准）或 `update-req`。遇到 `needs_arch_challenge` 或 `blocked` 现实冲突时，派生全新 `challenger` 并执行 `resolve-challenge --decision <continue|replan|escalate-user>`。
+5. **现实冲突上报**：当决策为 `escalate-user`（独立 `challenger` 实测复现需求与现实或 `frozen_paths`/`wont` 冲突）时，停止绕过修改，直接向用户呈现复现证据与备选方案（`update-req`、`lock-request --amend-goal`、`cancel-task` 或 `update-task --clear-user-decision --user-seq <int> --reason <text>`）。
+6. **波次收尾**：完成 `complete-task` 后自底向上销毁波次代理与 `monitor-m{N}`、登记 `kill-worker`，再执行 `close-milestone --id <mid> --seq <seq> --close-wave`。
 
 ## Block C：终审与交付（Checkpoint 2）
 

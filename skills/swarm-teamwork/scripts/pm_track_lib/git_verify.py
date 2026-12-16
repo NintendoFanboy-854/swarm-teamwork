@@ -1105,7 +1105,16 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
             return _err(
                 f"Task '{args.id}' requires an architecture challenge review before completion. "
                 f"Spawn a fresh read-only challenger and run 'pm_track.py resolve-challenge --task {args.id} "
-                "--challenger <worker> --decision <replan|continue> --reason <text>'."
+                "--challenger <worker> --decision <replan|continue|escalate-user> --reason <text>'."
+            )
+
+        if task.get("awaiting_user_decision") is True:
+            return _err(
+                f"Task '{args.id}' has a challenger-verified requirement-vs-reality conflict "
+                "(awaiting_user_decision is True) and cannot be completed. Present the evidence "
+                "to the user; only coordinator may unlock it after user decision via 'update-req', "
+                "'lock-request --amend-goal', 'cancel-task', or "
+                f"'update-task --id {args.id} --clear-user-decision --user-seq <int> --reason <text>'."
             )
 
         owner_name = str(task.get("owner_worker", "")).strip()

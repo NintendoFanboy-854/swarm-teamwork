@@ -166,7 +166,7 @@ def _handle_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    file_parent = argparse.ArgumentParser(add_help=False)
+    file_parent = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     file_parent.add_argument(
         "-f",
         "--file",
@@ -178,6 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pm_track.py",
         description="Manage project schedule, validation checks, verification logs, and PROGRESS.md.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "-f",
@@ -554,7 +555,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated required metric names (replaces existing list).",
     )
-    p_utask.add_argument("--reason", default="plan update", help="Reason for the update (default: plan update).")
+    p_utask.add_argument(
+        "--clear-user-decision",
+        action="store_true",
+        help="Coordinator-only: clear awaiting_user_decision after user decision (requires positive --user-seq and --reason).",
+    )
+    p_utask.add_argument(
+        "--user-seq",
+        type=int,
+        default=None,
+        help="Positive integer user message sequence number authorizing --clear-user-decision.",
+    )
+    p_utask.add_argument(
+        "--reason",
+        default=None,
+        help="Reason for the update (default: plan update; required with --clear-user-decision).",
+    )
     p_utask.set_defaults(handler=cmd_update_task)
 
     p_ctask = sub.add_parser("cancel-task", parents=[file_parent], help="Mark a task as cancelled or replaced.")
@@ -686,9 +702,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_chal.add_argument("--task", required=True, help="Task ID.")
     p_chal.add_argument("--challenger", required=True, help="Registered worker name with role 'challenger'.")
-    p_chal.add_argument("--decision", choices=("replan", "continue"), required=True, help="Challenge decision.")
+    p_chal.add_argument(
+        "--decision",
+        choices=("replan", "continue", "escalate-user"),
+        required=True,
+        help="Challenge decision (replan, continue, or escalate-user).",
+    )
     p_chal.add_argument("--reason", required=True, help="Non-empty rationale for the challenge decision.")
-    p_chal.add_argument("--review-file", default=None, help="Optional path to challenger review report.")
+    p_chal.add_argument(
+        "--review-file",
+        default=None,
+        help="Path to challenger review report (required and non-empty for escalate-user).",
+    )
     p_chal.set_defaults(handler=cmd_resolve_challenge)
 
     p_comp = sub.add_parser(
@@ -989,6 +1014,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_view.add_argument("--task", default=None, help="Inspect a single task by ID.")
     p_view.add_argument("--json", action="store_true", help="Print structured JSON output.")
     p_view.set_defaults(handler=cmd_view)
+
+    for subparser in sub.choices.values():
+        subparser.allow_abbrev = False
 
     return parser
 

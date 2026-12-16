@@ -1058,6 +1058,14 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
         else:
             vcs, frozen_paths, denied_paths = _extract_project_vcs_and_paths(data)
             task_owners, in_progress_owners = _collect_active_task_owner_state(data)
+            raw_tasks = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
+            escalated_tasks = {
+                str(tid): str(t.get("milestone") or "").strip()
+                for tid, t in sorted(raw_tasks.items())
+                if isinstance(t, dict)
+                and not is_task_inactive(t)
+                and t.get("awaiting_user_decision") is True
+            }
             anchor = data.get("request_anchor")
             request_locked = bool(anchor.get("locked", False)) if isinstance(anchor, dict) else False
             schedule_entry: dict[str, Any] = {
@@ -1070,6 +1078,7 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
                 "denied_paths": denied_paths,
                 "task_owners": task_owners,
                 "in_progress_owners": in_progress_owners,
+                "escalated_tasks": escalated_tasks,
                 "vendor_cooldowns": vendor_cooldowns,
                 "paused_until": paused_until,
                 "paused_reason": paused_reason,
@@ -1108,11 +1117,10 @@ def run_git_cmd(
 def emit_jit_hints(
     data: dict[str, Any],
     context: str | None = None,
-    max_lines: int = 3,
+    max_lines: int = 4,
     stream: Any = None,
 ) -> list[str]:
     """Print up to max_lines actionable 'Next: ' hints when state triggers fire."""
-    _ = context
     if not isinstance(data, dict) or max_lines <= 0:
         return []
     milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
@@ -1124,18 +1132,54 @@ def emit_jit_hints(
     }
     hints: list[str] = []
 
-    # Trigger 1: Any non-inactive task needs an architecture challenge
-    challenge_tids = sorted(
+    # Trigger 0: Challenger-verified requirement-vs-reality conflict awaiting user decision
+    esc_tids = sorted(
         tid
         for tid, t in tasks.items()
         if isinstance(t, dict)
         and not is_task_inactive(t)
         and t.get("milestone") not in dropped_ms
+        and t.get("awaiting_user_decision") is True
+    )
+    esc_set = set(esc_tids)
+    if esc_tids:
+        hints.append(
+            f"Next: Task(s) {', '.join(esc_tids)} hit a challenger-verified requirement-vs-reality conflict; "
+            "stop workarounds and present the reproduced evidence and options directly to the user."
+        )
+
+    # Trigger 1: Any non-inactive task needs an architecture challenge (excluding escalated tasks)
+    challenge_tids = sorted(
+        tid
+        for tid, t in tasks.items()
+        if isinstance(t, dict)
+        and tid not in esc_set
+        and not is_task_inactive(t)
+        and t.get("milestone") not in dropped_ms
         and t.get("needs_arch_challenge") is True
     )
+    challenge_set = set(challenge_tids)
     if challenge_tids:
         hints.append(
             f"Next: Spawn a fresh read-only challenger for {', '.join(challenge_tids)} and run resolve-challenge."
+        )
+
+    # Trigger 1b: Blocked tasks not already covered by Trigger 0 or Trigger 1
+    blocked_tids = sorted(
+        tid
+        for tid, t in tasks.items()
+        if isinstance(t, dict)
+        and tid not in esc_set
+        and tid not in challenge_set
+        and not is_task_inactive(t)
+        and t.get("milestone") not in dropped_ms
+        and t.get("status") == "blocked"
+    )
+    if blocked_tids:
+        hints.append(
+            f"Next: Task(s) {', '.join(blocked_tids)} hit a blocker; treat the plan as a hypothesis "
+            "and replan (update-task, add-task, cancel-task, drop-milestone, or spawn challenger) "
+            "instead of forcing the original brief."
         )
 
     # Trigger 2: Open user-check milestone has all tasks done and intent_confirmed == False
@@ -1161,6 +1205,21 @@ def emit_jit_hints(
         hints.append(
             f"Next: Pause for user confirmation on {', '.join(ready_user_check_ms)} and run confirm-intent."
         )
+
+    # Trigger 2b: Wave-boundary rolling-wave trigger on close-milestone / close-wave
+    if context in ("close-milestone", "close-wave"):
+        open_mids = sorted(
+            mid
+            for mid, ms in milestones.items()
+            if isinstance(ms, dict)
+            and not is_milestone_closed(ms)
+            and not is_milestone_dropped(ms)
+        )
+        if open_mids:
+            hints.append(
+                f"Next: Re-evaluate open milestone(s) {', '.join(open_mids)} against findings from this wave "
+                "(apply-plan, update-task, cancel-task, or drop-milestone) before detailing or activating the next wave."
+            )
 
     # Trigger 3: Done task whose owner_worker is still active with zero remaining non-done tasks
     done_owners = {

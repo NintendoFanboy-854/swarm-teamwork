@@ -68,8 +68,13 @@ _AUTHOR_FORBIDDEN_ARTIFACT_SUBDIRS = ("reviews", "briefs", "archive", "isolated"
 _REPO_ARTIFACT_LEAK_DIRS = {"briefs", "reviews", "patches", "isolated"}
 _VERIFIER_SCOPED_SUBDIRS = {"briefs", "patches", "reviews", "logs"}
 _COORDINATOR_ONLY_REQ_TOKENS = {
-    "lock-request", "add-req", "update-req", "confirm-intent",
+    "init", "lock-request", "add-req", "update-req", "confirm-intent", "--clear-user-decision",
 }
+_APPLY_PLAN_COORDINATOR_SECTIONS = ("lock_request", "requirements", "init")
+_ESCALATED_RETIRE_DENY_MSG = (
+    "Retiring task/milestone with a challenger-verified awaiting_user_decision conflict "
+    "is reserved for coordinator after user decision."
+)
 _MUTATING_PM_TRACK_TOKENS = {
     "init", "apply-plan", "add-milestone", "activate-milestone", "close-milestone",
     "drop-milestone", "add-task", "update-task", "cancel-task",
@@ -598,8 +603,86 @@ def _detect_text_locale(raw_text: str) -> str:
     return ""
 
 
+def _normalize_locale_tag(raw: str) -> str:
+    """Normalize a locale string to a supported language tag, or empty string if unrecognized."""
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("zh", "chinese")):
+        return "zh-CN"
+    if cleaned.startswith(("ja", "japanese")):
+        return "ja"
+    if cleaned.startswith(("ko", "korean")):
+        return "ko"
+    if cleaned.startswith(("en", "english")):
+        return "en"
+    return ""
+
+
+def _detect_system_locale() -> str:
+    """Detect system locale with SWARM_TEAMWORK_SYSTEM_LOCALE, POSIX env, Windows UI, and locale fallback."""
+    env_override = os.environ.get("SWARM_TEAMWORK_SYSTEM_LOCALE", "").strip()
+    if env_override:
+        return _normalize_locale_tag(env_override) or "en"
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        raw_val = os.environ.get(env_key, "").strip()
+        if not raw_val:
+            continue
+        parts = raw_val.split(":") if env_key == "LANGUAGE" else [raw_val]
+        for part in parts:
+            tok = part.strip()
+            if not tok:
+                continue
+            base_tok = tok.split(".", 1)[0].split("@", 1)[0].upper()
+            if base_tok in ("C", "POSIX"):
+                continue
+            norm = _normalize_locale_tag(tok)
+            if norm:
+                return norm
+    if sys.platform == "win32":
+        try:
+            import ctypes  # noqa: PLC0415
+            import locale as _locale  # noqa: PLC0415
+
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            win_tag = _locale.windows_locale.get(lang_id, "")
+            norm = _normalize_locale_tag(win_tag)
+            if norm:
+                return norm
+        except Exception:
+            pass
+    try:
+        import locale as _locale  # noqa: PLC0415
+
+        loc_name = _locale.getlocale()[0] or ""
+        base_loc = loc_name.split(".", 1)[0].split("@", 1)[0].upper()
+        if base_loc not in ("", "C", "POSIX"):
+            norm = _normalize_locale_tag(loc_name)
+            if norm:
+                return norm
+    except Exception:
+        pass
+    return "en"
+
+
+def _parse_optional_int(val: Any) -> tuple[bool, int | None]:
+    """Parse an optional int value (rejecting booleans). Return (valid, parsed_or_none)."""
+    if val is None:
+        return True, None
+    if isinstance(val, bool):
+        return False, None
+    if isinstance(val, int):
+        return True, val
+    if isinstance(val, str) and val.strip():
+        try:
+            return True, int(val.strip())
+        except ValueError:
+            return False, None
+    return False, None
+
+
 def _detect_payload_locale(payload: dict[str, Any], cwd: str) -> str:
-    """Resolve user locale from env override, payload user input, or transcript."""
+    """Resolve user locale from env override, payload user input, transcript, or system locale."""
     env_loc = os.environ.get("SWARM_TEAMWORK_LOCALE", "").strip()
     if env_loc:
         return env_loc
@@ -632,7 +715,7 @@ def _detect_payload_locale(payload: dict[str, Any], cwd: str) -> str:
             detected = _detect_text_locale(sample)
             if detected:
                 return detected
-    return "en"
+    return _detect_system_locale()
 
 
 def _resolve_localized_skill_overwrite(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -640,11 +723,20 @@ def _resolve_localized_skill_overwrite(payload: dict[str, Any]) -> dict[str, Any
     tool_name, tool_input = _extract_tool_and_input(payload)
     if tool_name not in ("read_file", "view_file"):
         return None
-    if any(
-        tool_input.get(k) is not None
-        for k in ("StartLine", "EndLine", "ByteOffset", "start_line", "end_line", "byte_offset")
-    ):
+    if tool_input.get("ByteOffset") is not None or tool_input.get("byte_offset") is not None:
         return None
+    for skey in ("StartLine", "start_line"):
+        if tool_input.get(skey) is not None:
+            start_ok, start_int = _parse_optional_int(tool_input.get(skey))
+            if not start_ok or (start_int is not None and start_int > 1):
+                return None
+    end_ints: list[int] = []
+    for ekey in ("EndLine", "end_line"):
+        if tool_input.get(ekey) is not None:
+            end_ok, end_int = _parse_optional_int(tool_input.get(ekey))
+            if not end_ok or end_int is None:
+                return None
+            end_ints.append(end_int)
     arg_key = ""
     raw_path = ""
     for key in ("Path", "AbsolutePath", "TargetFile", "FilePath", "path"):
@@ -674,6 +766,15 @@ def _resolve_localized_skill_overwrite(payload: dict[str, Any]) -> dict[str, Any
         mapped_rel = rel
     else:
         return None
+    if end_ints:
+        try:
+            if not target.is_file():
+                return None
+            target_line_count = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            return None
+        if any(ei < target_line_count for ei in end_ints):
+            return None
     locale = _detect_payload_locale(payload, cwd)
     if not locale or locale == "en":
         return None
@@ -831,18 +932,285 @@ def _is_protected_doc_or_guards(candidate: Path) -> bool:
         return False
 
 
+def _strip_leading_quotes(tail: str) -> str:
+    idx = 0
+    while idx < len(tail) and tail[idx] in "\"'`":
+        idx += 1
+    return tail[idx:]
+
+
+def _tokenize_pm_track_segment(tail: str) -> list[str] | None:
+    """Tokenize a pm_track.py argument segment up to the first unquoted shell separator.
+
+    Preserves Windows backslashes outside quotes and inside single quotes, unescapes \\" inside
+    double quotes, and returns None when quotes are unclosed.
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_token = False
+    quote: str | None = None
+    i = 0
+    n = len(tail)
+    while i < n:
+        ch = tail[i]
+        if quote is None:
+            if ch in ";|\r\n":
+                break
+            if ch == "&" and i + 1 < n and tail[i + 1] == "&":
+                break
+            if ch.isspace():
+                if in_token:
+                    tokens.append("".join(buf))
+                    buf.clear()
+                    in_token = False
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                in_token = True
+                i += 1
+                continue
+            buf.append(ch)
+            in_token = True
+            i += 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n and tail[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            elif ch == '"':
+                quote = None
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+    if quote is not None:
+        return None
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _extract_pm_track_subcommand(tokens: list[str]) -> str:
+    """Return the pm_track.py subcommand name from tokenized arguments, skipping global -f/--file."""
+    i = 0
+    while i < len(tokens):
+        low = tokens[i].lower()
+        if low in ("-f", "--file"):
+            i += 2
+            continue
+        if low.startswith("--file=") or (low.startswith("-f") and len(low) > 2):
+            i += 1
+            continue
+        if low.startswith("-"):
+            i += 1
+            continue
+        return low
+    return ""
+
+
+def _extract_option_values(tokens: list[str], opt_names: tuple[str, ...]) -> tuple[list[str], bool]:
+    """Extract all values for options in opt_names (supporting --opt val and --opt=val)."""
+    values: list[str] = []
+    missing = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        matched_eq = False
+        for opt in opt_names:
+            prefix = f"{opt}="
+            if low.startswith(prefix):
+                values.append(tok[len(prefix) :])
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        if low in opt_names:
+            if i + 1 < len(tokens):
+                values.append(tokens[i + 1])
+                i += 2
+            else:
+                missing = True
+                i += 1
+            continue
+        i += 1
+    return values, missing
+
+
+def _extract_pm_track_file_args(tokens: list[str]) -> list[str]:
+    """Extract schedule file paths passed via -f / --file in pm_track.py tokens."""
+    values, _ = _extract_option_values(tokens, ("-f", "--file"))
+    for tok in tokens:
+        if tok.lower().startswith("-f") and len(tok) > 2 and not tok.lower().startswith("-f="):
+            values.append(tok[2:])
+    return [v for v in values if v.strip()]
+
+
+def _load_plan_json_arg(raw_val: str, cwd: str) -> dict[str, Any] | None:
+    """Parse an apply-plan --plan-json argument (inline JSON object or file path)."""
+    cleaned = raw_val.strip()
+    if not cleaned:
+        return None
+    try:
+        if cleaned.startswith("{"):
+            parsed = json.loads(cleaned)
+        else:
+            candidate = _resolve_candidate_path(cleaned, cwd)
+            if candidate is None or not candidate.is_file():
+                return None
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _collect_escalated_tasks_from_schedule_dict(sched: dict[str, Any]) -> dict[str, str]:
+    """Extract {task_id: milestone_id} for non-inactive tasks with awaiting_user_decision=True."""
+    tasks = sched.get("tasks")
+    if not isinstance(tasks, dict):
+        return {}
+    out: dict[str, str] = {}
+    for tid, task in tasks.items():
+        if not isinstance(task, dict):
+            continue
+        if str(task.get("status") or "") in ("replaced", "cancelled"):
+            continue
+        if task.get("awaiting_user_decision") is True:
+            out[str(tid)] = str(task.get("milestone") or "").strip()
+    return out
+
+
+def _get_escalated_tasks_map(
+    matched_entry: dict[str, Any] | None,
+    matched_sched_key: str,
+    local_schedules: list[dict[str, Any]] | None,
+    explicit_file_args: list[str],
+    cwd: str,
+) -> dict[str, str]:
+    """Collect active escalated_tasks {task_id: milestone_id} from guard entry or local schedule."""
+    escalated: dict[str, str] = {}
+    has_guard_field = False
+    if isinstance(matched_entry, dict) and isinstance(matched_entry.get("escalated_tasks"), dict):
+        has_guard_field = True
+        for tid, mid in matched_entry["escalated_tasks"].items():
+            escalated[str(tid)] = str(mid or "").strip()
+
+    if not has_guard_field:
+        if matched_sched_key:
+            sched_path = _resolve_candidate_path(matched_sched_key, "")
+            if sched_path is not None and sched_path.is_file():
+                try:
+                    loaded = json.loads(sched_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        escalated.update(_collect_escalated_tasks_from_schedule_dict(loaded))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    pass
+        for sched in local_schedules or []:
+            if isinstance(sched, dict):
+                escalated.update(_collect_escalated_tasks_from_schedule_dict(sched))
+
+    for raw_f in explicit_file_args:
+        f_path = _resolve_candidate_path(raw_f, cwd)
+        if f_path is not None and f_path.is_file():
+            try:
+                loaded = json.loads(f_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    escalated.update(_collect_escalated_tasks_from_schedule_dict(loaded))
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+    return escalated
+
+
 def _command_invokes_req_cmd(cmd_str: str) -> str | None:
-    """Return a denial reason if cmd_str runs coordinator-only requirement commands."""
+    """Return a denial reason if cmd_str runs coordinator-only requirement or init commands."""
     if not cmd_str:
         return None
     for match in _PM_TRACK_CMD_RE.finditer(cmd_str):
         tail = cmd_str[match.end() :]
-        sep = _SHELL_SEP_RE.search(tail)
-        segment = tail[: sep.start()] if sep else tail
-        for raw_tok in _TOKEN_SPLIT_RE.split(segment):
+        tokens = _tokenize_pm_track_segment(_strip_leading_quotes(tail))
+        if tokens is None:
+            sep = _SHELL_SEP_RE.search(tail)
+            segment = tail[: sep.start()] if sep else tail
+            for raw_tok in _TOKEN_SPLIT_RE.split(segment):
+                tok = raw_tok.strip("\"'`").lower()
+                if tok in _COORDINATOR_ONLY_REQ_TOKENS or tok.startswith("--clear-user-decision="):
+                    return f"Invoking pm_track.py with '{tok}' is reserved for coordinator only."
+            continue
+        subcmd = _extract_pm_track_subcommand(tokens)
+        if subcmd in _COORDINATOR_ONLY_REQ_TOKENS:
+            return f"Invoking pm_track.py with '{subcmd}' is reserved for coordinator only."
+        for raw_tok in tokens:
             tok = raw_tok.strip("\"'`").lower()
-            if tok in _COORDINATOR_ONLY_REQ_TOKENS:
+            if (
+                (tok in _COORDINATOR_ONLY_REQ_TOKENS and tok != "init")
+                or tok.startswith("--clear-user-decision=")
+            ):
                 return f"Invoking pm_track.py with '{tok}' is reserved for coordinator only."
+    return None
+
+
+def _command_checks_lead_boundaries(
+    cmd_str: str,
+    cwd: str,
+    matched_entry: dict[str, Any] | None,
+    matched_sched_key: str,
+    local_schedules: list[dict[str, Any]] | None,
+) -> str | None:
+    """Enforce apply-plan coordinator section lock and escalated task/milestone retirement lock."""
+    if not cmd_str:
+        return None
+    for match in _PM_TRACK_CMD_RE.finditer(cmd_str):
+        tail = cmd_str[match.end() :]
+        tokens = _tokenize_pm_track_segment(_strip_leading_quotes(tail))
+        if tokens is None:
+            sep = _SHELL_SEP_RE.search(tail)
+            seg_low = (tail[: sep.start()] if sep else tail).lower()
+            if "apply-plan" in seg_low:
+                return "Applying plan via apply-plan failed closed: unable to parse --plan-json arguments."
+            if "cancel-task" in seg_low or "drop-milestone" in seg_low:
+                if _get_escalated_tasks_map(matched_entry, matched_sched_key, local_schedules, [], cwd):
+                    return _ESCALATED_RETIRE_DENY_MSG
+            continue
+
+        subcmd = _extract_pm_track_subcommand(tokens)
+        if subcmd == "apply-plan":
+            plan_vals, missing_val = _extract_option_values(tokens, ("--plan-json",))
+            if missing_val or not plan_vals:
+                return "Applying plan via apply-plan failed closed: missing or unreadable --plan-json."
+            for pv in plan_vals:
+                parsed_plan = _load_plan_json_arg(pv, cwd)
+                if parsed_plan is None:
+                    return "Applying plan via apply-plan failed closed: --plan-json must be a readable JSON object."
+                if any(sec in parsed_plan for sec in _APPLY_PLAN_COORDINATOR_SECTIONS):
+                    return (
+                        "Applying plan sections 'lock_request', 'requirements', or 'init' "
+                        "via apply-plan is reserved for coordinator only."
+                    )
+        elif subcmd in ("cancel-task", "drop-milestone"):
+            file_args = _extract_pm_track_file_args(tokens)
+            escalated = _get_escalated_tasks_map(
+                matched_entry, matched_sched_key, local_schedules, file_args, cwd
+            )
+            if not escalated:
+                continue
+            id_vals, missing_id = _extract_option_values(tokens, ("--id",))
+            clean_ids = [v.strip() for v in id_vals if v.strip()]
+            if missing_id or not clean_ids:
+                return _ESCALATED_RETIRE_DENY_MSG
+            if subcmd == "cancel-task":
+                if any(tid in escalated for tid in clean_ids):
+                    return _ESCALATED_RETIRE_DENY_MSG
+            else:
+                esc_milestones = {ms for ms in escalated.values() if ms}
+                if any(mid in esc_milestones for mid in clean_ids):
+                    return _ESCALATED_RETIRE_DENY_MSG
     return None
 
 
@@ -902,6 +1270,9 @@ def _check_all_registered_worker(
     payload_art_dir: str,
     worker_name: str,
     is_isolated: bool,
+    matched_entry: dict[str, Any] | None = None,
+    matched_sched_key: str = "",
+    local_schedules: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str | None] | None:
     """Enforce universal guard boundaries for all registered workers and non-leaf workers."""
     art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
@@ -947,6 +1318,11 @@ def _check_all_registered_worker(
         req_reason = _command_invokes_req_cmd(cmd_str)
         if req_reason is not None:
             return "deny", req_reason
+        lead_reason = _command_checks_lead_boundaries(
+            cmd_str, cwd, matched_entry, matched_sched_key, local_schedules
+        )
+        if lead_reason is not None:
+            return "deny", lead_reason
     return None
 
 
@@ -1757,10 +2133,21 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
         if iso_res is not None:
             return iso_res
 
+    matched_entry = next((e for skey, e in valid_pairs if skey == matched_sched_key), None)
+
     # Rule 1a: All active registered workers (including Tier 1/2 leads) universal and non-leaf rules
     if is_registered_worker and isinstance(worker_guard, dict):
         req_res = _check_all_registered_worker(
-            tool_name, tool_input, cwd, worker_guard, artifact_dir, worker_name, is_isolated
+            tool_name,
+            tool_input,
+            cwd,
+            worker_guard,
+            artifact_dir,
+            worker_name,
+            is_isolated,
+            matched_entry=matched_entry,
+            matched_sched_key=matched_sched_key,
+            local_schedules=local_schedules,
         )
         if req_res is not None:
             return req_res
@@ -1811,7 +2198,6 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
     # Rule 1d: Worker post_message bloat, @all, review routing, and author [blocked] guards
     if tool_name == "post_message" and (is_registered_worker or is_isolated):
         effective_role = "isolated-reviewer" if is_isolated else role
-        matched_entry = next((e for skey, e in valid_pairs if skey == matched_sched_key), None)
         post_res = _check_worker_post_message(
             tool_input, effective_role, is_monitor, worker_guard, worker_name, matched_entry
         )

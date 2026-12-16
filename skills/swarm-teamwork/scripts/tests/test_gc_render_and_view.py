@@ -1630,6 +1630,87 @@ class TestGCRenderAndView(PMTrackTestBase):
             self.assertEqual(rc, 1)
             self.assertIn("cannot be used together", err)
 
+    def test_v101_nonlinear_jit_hints_blocked_and_wave_boundary(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "Dropped Wave", "--status", "dropped")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Core build",
+            "--owner-worker", "impl-1", "--files", "src/a.py",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-02", "--milestone", "M2", "--title", "Follow-up",
+            "--owner-worker", "impl-2", "--files", "src/b.py",
+        )
+
+        # 1. Trigger 1b fires on plain status="blocked" via CLI and direct emit_jit_hints
+        rc_blk, out_blk, err_blk = self.run_cli("set-task-status", "--id", "T-01", "--status", "blocked")
+        self.assertEqual(rc_blk, 0, err_blk)
+        self.assertIn("Next: Task(s) T-01 hit a blocker; treat the plan as a hypothesis and replan", out_blk)
+
+        # Precedence: needs_arch_challenge or awaiting_user_decision suppresses duplicate Trigger 1b for T-01
+        st_chal = self.load_state()
+        st_chal["tasks"]["T-01"]["needs_arch_challenge"] = True
+        buf_chal = io.StringIO()
+        hints_chal = pm_track.emit_jit_hints(st_chal, stream=buf_chal)
+        self.assertTrue(any("Spawn a fresh read-only challenger for T-01" in h for h in hints_chal))
+        self.assertFalse(any("treat the plan as a hypothesis" in h for h in hints_chal))
+
+        st_esc = self.load_state()
+        st_esc["tasks"]["T-01"]["awaiting_user_decision"] = True
+        buf_esc = io.StringIO()
+        hints_esc = pm_track.emit_jit_hints(st_esc, stream=buf_esc)
+        self.assertTrue(any("challenger-verified requirement-vs-reality conflict" in h for h in hints_esc))
+        self.assertFalse(any("treat the plan as a hypothesis" in h for h in hints_esc))
+
+        # 2. Trigger 2b on plain close-milestone: emits for open M2 (ignoring dropped M3), omits when all closed
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T-01", "--status", "todo")[0], 0)
+        self.complete_task("T-01", reviewer="ver-1")
+        rc_cm1, out_cm1, err_cm1 = self.run_cli("close-milestone", "--id", "M1", "--seq", "10")
+        self.assertEqual(rc_cm1, 0, err_cm1)
+        self.assertIn("Next: Re-evaluate open milestone(s) M2 against findings from this wave", out_cm1)
+        self.assertNotIn("M3", out_cm1)
+
+        self.complete_task("T-02", reviewer="ver-2")
+        rc_cm2, out_cm2, err_cm2 = self.run_cli("close-milestone", "--id", "M2", "--seq", "20")
+        self.assertEqual(rc_cm2, 0, err_cm2)
+        self.assertNotIn("Re-evaluate open milestone(s)", out_cm2)
+
+        # 3. Trigger 2b on close-milestone --close-wave: JSON stdout stays clean, stderr carries Trigger 2b only while open milestones remain
+        wave_art = self.root / "wave_jit_art"
+        (wave_art / "logs").mkdir(parents=True)
+        self.state_file = wave_art / "schedule.json"
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2")
+        self.run_cli("add-milestone", "--id", "M3", "--title", "Dropped Wave", "--status", "dropped")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Wave 1 task",
+            "--owner-worker", "impl-w1", "--files", "src/w1.py",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-02", "--milestone", "M2", "--title", "Wave 2 task",
+            "--owner-worker", "impl-w2", "--files", "src/w2.py",
+        )
+        self.complete_task("T-01", reviewer="ver-w1")
+
+        rc_cw1, out_cw1, err_cw1 = self.run_cli(
+            "close-milestone", "--id", "M1", "--close-wave", "--artifact-dir", str(wave_art), "--seq", "10"
+        )
+        self.assertEqual(rc_cw1, 0, err_cw1)
+        self.assertEqual(json.loads(out_cw1)["closed"], "M1")
+        self.assertIn("Next: Re-evaluate open milestone(s) M2 against findings from this wave", err_cw1)
+        self.assertNotIn("M3", err_cw1)
+
+        self.complete_task("T-02", reviewer="ver-w2")
+        rc_cw2, out_cw2, err_cw2 = self.run_cli(
+            "close-milestone", "--id", "M2", "--close-wave", "--artifact-dir", str(wave_art), "--seq", "20"
+        )
+        self.assertEqual(rc_cw2, 0, err_cw2)
+        self.assertEqual(json.loads(out_cw2)["closed"], "M2")
+        self.assertNotIn("Re-evaluate open milestone(s)", err_cw2)
+
 
 if __name__ == "__main__":
     unittest.main()

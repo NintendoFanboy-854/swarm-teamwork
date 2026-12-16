@@ -9,8 +9,8 @@ import sys
 from typing import Any
 
 from .requirements import (
-    default_request_anchor, find_req_and_source_warnings, find_unconfirmed_user_check_milestones,
-    parse_blocked_domains, validate_req_and_source_links,
+    _resolve_existing_file, default_request_anchor, find_req_and_source_warnings,
+    find_unconfirmed_user_check_milestones, parse_blocked_domains, validate_req_and_source_links,
 )
 from .snapshot_vcs import get_task_snapshot_path, save_task_pre_snapshot
 from .storage import (
@@ -202,6 +202,20 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
                 f"Cannot close milestone '{args.id}' before user intent is confirmed. "
                 f"Run 'confirm-intent --milestone {args.id} --note <text>' first."
             )
+        awaiting_user_tasks = sorted(
+            tid
+            for tid, t in data.get("tasks", {}).items()
+            if isinstance(t, dict)
+            and t.get("milestone") == args.id
+            and not is_task_inactive(t)
+            and t.get("awaiting_user_decision") is True
+        )
+        if awaiting_user_tasks:
+            return _err(
+                f"Cannot close milestone '{args.id}' while task(s) have awaiting_user_decision is True: "
+                f"{', '.join(awaiting_user_tasks)}. Resolve via coordinator update-task --clear-user-decision, "
+                "update-req, lock-request --amend-goal, cancel-task, or drop-milestone first."
+            )
 
         blockers = [
             f"open blocking issue '{iid}'"
@@ -344,6 +358,7 @@ def cmd_drop_milestone(args: argparse.Namespace, state_path: Path) -> int:
         cancelled_ids = sorted(ms_active_ids)
         for tid in cancelled_ids:
             tasks[tid]["status"] = "cancelled"
+            tasks[tid]["awaiting_user_decision"] = False
             tasks[tid]["cancel_reason"] = f"Milestone '{args.id}' dropped: {reason}"
             tasks[tid].setdefault("replaced_by", None)
             tasks[tid]["updated_at"] = now
@@ -407,6 +422,7 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
             "kind": kind, "competitive_group": comp_group,
             "status": "todo",
             "needs_arch_challenge": False,
+            "awaiting_user_decision": False,
             "challenge_reviews": [],
             "require_adversarial": bool(getattr(args, "require_adversarial", False)),
             "require_cold_review": bool(getattr(args, "require_cold_review", False)),
@@ -438,6 +454,20 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
         current_status = task.get("status", "todo")
         if is_task_inactive(task):
             return _err(f"Cannot change status of inactive task '{args.id}' (status '{current_status}').")
+
+        if task.get("awaiting_user_decision") is True and new_status in (
+            "in_progress",
+            "in_review",
+            "done",
+            "todo",
+        ):
+            return _err(
+                f"Task '{args.id}' has a challenger-verified requirement-vs-reality conflict "
+                "(awaiting_user_decision is True) and cannot transition to "
+                f"'{new_status}'. Present the evidence to the user; only coordinator may unlock it "
+                "after user decision via 'update-req', 'lock-request --amend-goal', 'cancel-task', "
+                f"or 'update-task --id {args.id} --clear-user-decision --user-seq <int> --reason <text>'."
+            )
 
         reopened, reopen_reason, cascade_reset_ids = False, "", []
         if current_status == "done" and new_status != "done":
@@ -479,7 +509,7 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
                 return _err(
                     f"Task '{args.id}' requires an architecture challenge review before continuing. "
                     f"Spawn a fresh read-only challenger and run 'pm_track.py resolve-challenge --task {args.id} "
-                    "--challenger <worker> --decision <replan|continue> --reason <text>'."
+                    "--challenger <worker> --decision <replan|continue|escalate-user> --reason <text>'."
                 )
             task_mid = str(task.get("milestone") or "")
             task_ms = milestones.get(task_mid)
@@ -667,6 +697,17 @@ def cmd_set_task_status(args: argparse.Namespace, state_path: Path) -> int:
 
 
 def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
+    clear_user_decision = bool(getattr(args, "clear_user_decision", False))
+    raw_user_seq = getattr(args, "user_seq", None)
+    user_seq: int | None = None
+    if clear_user_decision:
+        if raw_user_seq is None or isinstance(raw_user_seq, bool) or int(raw_user_seq) <= 0:
+            return _err("--clear-user-decision requires a positive integer --user-seq (> 0).")
+        user_seq = int(raw_user_seq)
+        if not (args.reason and str(args.reason).strip()):
+            return _err("--clear-user-decision requires a non-empty --reason.")
+    elif raw_user_seq is not None:
+        return _err("--user-seq on update-task can only be used with --clear-user-decision.")
     if args.title is not None and not args.title.strip():
         return _err("--title must be non-empty.")
     if args.owner_worker is not None and not args.owner_worker.strip():
@@ -840,9 +881,23 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
             task["required_metrics"] = new_req_metrics
 
         task["updated_at"] = utc_now()
-        detail = "; ".join(changes) if changes else "no field changes"
         reason = args.reason.strip() if args.reason and args.reason.strip() else "plan update"
-        append_replan_log(data, "update-task", args.id, detail, reason)
+        if clear_user_decision:
+            was_awaiting = bool(task.get("awaiting_user_decision", False))
+            task["awaiting_user_decision"] = False
+            append_replan_log(
+                data,
+                "clear-user-decision",
+                args.id,
+                f"awaiting_user_decision: {was_awaiting} -> False; user_seq={user_seq}",
+                reason,
+            )
+            if changes:
+                append_replan_log(data, "update-task", args.id, "; ".join(changes), reason)
+            detail = "; ".join([f"awaiting_user_decision -> False (user_seq={user_seq})", *changes])
+        else:
+            detail = "; ".join(changes) if changes else "no field changes"
+            append_replan_log(data, "update-task", args.id, detail, reason)
         save_schedule(state_path, data)
         sync_runtime_guards(state_path, data)
     print(f"Updated task '{args.id}': {detail}.")
@@ -919,6 +974,7 @@ def cmd_cancel_task(args: argparse.Namespace, state_path: Path) -> int:
             tasks[tid]["deps"], tasks[tid]["updated_at"] = updated_deps, now
 
         task["status"] = args.status
+        task["awaiting_user_decision"] = False
         task["cancel_reason"] = reason
         task["replaced_by"] = args.replaced_by
         task["updated_at"] = now
@@ -966,10 +1022,23 @@ def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
         return _err("--task must be non-empty.")
     if not challenger:
         return _err("--challenger must be non-empty.")
-    if decision not in ("replan", "continue"):
-        return _err("--decision must be 'replan' or 'continue'.")
+    if decision not in ("replan", "continue", "escalate-user"):
+        return _err("--decision must be 'replan', 'continue', or 'escalate-user'.")
     if not reason:
         return _err("--reason must be non-empty.")
+    raw_review_file = str(review_file or "").strip()
+    if decision == "escalate-user":
+        if not raw_review_file:
+            return _err("--decision escalate-user requires a non-empty --review-file <path>.")
+        resolved_rf = _resolve_existing_file(raw_review_file, state_path.parent)
+        if resolved_rf is None:
+            return _err(f"Challenger review file not found: '{raw_review_file}'.")
+        try:
+            rf_size = resolved_rf.stat().st_size
+        except OSError as exc:
+            return _err(f"Could not inspect challenger review file '{raw_review_file}': {exc}")
+        if rf_size <= 0:
+            return _err(f"Challenger review file is empty: '{raw_review_file}'.")
 
     with file_lock(state_path):
         data = load_schedule(state_path)
@@ -978,9 +1047,13 @@ def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
         if task_id not in tasks:
             return _err(f"Task '{task_id}' not found.")
         task = tasks[task_id]
-        if task.get("needs_arch_challenge") is not True:
+        if is_task_inactive(task):
             return _err(
-                f"Task '{task_id}' does not currently have needs_arch_challenge set."
+                f"Cannot resolve challenge on inactive task '{task_id}' (status '{task.get('status')}')."
+            )
+        if task.get("needs_arch_challenge") is not True and task.get("status") != "blocked":
+            return _err(
+                f"Task '{task_id}' does not currently have needs_arch_challenge set and is not 'blocked'."
             )
         worker = workers.get(challenger)
         if not isinstance(worker, dict):
@@ -1009,11 +1082,14 @@ def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
             "challenged_owner": owner_name,
             "decision": decision,
             "reason": reason,
-            "review_file": normalize_path(review_file) if review_file else None,
+            "review_file": normalize_path(raw_review_file) if raw_review_file else None,
             "timestamp": now,
         }
         task.setdefault("challenge_reviews", []).append(record)
         task["needs_arch_challenge"] = False
+        if decision == "escalate-user":
+            task["status"] = "blocked"
+            task["awaiting_user_decision"] = True
         task["updated_at"] = now
         append_replan_log(
             data,
@@ -1023,6 +1099,7 @@ def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
             reason,
         )
         save_schedule(state_path, data)
+        sync_runtime_guards(state_path, data)
 
     print(
         json.dumps(
@@ -1032,11 +1109,13 @@ def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
                 "challenger_model": challenger_model,
                 "decision": decision,
                 "needs_arch_challenge": False,
+                "awaiting_user_decision": bool(task.get("awaiting_user_decision", False)),
                 "timestamp": now,
             },
             indent=2,
         )
     )
+    emit_jit_hints(data, context="resolve-challenge", stream=sys.stderr)
     return 0
 
 

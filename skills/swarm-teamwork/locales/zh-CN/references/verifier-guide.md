@@ -1,4 +1,4 @@
-# 验收、挑战与终审指南（v1.0.0）
+# 验收、挑战与终审指南（v1.0.1）
 
 仅阅读公共规则及自身所属角色小节。运行期钩子强制执行只读路径与回执路由。
 
@@ -24,8 +24,8 @@
 
 ## 3. 架构挑战者（`challenger`）
 
-- 不受既有方案锚定，从第一性原理评估失败任务，找出错误的抽象、接口、数据模型或假设。
-- 将带证据的 `replan`/`continue` 建议写入 `<artifact_dir>/reviews/<task-id>-challenge.md` 并报告 `@<lead>`。
+- 先用真实仓库/运行环境探针尝试证伪阻塞，不受既有方案锚定，识别错误的抽象、接口、数据模型或假设。
+- 撰写 `<artifact_dir>/reviews/<task-id>-challenge.md` 并报告 `@<lead>`，推荐 `continue`（局部实现缺陷）、`replan`（群体设计有误但需求可达）或 `escalate-user`（工具复现用户需求与客观现实或 `frozen_paths`/`wont` 的冲突，并附上命令、退出码与日志）。
 
 ## 4. 隔离评审员（`isolated-reviewer`）
 

@@ -412,7 +412,7 @@ def _fetch_json_url(url: str, timeout: float) -> Any | None:
     """Fetch JSON document over HTTP/HTTPS or file URL using stdlib urllib."""
     try:
         req = urllib.request.Request(
-            url, headers={"User-Agent": "swarm-teamwork/1.0.0", "Accept": "application/json"}
+            url, headers={"User-Agent": "swarm-teamwork/1.0.1", "Accept": "application/json"}
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")

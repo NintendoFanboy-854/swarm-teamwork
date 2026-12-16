@@ -2111,6 +2111,84 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         self.assertIn("technical-writing-guide.md", wb_md)
         self.assertIn("`paper/main.md`", wb_md)
 
+    def test_v101_schema_awaiting_user_decision_and_apply_plan_amend_unlock(self) -> None:
+        req_file = self.root / "REQUEST.md"
+        req_file.write_text("# Request\nInitial goal.\n", encoding="utf-8")
+        init_plan = {
+            "init": {"project": "V101Schema", "depth": 1},
+            "milestones": [{"id": "M1", "title": "Core", "active": True}],
+            "workers": [
+                {
+                    "name": "chal-1",
+                    "parent": "coordinator",
+                    "tier": 1,
+                    "role": "challenger",
+                    "model": "model-a",
+                    "workspace": "inherit",
+                }
+            ],
+            "tasks": [
+                {
+                    "id": "T-01",
+                    "milestone": "M1",
+                    "title": "Build core",
+                    "owner_worker": "impl-1",
+                    "files": ["src/core.py"],
+                }
+            ],
+            "lock_request": {"goal": "Initial v101 goal.", "request_file": str(req_file)},
+        }
+        rc_ap1, _, err_ap1 = self.run_cli("apply-plan", "--plan-json", json.dumps(init_plan))
+        self.assertEqual(rc_ap1, 0, err_ap1)
+        st = self.load_state()
+        self.assertIs(st["tasks"]["T-01"]["awaiting_user_decision"], False)
+
+        # check-schema accepts bool awaiting_user_decision and rejects non-bool values
+        rc_cs_ok, _, err_cs_ok = self.run_cli("check-schema")
+        self.assertEqual(rc_cs_ok, 0, err_cs_ok)
+        for bad_val in ("yes", 1):
+            bad_state = self.load_state()
+            bad_state["tasks"]["T-01"]["awaiting_user_decision"] = bad_val
+            bad_path = self.root / f"bad_await_{bad_val}.json"
+            bad_path.write_text(json.dumps(bad_state, indent=2), encoding="utf-8")
+            proc_bad = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "pm_track.py"), "-f", str(bad_path), "check-schema"],
+                capture_output=True, text=True, env=dict(os.environ), check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 1)
+            self.assertIn("awaiting_user_decision must be a boolean", proc_bad.stdout + proc_bad.stderr)
+
+        # Escalate T-01, then verify apply-plan lock_request amend_goal auto-clears awaiting_user_decision
+        rev_file = self.state_file.parent / "reviews" / "T-01-chal.md"
+        rev_file.parent.mkdir(parents=True, exist_ok=True)
+        rev_file.write_text("# Challenge\nVerified conflict.\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T-01", "--status", "blocked")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T-01", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Hardware constraint",
+                "--review-file", "reviews/T-01-chal.md",
+            )[0],
+            0,
+        )
+        self.assertIs(self.load_state()["tasks"]["T-01"]["awaiting_user_decision"], True)
+
+        req_file.write_text("# Request\nAmended goal.\n", encoding="utf-8")
+        amend_plan = {
+            "lock_request": {
+                "goal": "Amended v101 goal.",
+                "amend_goal": True,
+                "reason": "User approved goal change",
+                "user_seq": 19,
+                "request_file": str(req_file),
+            }
+        }
+        rc_ap2, _, err_ap2 = self.run_cli("apply-plan", "--plan-json", json.dumps(amend_plan))
+        self.assertEqual(rc_ap2, 0, err_ap2)
+        st_after = self.load_state()
+        self.assertIs(st_after["tasks"]["T-01"]["awaiting_user_decision"], False)
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -144,6 +144,29 @@ def _resolve_existing_file(raw_path: str, base_dir: Path | None = None) -> Path 
     return None
 
 
+def clear_awaiting_user_decision_tasks(
+    data: dict[str, Any], detail: str, reason: str, now: str, *, req_id: str | None = None
+) -> list[str]:
+    """Clear awaiting_user_decision on matching tasks and log clear-user-decision entries."""
+    tasks = data.get("tasks", {})
+    if not isinstance(tasks, dict):
+        return []
+    unlocked: list[str] = []
+    for tid in sorted(tasks):
+        t_obj = tasks[tid]
+        if not isinstance(t_obj, dict) or t_obj.get("awaiting_user_decision") is not True:
+            continue
+        if req_id is not None:
+            t_reqs = t_obj.get("reqs")
+            if not (isinstance(t_reqs, list) and req_id in t_reqs):
+                continue
+        t_obj["awaiting_user_decision"] = False
+        t_obj["updated_at"] = now
+        append_replan_log(data, "clear-user-decision", tid, detail, reason)
+        unlocked.append(tid)
+    return unlocked
+
+
 def _refresh_request_anchor_file(
     data: dict[str, Any], raw_req_file: str | None, now: str
 ) -> str | None:
@@ -301,6 +324,10 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             if finalized:
                 detail += "; finalized"
             append_replan_log(data, "revise-provisional-goal", "request_anchor", detail, reason)
+            if amend_goal:
+                clear_awaiting_user_decision_tasks(
+                    data, "unlocked by lock-request --amend-goal", reason, now
+                )
             save_schedule(state_path, data)
             write_anchor_mirror(state_path, anchor)
             sync_runtime_guards(state_path, data)
@@ -353,6 +380,9 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                 "request_anchor",
                 f"{existing_goal} -> {goal}",
                 reason,
+            )
+            clear_awaiting_user_decision_tasks(
+                data, "unlocked by lock-request --amend-goal", reason, now
             )
             save_schedule(state_path, data)
             write_anchor_mirror(state_path, anchor)
@@ -695,6 +725,10 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
                 ms_obj["reopened_at"] = now
                 ms_obj["reopened_reason"] = reason
                 reopened_milestones.append(mid_reset)
+
+        clear_awaiting_user_decision_tasks(
+            data, f"unlocked by update-req {req_id}", reason, now, req_id=req_id
+        )
 
         if (new_kind == "wont" or new_status == "dropped") and (
             reopen_affected or keep_done or not verified_tasks

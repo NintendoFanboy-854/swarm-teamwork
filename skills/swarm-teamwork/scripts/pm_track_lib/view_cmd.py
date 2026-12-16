@@ -113,6 +113,7 @@ def _build_task_view(data: dict[str, Any], task_id: str) -> dict[str, Any]:
         "require_adversarial": bool(task.get("require_adversarial", False)),
         "require_cold_review": bool(task.get("require_cold_review", False)),
         "needs_arch_challenge": bool(task.get("needs_arch_challenge", False)),
+        "awaiting_user_decision": bool(task.get("awaiting_user_decision", False)),
         "rejection_rounds": int(task.get("rejection_rounds", 0)),
         "commit": task.get("commit"),
         "latest_verification": latest_v,
@@ -146,6 +147,10 @@ def _format_task_text(payload: dict[str, Any]) -> str:
         f"Rejections: {payload['rejection_rounds']} | "
         f"Arch challenge: {'yes' if payload['needs_arch_challenge'] else 'no'}"
     )
+    if payload.get("awaiting_user_decision"):
+        lines.append(
+            "Awaiting user decision: yes (challenger-verified conflict; locked until coordinator unlock)"
+        )
     lv = payload["latest_verification"]
     if lv is None:
         lines.append("Latest verification: none")
@@ -287,6 +292,7 @@ def _build_scope_view(data: dict[str, Any], target_mids: list[str]) -> dict[str,
             "required_metrics": list(t.get("required_metrics") or []),
             "rejection_rounds": int(t.get("rejection_rounds", 0)),
             "needs_arch_challenge": bool(t.get("needs_arch_challenge", False)),
+            "awaiting_user_decision": bool(t.get("awaiting_user_decision", False)),
         }
         for tid in sorted(tasks)
         if isinstance(tasks[tid], dict)
@@ -396,6 +402,10 @@ def _format_scope_text(payload: dict[str, Any]) -> str:
                 f"  - {t['id']} ({t['milestone']}) [{t['status']}] "
                 f"{t['owner_worker']}: {t['title']}{deps}{lenses}"
             )
+            if t.get("awaiting_user_decision"):
+                lines.append(
+                    f"    Awaiting user decision: yes ({t['id']} locked until coordinator unlock)"
+                )
 
     lines.append("")
     lines.append("Active Workers:")

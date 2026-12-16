@@ -251,7 +251,7 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
         self.assertIn("impl-reuse", warns[0])
         self.assertIn("transcript_kb=4.0", warns[0])
 
-        # Trigger all 4 JIT hint conditions simultaneously and verify strict <= 3 line cap
+        # Trigger 5 JIT hint conditions simultaneously and verify strict <= 4 line cap
         # Condition 1: needs_arch_challenge on T-02 (2nd fail review -> JSON stdout clean, hints on stderr)
         rc_rr, out_rr, err_rr = self.run_cli(
             "record-review", "--task", "T-02", "--reviewer", "ver-t2", "--result", "fail"
@@ -259,6 +259,18 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
         self.assertEqual(rc_rr, 0)
         self.assertTrue(json.loads(out_rr)["needs_arch_challenge"])
         self.assertIn("Next: Spawn a fresh read-only challenger", err_rr)
+
+        # Condition 1b: blocked task T-04 (neither needs_arch_challenge nor awaiting_user_decision)
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-04", "--milestone", "M1", "--title", "Blocked work",
+                "--owner-worker", "impl-blk", "--files", "src/blk.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-04", "--status", "blocked")[0], 0
+        )
 
         # Condition 2 & 3: complete T-01 (completes --user-check M0 and leaves impl-clean idle)
         pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
@@ -283,8 +295,8 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
         hint_buf = io.StringIO()
         emitted = pm_track.emit_jit_hints(state, stream=hint_buf)
         lines = [ln for ln in hint_buf.getvalue().splitlines() if ln.strip()]
-        self.assertEqual(len(emitted), 3)
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(emitted), 4)
+        self.assertEqual(len(lines), 4)
         self.assertTrue(all(ln.startswith("Next: ") for ln in lines))
 
     def test_reviewer_and_challenger_cross_task_block_including_post_gc_compaction(self) -> None:
@@ -791,6 +803,362 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
         self.assertEqual(rc_ap, 1)
         self.assertIn("T-UNKNOWN", err_ap)
         self.assertNotIn("impl-plan-bad", self.load_state()["workers"])
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_v101_escalate_user_hard_lock_and_unlock_paths(self) -> None:
+        self.init_default(depth=1, wip_author=4, wip_review=2)
+        req_file = self.root / "REQUEST.md"
+        req_file.write_text("# Request\nInitial goal.\n", encoding="utf-8")
+        self.assertEqual(
+            self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Keep core API")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("add-req", "--id", "REQ-2", "--kind", "must", "--title", "Legacy adapter")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("lock-request", "--goal", "Initial project goal", "--request-file", str(req_file))[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M2", "--title", "Optional", "--active")[0], 0)
+
+        for idx in range(1, 7):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", f"chal-{idx}", "--parent", "coordinator", "--tier", "1",
+                    "--role", "challenger", "--model", "model-chal", "--workspace", "inherit",
+                )[0],
+                0,
+            )
+
+        task_specs = (
+            ("T-01", "M1", "Needs challenge task", "impl-1", "src/t1.py", "REQ-1"),
+            ("T-02", "M1", "Round-1 blocked task", "impl-2", "src/t2.py", "REQ-1"),
+            ("T-03", "M1", "Normal todo task", "impl-3", "src/t3.py", "REQ-1"),
+            ("T-LINKED", "M1", "Linked req task", "impl-4", "src/linked.py", "REQ-2"),
+            ("T-UNLINKED", "M1", "Unlinked req task", "impl-5", "src/unlinked.py", "REQ-1"),
+            ("T-CAN", "M1", "Cancel target task", "impl-6", "src/can.py", "REQ-1"),
+            ("T-DROP", "M2", "Drop milestone task", "impl-7", "src/drop.py", "REQ-1"),
+        )
+        for tid, mid, title, owner, fpath, req_id in task_specs:
+            self.assertEqual(
+                self.run_cli(
+                    "add-task", "--id", tid, "--milestone", mid, "--title", title,
+                    "--owner-worker", owner, "--files", fpath, "--reqs", req_id,
+                )[0],
+                0,
+            )
+
+        # Trigger needs_arch_challenge on T-01 (2 failed reviews) and Round-1 blocked on T-02..T-DROP
+        self.assertEqual(
+            self.run_cli("record-review", "--task", "T-01", "--reviewer", "ver-t1", "--result", "fail")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("record-review", "--task", "T-01", "--reviewer", "ver-t1", "--result", "fail")[0], 0
+        )
+        self.assertTrue(self.load_state()["tasks"]["T-01"]["needs_arch_challenge"])
+        for blk_tid in ("T-02", "T-LINKED", "T-UNLINKED", "T-CAN", "T-DROP"):
+            self.assertEqual(
+                self.run_cli("set-task-status", "--id", blk_tid, "--status", "blocked")[0], 0
+            )
+
+        # Prepare review files: absolute non-empty, state_path.parent-relative non-empty, and 0-byte empty
+        rev_dir = self.state_file.parent / "reviews"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        abs_rev = self.root / "abs_t1_challenge.md"
+        abs_rev.write_text("# Evidence\nReproduced hard API conflict (exit 2).\n", encoding="utf-8")
+        rel_rev = rev_dir / "T-02-challenge.md"
+        rel_rev.write_text("# Evidence\nRound-1 blocked requirement conflict.\n", encoding="utf-8")
+        empty_rev = rev_dir / "empty.md"
+        empty_rev.write_bytes(b"")
+
+        # 1. Negative: resolve-challenge rejects normal todo task (not needs_arch_challenge and not blocked)
+        rc_todo, _, err_todo = self.run_cli(
+            "resolve-challenge", "--task", "T-03", "--challenger", "chal-1",
+            "--decision", "escalate-user", "--reason", "not blocked", "--review-file", str(abs_rev),
+        )
+        self.assertEqual(rc_todo, 1)
+        self.assertIn("not 'blocked'", err_todo)
+
+        # 2. Negative: escalate-user rejects omitted, missing, and 0-byte --review-file with zero disk mutation
+        for rf_args, expected_err in (
+            ([], "requires a non-empty --review-file"),
+            (["--review-file", str(self.root / "does_not_exist.md")], "Challenger review file not found"),
+            (["--review-file", str(empty_rev)], "Challenger review file is empty"),
+        ):
+            before_bytes = self.state_file.read_bytes()
+            rc_bad_rf, _, err_bad_rf = self.run_cli(
+                "resolve-challenge", "--task", "T-01", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "conflict evidence", *rf_args,
+            )
+            self.assertEqual(rc_bad_rf, 1, f"Expected failure for {rf_args}")
+            self.assertIn(expected_err, err_bad_rf)
+            self.assertEqual(self.state_file.read_bytes(), before_bytes)
+
+        # 3. Positive: escalate-user on needs_arch_challenge task T-01 with absolute --review-file
+        rc_e1, out_e1, err_e1 = self.run_cli(
+            "resolve-challenge", "--task", "T-01", "--challenger", "chal-1",
+            "--decision", "escalate-user", "--reason", "Verified library incompatibility",
+            "--review-file", str(abs_rev),
+        )
+        self.assertEqual(rc_e1, 0, err_e1)
+        p1 = json.loads(out_e1)
+        self.assertEqual(p1["decision"], "escalate-user")
+        self.assertFalse(p1["needs_arch_challenge"])
+        self.assertTrue(p1["awaiting_user_decision"])
+        self.assertIn("Next: Task(s) T-01 hit a challenger-verified requirement-vs-reality conflict", err_e1)
+
+        st1 = self.load_state()
+        t1 = st1["tasks"]["T-01"]
+        self.assertEqual(t1["status"], "blocked")
+        self.assertFalse(t1["needs_arch_challenge"])
+        self.assertTrue(t1["awaiting_user_decision"])
+        self.assertEqual(t1["challenge_reviews"][-1]["decision"], "escalate-user")
+        self.assertEqual(t1["challenge_reviews"][-1]["challenger"], "chal-1")
+        self.assertEqual(st1["replan_log"][-1]["action"], "resolve-challenge")
+        self.assertIn("decision=escalate-user", st1["replan_log"][-1]["detail"])
+
+        # Surface awaiting_user_decision=True in pm_track.py view --task and view --active (JSON + text)
+        rc_vtj, out_vtj, err_vtj = self.run_cli("view", "--task", "T-01", "--json")
+        self.assertEqual(rc_vtj, 0, err_vtj)
+        self.assertTrue(json.loads(out_vtj)["awaiting_user_decision"])
+        rc_vtt, out_vtt, err_vtt = self.run_cli("view", "--task", "T-01")
+        self.assertEqual(rc_vtt, 0, err_vtt)
+        self.assertIn("Awaiting user decision: yes", out_vtt)
+
+        rc_vaj, out_vaj, err_vaj = self.run_cli("view", "--active", "--json")
+        self.assertEqual(rc_vaj, 0, err_vaj)
+        t1_active_entry = next(t for t in json.loads(out_vaj)["tasks"] if t["id"] == "T-01")
+        self.assertTrue(t1_active_entry["awaiting_user_decision"])
+        rc_vat, out_vat, err_vat = self.run_cli("view", "--active")
+        self.assertEqual(rc_vat, 0, err_vat)
+        self.assertIn("Awaiting user decision: yes (T-01 locked", out_vat)
+
+        # 4. Positive: escalate-user on Round-1 blocked task T-02 (0 prior fails) with padded relative --review-file
+        rc_e2, out_e2, err_e2 = self.run_cli(
+            "resolve-challenge", "--task", "T-02", "--challenger", "chal-2",
+            "--decision", "escalate-user", "--reason", "Round-1 impossible constraint",
+            "--review-file", "  reviews/T-02-challenge.md  ",
+        )
+        self.assertEqual(rc_e2, 0, err_e2)
+        self.assertTrue(json.loads(out_e2)["awaiting_user_decision"])
+        t2 = self.load_state()["tasks"]["T-02"]
+        self.assertEqual(t2["status"], "blocked")
+        self.assertTrue(t2["awaiting_user_decision"])
+        self.assertEqual(t2["rejection_rounds"], 0)
+        self.assertEqual(t2["challenge_reviews"][-1]["review_file"], "reviews/T-02-challenge.md")
+
+        # 5. Hard lock while awaiting_user_decision=True: set-task-status, complete-task, close-milestone
+        for blocked_status in ("todo", "in_progress", "in_review", "done"):
+            rc_st, _, err_st = self.run_cli("set-task-status", "--id", "T-01", "--status", blocked_status)
+            self.assertEqual(rc_st, 1, f"Expected lock for transition to {blocked_status}")
+            self.assertIn("awaiting_user_decision is True", err_st)
+            self.assertEqual(self.load_state()["tasks"]["T-01"]["status"], "blocked")
+
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        self.assertEqual(
+            self.run_cli("run-verify", "--task", "T-01", "--cmd", pass_cmd, "--log-dir", str(self.log_dir))[0], 0
+        )
+        rc_ct, _, err_ct = self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-lock")
+        self.assertEqual(rc_ct, 1)
+        self.assertIn("awaiting_user_decision is True", err_ct)
+
+        rc_cm, _, err_cm = self.run_cli("close-milestone", "--id", "M1")
+        self.assertEqual(rc_cm, 1)
+        self.assertIn("awaiting_user_decision is True", err_cm)
+        self.assertIn("T-01", err_cm)
+
+        rc_cmf, _, err_cmf = self.run_cli("close-milestone", "--id", "M1", "--force")
+        self.assertEqual(rc_cmf, 1)
+        self.assertIn("awaiting_user_decision is True", err_cmf)
+        self.assertIn("T-01", err_cmf)
+        self.assertEqual(self.load_state()["milestones"]["M1"]["status"], "active")
+
+        rc_cwf, _, err_cwf = self.run_cli("close-milestone", "--id", "M1", "--close-wave", "--force")
+        self.assertEqual(rc_cwf, 1)
+        self.assertIn("awaiting_user_decision is True", err_cwf)
+        self.assertEqual(self.load_state()["milestones"]["M1"]["status"], "active")
+
+        # 6. Unlock path A: update-task --clear-user-decision (negative checks then positive unlock)
+        for bad_args, exp_err in (
+            (["--clear-user-decision", "--reason", "approved"], "positive integer --user-seq"),
+            (["--clear-user-decision", "--user-seq", "0", "--reason", "approved"], "positive integer --user-seq"),
+            (["--clear-user-decision", "--user-seq", "-4", "--reason", "approved"], "positive integer --user-seq"),
+            (["--clear-user-decision", "--user-seq", "12"], "non-empty --reason"),
+            (["--clear-user-decision", "--user-seq", "12", "--reason", "   "], "non-empty --reason"),
+            (["--user-seq", "12", "--reason", "stray seq"], "can only be used with --clear-user-decision"),
+        ):
+            before_bytes = self.state_file.read_bytes()
+            rc_cu, _, err_cu = self.run_cli("update-task", "--id", "T-01", *bad_args)
+            self.assertEqual(rc_cu, 1, f"Expected failure for {bad_args}")
+            self.assertIn(exp_err, err_cu)
+            self.assertEqual(self.state_file.read_bytes(), before_bytes)
+
+        rc_clr, _, err_clr = self.run_cli(
+            "update-task", "--id", "T-01", "--clear-user-decision",
+            "--user-seq", "12", "--reason", "User selected fallback path",
+            "--owner-worker", "fixer-1",
+        )
+        self.assertEqual(rc_clr, 0, err_clr)
+        st_clr = self.load_state()
+        self.assertFalse(st_clr["tasks"]["T-01"]["awaiting_user_decision"])
+        clr_logs = [e for e in st_clr["replan_log"] if e["action"] == "clear-user-decision" and e["target"] == "T-01"]
+        self.assertEqual(len(clr_logs), 1)
+        self.assertIn("user_seq=12", clr_logs[0]["detail"])
+        self.assertEqual(clr_logs[0]["reason"], "User selected fallback path")
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")[0], 0
+        )
+
+        # 7. Unlock path B: update-req auto-clears linked task, leaving unlinked task locked
+        for tid, chal in (("T-LINKED", "chal-3"), ("T-UNLINKED", "chal-4")):
+            self.assertEqual(
+                self.run_cli(
+                    "resolve-challenge", "--task", tid, "--challenger", chal,
+                    "--decision", "escalate-user", "--reason", f"Conflict on {tid}",
+                    "--review-file", "reviews/T-02-challenge.md",
+                )[0],
+                0,
+            )
+        rc_ur, _, err_ur = self.run_cli(
+            "update-req", "--id", "REQ-2", "--status", "dropped", "--reason", "User dropped legacy adapter"
+        )
+        self.assertEqual(rc_ur, 0, err_ur)
+        st_ur = self.load_state()
+        self.assertFalse(st_ur["tasks"]["T-LINKED"]["awaiting_user_decision"])
+        self.assertNotIn("REQ-2", st_ur["tasks"]["T-LINKED"]["reqs"])
+        self.assertTrue(st_ur["tasks"]["T-UNLINKED"]["awaiting_user_decision"])
+        rc_still_lk, _, err_still_lk = self.run_cli(
+            "set-task-status", "--id", "T-UNLINKED", "--status", "in_progress"
+        )
+        self.assertEqual(rc_still_lk, 1)
+        self.assertIn("awaiting_user_decision is True", err_still_lk)
+
+        # 8. Unlock path C: lock-request --amend-goal auto-clears remaining locked tasks
+        req_file.write_text("# Request\nAmended goal after user decision.\n", encoding="utf-8")
+        rc_am, _, err_am = self.run_cli(
+            "lock-request", "--goal", "Amended project goal", "--amend-goal",
+            "--reason", "User amended core goal", "--user-seq", "25",
+            "--request-file", str(req_file),
+        )
+        self.assertEqual(rc_am, 0, err_am)
+        st_am = self.load_state()
+        self.assertFalse(st_am["tasks"]["T-UNLINKED"]["awaiting_user_decision"])
+        self.assertFalse(st_am["tasks"]["T-02"]["awaiting_user_decision"])
+
+        # 9. Unlock path D: cancel-task and drop-milestone cleanly retire and clear awaiting_user_decision
+        for tid, chal in (("T-CAN", "chal-5"), ("T-DROP", "chal-6")):
+            self.assertEqual(
+                self.run_cli(
+                    "resolve-challenge", "--task", tid, "--challenger", chal,
+                    "--decision", "escalate-user", "--reason", f"Conflict on {tid}",
+                    "--review-file", str(abs_rev),
+                )[0],
+                0,
+            )
+        self.assertTrue(self.load_state()["tasks"]["T-CAN"]["awaiting_user_decision"])
+        self.assertTrue(self.load_state()["tasks"]["T-DROP"]["awaiting_user_decision"])
+
+        rc_can, _, err_can = self.run_cli(
+            "cancel-task", "--id", "T-CAN", "--status", "cancelled", "--reason", "User cancelled task"
+        )
+        self.assertEqual(rc_can, 0, err_can)
+        st_can = self.load_state()
+        self.assertEqual(st_can["tasks"]["T-CAN"]["status"], "cancelled")
+        self.assertFalse(st_can["tasks"]["T-CAN"]["awaiting_user_decision"])
+
+        rc_drop, _, err_drop = self.run_cli(
+            "drop-milestone", "--id", "M2", "--reason", "User dropped M2 scope"
+        )
+        self.assertEqual(rc_drop, 0, err_drop)
+        st_drop = self.load_state()
+        self.assertEqual(st_drop["milestones"]["M2"]["status"], "dropped")
+        self.assertEqual(st_drop["tasks"]["T-DROP"]["status"], "cancelled")
+        self.assertFalse(st_drop["tasks"]["T-DROP"]["awaiting_user_decision"])
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_v101_provisional_amend_goal_clears_awaiting_user_decision(self) -> None:
+        self.init_default(depth=1, wip_author=4, wip_review=2)
+        req_file = self.root / "REQUEST_PROV.md"
+        req_file.write_text("# Request\nProvisional goal v1.\n", encoding="utf-8")
+        self.assertEqual(
+            self.run_cli("add-milestone", "--id", "M0", "--title", "Sample", "--active", "--user-check")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("lock-request", "--goal", "Provisional goal v1", "--request-file", str(req_file))[0], 0
+        )
+        self.assertTrue(self.load_state()["request_anchor"]["provisional"])
+
+        for idx in (1, 2):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", f"chal-p{idx}", "--parent", "coordinator", "--tier", "1",
+                    "--role", "challenger", "--model", "model-chal", "--workspace", "inherit",
+                )[0],
+                0,
+            )
+            self.assertEqual(
+                self.run_cli(
+                    "add-task", "--id", f"TP-{idx}", "--milestone", "M0", "--title", f"Sample {idx}",
+                    "--owner-worker", f"impl-p{idx}", "--files", f"src/p{idx}.py",
+                )[0],
+                0,
+            )
+            self.assertEqual(self.run_cli("set-task-status", "--id", f"TP-{idx}", "--status", "blocked")[0], 0)
+
+        rev_file = self.state_file.parent / "reviews" / "prov-challenge.md"
+        rev_file.parent.mkdir(parents=True, exist_ok=True)
+        rev_file.write_text("# Evidence\nVerified provisional conflict.\n", encoding="utf-8")
+
+        # Escalate TP-1 and verify CLI provisional lock-request --amend-goal clears awaiting_user_decision
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "TP-1", "--challenger", "chal-p1",
+                "--decision", "escalate-user", "--reason", "Provisional conflict 1",
+                "--review-file", str(rev_file),
+            )[0],
+            0,
+        )
+        self.assertTrue(self.load_state()["tasks"]["TP-1"]["awaiting_user_decision"])
+
+        req_file.write_text("# Request\nProvisional goal v2.\n", encoding="utf-8")
+        rc_p1, out_p1, err_p1 = self.run_cli(
+            "lock-request", "--goal", "Provisional goal v2", "--amend-goal",
+            "--reason", "User revised provisional goal", "--request-file", str(req_file),
+        )
+        self.assertEqual(rc_p1, 0, err_p1)
+        self.assertIn("updated provisional", out_p1)
+        st_p1 = self.load_state()
+        self.assertTrue(st_p1["request_anchor"]["provisional"])
+        self.assertFalse(st_p1["tasks"]["TP-1"]["awaiting_user_decision"])
+
+        # Escalate TP-2 and verify apply-plan provisional lock_request.amend_goal also clears awaiting_user_decision
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "TP-2", "--challenger", "chal-p2",
+                "--decision", "escalate-user", "--reason", "Provisional conflict 2",
+                "--review-file", str(rev_file),
+            )[0],
+            0,
+        )
+        self.assertTrue(self.load_state()["tasks"]["TP-2"]["awaiting_user_decision"])
+
+        req_file.write_text("# Request\nProvisional goal v3.\n", encoding="utf-8")
+        plan = {
+            "lock_request": {
+                "goal": "Provisional goal v3",
+                "amend_goal": True,
+                "reason": "User revised provisional goal via apply-plan",
+                "request_file": str(req_file),
+            }
+        }
+        rc_p2, _, err_p2 = self.run_cli("apply-plan", "--plan-json", json.dumps(plan))
+        self.assertEqual(rc_p2, 0, err_p2)
+        st_p2 = self.load_state()
+        self.assertTrue(st_p2["request_anchor"]["provisional"])
+        self.assertFalse(st_p2["tasks"]["TP-2"]["awaiting_user_decision"])
         self.assertEqual(self.run_cli("validate")[0], 0)
 
 

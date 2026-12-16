@@ -890,6 +890,13 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
             f"Spawn a fresh read-only challenger and run 'resolve-challenge --task {tid} ...'."
         )
 
+    if task.get("awaiting_user_decision") is True:
+        errors.append(
+            f"Task '{tid}' has a challenger-verified requirement-vs-reality conflict "
+            "(awaiting_user_decision is True) and cannot be completed until unlocked by coordinator "
+            "after user decision."
+        )
+
     base_v = (
         verifications[min_v:]
         if isinstance(min_v, int) and not isinstance(min_v, bool)
