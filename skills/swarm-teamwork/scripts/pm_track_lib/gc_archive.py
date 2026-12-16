@@ -17,7 +17,12 @@ from .storage import (
     is_task_inactive, is_unsafe_root_dir, load_local_catalog_models, load_schedule, normalize_path,
     record_seq_snapshot, run_git_cmd, sanitize_filename_part, save_schedule, utc_now,
 )
-from .validation import compute_dag_blocking, compute_worker_reuse_facts, is_monitor_worker
+from .validation import (
+    compute_dag_blocking,
+    compute_worker_reuse_facts,
+    evaluate_metrics,
+    is_monitor_worker,
+)
 
 _WAVE_H2_RE = re.compile(
     r"^##\s+(?:\[([A-Za-z0-9_-]+)\]|Wave\s+([A-Za-z0-9_-]+)\b|([A-Za-z0-9_-]+)\s*:)",
@@ -1273,6 +1278,57 @@ def _read_git_head(repo_dir: str | Path, ssh_host: str | None = None) -> str | N
     return proc.stdout.decode("utf-8", errors="replace").strip() or None
 
 
+def _collect_handoff_latest_metrics(
+    data: dict[str, Any], state_path: Path
+) -> dict[str, float]:
+    """Collect latest numeric metric values across archived and active task verifications."""
+    latest: dict[str, tuple[str, float]] = {}
+
+    def _scan_tasks(tasks_obj: Any) -> None:
+        if not isinstance(tasks_obj, dict):
+            return
+        for tid in sorted(tasks_obj):
+            task = tasks_obj[tid]
+            if not isinstance(task, dict):
+                continue
+            verifs = task.get("verifications")
+            if not isinstance(verifs, list):
+                continue
+            for v in verifs:
+                if not isinstance(v, dict) or not isinstance(v.get("metrics"), dict):
+                    continue
+                v_ts = str(v.get("timestamp") or "")
+                for raw_k, raw_val in v["metrics"].items():
+                    key = str(raw_k).strip()
+                    if key and isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                        prev = latest.get(key)
+                        if prev is None or v_ts >= prev[0]:
+                            latest[key] = (v_ts, float(raw_val))
+
+    archive_root = state_path.parent / "archive"
+    if archive_root.is_dir():
+        try:
+            subdirs = sorted(archive_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            subdirs = []
+        for sub in subdirs:
+            if not sub.is_dir() or sub.is_symlink():
+                continue
+            for fname in ("state-archive.json", "schedule_slice.json"):
+                arch_file = sub / fname
+                if not arch_file.is_file() or arch_file.is_symlink():
+                    continue
+                try:
+                    arch_payload = json.loads(arch_file.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(arch_payload, dict):
+                    _scan_tasks(arch_payload.get("tasks"))
+
+    _scan_tasks(data.get("tasks"))
+    return {k: v[1] for k, v in latest.items()}
+
+
 def render_handoff_markdown(
     data: dict[str, Any],
     state_path: Path,
@@ -1406,6 +1462,43 @@ def render_handoff_markdown(
             lines.append("- Active WONT exclusions:")
             for rid, r in active_wont:
                 lines.append(f"  - {_format_md_code(rid)}: {str(r.get('title', '')).strip()}")
+
+    metrics_map = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+    if metrics_map:
+        latest_metrics = _collect_handoff_latest_metrics(data, state_path)
+        lines.extend(["", "## Metrics Snapshot", ""])
+        lines.append("| Metric | Bounds | Latest Value | Unit | Status |")
+        lines.append("| :--- | :--- | :---: | :--- | :---: |")
+        for m_name in sorted(metrics_map):
+            base = metrics_map[m_name]
+            if not isinstance(base, dict):
+                continue
+            min_v = float(base["min"]) if base.get("min") is not None else None
+            max_v = float(base["max"]) if base.get("max") is not None else None
+            if min_v is not None and max_v is not None:
+                bounds_str = _format_md_code(f"[{min_v:g}, {max_v:g}]")
+            elif min_v is not None:
+                bounds_str = _format_md_code(f">= {min_v:g}")
+            elif max_v is not None:
+                bounds_str = _format_md_code(f"<= {max_v:g}")
+            else:
+                bounds_str = "-"
+            unit_s = (
+                str(base.get("unit") or "").replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+                or "-"
+            )
+            latest_val = latest_metrics.get(m_name)
+            if latest_val is None:
+                val_s = "-"
+                status_s = "unrecorded"
+            else:
+                val_s = f"{latest_val:g}"
+                m_ok, _, _ = evaluate_metrics({m_name: latest_val}, metrics_map)
+                status_s = "pass" if m_ok else "fail"
+            lines.append(
+                f"| {_format_md_code(m_name)} | {bounds_str} | {val_s} | {unit_s} | {_format_md_code(status_s)} |"
+            )
+
     if sources:
         lines.extend(["", "## External Sources", ""])
         lines.append("| ID | Tier | Verified | Title | Locator |")
@@ -1437,6 +1530,37 @@ def render_handoff_markdown(
                 f"| {_format_md_code(str(t.get('owner_worker', '')))} "
                 f"| {_format_md_code(str(t.get('kind', 'feature')))} "
                 f"| {b_cnt} | {c_dep} | {_format_md_code(deps_str)} |"
+            )
+
+    open_issues = sorted(
+        (
+            (iid, item)
+            for iid, item in issues.items()
+            if isinstance(item, dict)
+            and item.get("status") == "open"
+            and item.get("kind") != "dead_end"
+        ),
+        key=lambda pair: (0 if pair[1].get("blocking") else 1, pair[0]),
+    )
+    lines.extend(["", "## Open Issues, Assumptions, and Risks", ""])
+    if not open_issues:
+        lines.append("No open issues, assumptions, or risks recorded.")
+    else:
+        lines.append("| ID | Kind | Blocking | Scope | Title |")
+        lines.append("| :--- | :--- | :---: | :--- | :--- |")
+        for iid, item in open_issues:
+            kind_s = str(item.get("kind") or "issue").strip() or "issue"
+            blk_s = "yes" if item.get("blocking") else "no"
+            scope_s = str(item.get("scope") or "-").strip() or "-"
+            title_s = (
+                str(item.get("title") or "").replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+            )
+            lines.append(
+                f"| {_format_md_code(iid)} "
+                f"| {_format_md_code(kind_s)} "
+                f"| {blk_s} "
+                f"| {_format_md_code(scope_s)} "
+                f"| {title_s} |"
             )
 
     lines.extend(["", "## Disproved Dead Ends", ""])

@@ -1,4 +1,4 @@
-# 启动指南：模型与环境（v1.0.1）
+# 启动指南：模型与环境（v1.0.2）
 
 仅在 Block A 由 `coordinator` 或 `explorer` 阅读一次。先用工具核验事实，无法确认时写明 `"cannot be confirmed"`。
 

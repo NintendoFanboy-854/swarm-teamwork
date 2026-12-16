@@ -1711,6 +1711,151 @@ class TestGCRenderAndView(PMTrackTestBase):
         self.assertEqual(json.loads(out_cw2)["closed"], "M2")
         self.assertNotIn("Re-evaluate open milestone(s)", err_cw2)
 
+    def test_v102_handoff_open_issues_and_metrics_snapshot(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Measure perf",
+            "--owner-worker", "impl-1", "--files", "src/perf.py",
+        )
+        # Register metrics covering min-only, max-only, range, and unrecorded
+        self.assertEqual(self.run_cli("set-metric", "--name", "fps", "--min", "60", "--unit", "fps")[0], 0)
+        self.assertEqual(self.run_cli("set-metric", "--name", "latency_ms", "--max", "20", "--unit", "ms")[0], 0)
+        self.assertEqual(
+            self.run_cli("set-metric", "--name", "band", "--min", "10", "--max", "20", "--unit", "u")[0], 0
+        )
+        self.assertEqual(self.run_cli("set-metric", "--name", "memory_mb", "--max", "512", "--unit", "MB")[0], 0)
+
+        # Record passing active metric for fps (pass) and failing active metric for latency_ms (fail)
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-01", "--cmd", pass_cmd,
+                "--log-dir", str(self.log_dir), "--label", "bench-pass",
+                "--metrics", json.dumps({"fps": 72.5}),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-01", "--cmd", pass_cmd,
+                "--log-dir", str(self.log_dir), "--label", "bench-fail",
+                "--metrics", json.dumps({"latency_ms": 28}),
+            )[0],
+            1,
+        )
+
+        # Create archived schedule_slice.json and state-archive.json carrying archived metric measurements
+        arch_m0 = self.state_file.parent / "archive" / "M0"
+        arch_m0.mkdir(parents=True)
+        (arch_m0 / "schedule_slice.json").write_text(
+            json.dumps(
+                {
+                    "milestone": "M0",
+                    "tasks": {
+                        "T-00": {
+                            "verifications": [
+                                {
+                                    "timestamp": "2026-01-01T00:00:00Z",
+                                    "exit_code": 0,
+                                    "log_sha256": "abc123",
+                                    "metrics": {"band": 14, "fps": 50},
+                                }
+                            ]
+                        }
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        # Unreadable/corrupt archive files (invalid JSON, non-UTF-8 bytes, null verifications) are safely ignored
+        arch_bad = self.state_file.parent / "archive" / "M_BAD"
+        arch_bad.mkdir(parents=True)
+        (arch_bad / "state-archive.json").write_text("{corrupt json", encoding="utf-8")
+        (arch_bad / "schedule_slice.json").write_bytes(b"\xff\xfe\x00invalid-utf8")
+        arch_null = self.state_file.parent / "archive" / "M_NULL"
+        arch_null.mkdir(parents=True)
+        (arch_null / "state-archive.json").write_text(
+            json.dumps({"milestone": "M_NULL", "tasks": {"T-NULL": {"verifications": None}}}),
+            encoding="utf-8",
+        )
+
+        # Add open issues (blocking + non-blocking), closed issue, and dead_end
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "I-RISK", "--kind", "risk", "--blocking",
+                "--title", "Memory | pressure risk", "--owner", "coordinator", "--scope", "runtime",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "I-ASM", "--kind", "assumption",
+                "--title", "Linux kernel >= 6.1", "--owner", "impl-1", "--scope", "env",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "I-DEP", "--kind", "dependency", "--blocking",
+                "--title", "Waiting on ABI freeze", "--owner", "coordinator", "--scope", "api",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "I-RES", "--kind", "issue",
+                "--title", "Already fixed bug", "--owner", "impl-1", "--scope", "core",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("close-issue", "--id", "I-RES", "--resolution", "Fixed")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-issue", "--id", "DE-99", "--kind", "dead_end",
+                "--title", "Avoid busy spin loop", "--owner", "impl-1", "--scope", "runtime",
+            )[0],
+            0,
+        )
+
+        handoff_path = self.root / "HANDOFF_V102.md"
+        rc_h, _, err_h = self.run_cli("handoff", "--out", str(handoff_path))
+        self.assertEqual(rc_h, 0, err_h)
+        h_text = handoff_path.read_text(encoding="utf-8")
+        self.assertNotIn("\x21", h_text)
+        self.assertNotIn("\u2014", h_text)
+
+        # Verify section order: Requirements -> Metrics Snapshot -> Active Tasks -> Open Issues -> Disproved Dead Ends
+        idx_req = h_text.index("## Request Anchor and Requirements")
+        idx_met = h_text.index("## Metrics Snapshot")
+        idx_tsk = h_text.index("## Active, Blocked, and Pending Tasks")
+        idx_iss = h_text.index("## Open Issues, Assumptions, and Risks")
+        idx_de = h_text.index("## Disproved Dead Ends")
+        self.assertTrue(idx_req < idx_met < idx_tsk < idx_iss < idx_de)
+
+        # Verify Metrics Snapshot values, bounds, units, and pass/fail/unrecorded status
+        sec_met = h_text[idx_met:idx_tsk]
+        self.assertIn("| `band` | `[10, 20]` | 14 | u | `pass` |", sec_met)
+        self.assertIn("| `fps` | `>= 60` | 72.5 | fps | `pass` |", sec_met)
+        self.assertIn("| `latency_ms` | `<= 20` | 28 | ms | `fail` |", sec_met)
+        self.assertIn("| `memory_mb` | `<= 512` | - | MB | `unrecorded` |", sec_met)
+
+        # Verify Open Issues table: blocking sorted first (I-DEP, I-RISK before I-ASM); pipe escaped; closed/dead_end excluded
+        sec_iss = h_text[idx_iss:idx_de]
+        self.assertIn("| `I-DEP` | `dependency` | yes | `api` | Waiting on ABI freeze |", sec_iss)
+        self.assertIn("| `I-RISK` | `risk` | yes | `runtime` | Memory \\| pressure risk |", sec_iss)
+        self.assertIn("| `I-ASM` | `assumption` | no | `env` | Linux kernel >= 6.1 |", sec_iss)
+        self.assertLess(sec_iss.index("I-DEP"), sec_iss.index("I-RISK"))
+        self.assertLess(sec_iss.index("I-RISK"), sec_iss.index("I-ASM"))
+        self.assertNotIn("I-RES", sec_iss)
+        self.assertNotIn("DE-99", sec_iss)
+
+        # Dead end remains exclusively under Disproved Dead Ends
+        sec_de = h_text[idx_de:]
+        self.assertIn("`DE-99`", sec_de)
+        self.assertIn("Avoid busy spin loop", sec_de)
+
 
 if __name__ == "__main__":
     unittest.main()

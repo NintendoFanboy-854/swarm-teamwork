@@ -3528,7 +3528,7 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         ):
             self.assertEqual(swarm_guard._detect_system_locale(), "zh-CN")
 
-        # 4. SKILL.md YAML frontmatter, plugin.json version, and HTTP User-Agent parity (1.0.1)
+        # 4. SKILL.md YAML frontmatter, plugin.json version, and HTTP User-Agent parity (1.0.2)
         skill_text = skill_md.read_text(encoding="utf-8")
         fm_match = re.match(r"^---\r?\n(.*?)\r?\n---", skill_text, flags=re.DOTALL)
         self.assertIsNotNone(fm_match, "SKILL.md missing YAML frontmatter block")
@@ -3537,13 +3537,13 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         self.assertRegex(frontmatter, r"(?m)^name:\s*swarm-teamwork\s*$")
 
         manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.0.1")
+        self.assertEqual(manifest["version"], "1.0.2")
         self.assertEqual(manifest["author"], "kestrel-works")
 
         for ua_file in (SCRIPT_DIR / "pm_track_lib" / "env_probe.py", SCRIPT_DIR / "pm_track_lib" / "model_stats.py"):
             ua_text = ua_file.read_text(encoding="utf-8")
-            self.assertIn("swarm-teamwork/1.0.1", ua_text)
-            self.assertNotIn("swarm-teamwork/1.0.0", ua_text)
+            self.assertIn("swarm-teamwork/1.0.2", ua_text)
+            self.assertNotIn("swarm-teamwork/1.0.1", ua_text)
 
     def test_v101_security_fixes_abbrev_apply_plan_and_escalated_lock(self) -> None:
         repo = self.root / "repo_v101_sec"

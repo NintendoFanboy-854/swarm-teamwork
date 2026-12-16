@@ -33,7 +33,7 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 
 ## Schema v4 升级说明
 
-`1.0.1` 版本采用 `schema_version` 4，不再向后兼容旧版（`schema_version` 1、2、3）格式的 `schedule.json`、`model-catalog.json` 与 `runtime-guards.json`。启动时运行 `pm_track.py check-schema` 列出过期文件，由 `coordinator` 干净重写为 `schema_version` 4；旧版 `runtime-guards.json` 会被忽略，并在下一次 v4 同步时自动干净重写。
+`1.0.2` 版本采用 `schema_version` 4，不再向后兼容旧版（`schema_version` 1、2、3）格式的 `schedule.json`、`model-catalog.json` 与 `runtime-guards.json`。启动时运行 `pm_track.py check-schema` 列出过期文件，由 `coordinator` 干净重写为 `schema_version` 4；旧版 `runtime-guards.json` 会被忽略，并在下一次 v4 同步时自动干净重写。
 
 ## 包含内容
 
@@ -49,7 +49,7 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 - `hooks.json`、`run_guard.cmd`、`run_guard.sh` 与 `swarm_guard.py`：闭环拒绝型 `PreToolUse` 启动器与边界守护，由 `pm_track.py verify-hooks --use-cache` 自检。
 - 单元测试套件（`skills/swarm-teamwork/scripts/tests/`）：基于标准库 `unittest` 的模块化领域测试包（`skills/swarm-teamwork/scripts/tests/test_*.py`）。
 
-## 工作流概览（v1.0.1）
+## 工作流概览（v1.0.2）
 
 1. **Block A（启动检查与意图澄清）**：通过闭环拒绝型启动器确认 Python 3.10+ 可用。在派生任何 Block A `explorer` 或 `critic` 前，依次运行 `check-schema`、`verify-hooks --use-cache`、`env-probe --write-python-path` 与 `pm_track.py init`。
    - **模型与环境探测**：调用 `swarm{action:"models", all:true}` 与 `sync-models`，只读探测仓库并向用户确认模型与推理档位。

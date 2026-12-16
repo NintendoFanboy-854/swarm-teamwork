@@ -965,6 +965,81 @@ class TestCodeChecks(PMTrackTestBase):
         self.assertEqual(report["repo_mass"]["test_files"], 2)
         self.assertEqual(report["diagnose"]["top_git_churn"], [])
         self.assertEqual(report["diagnose"]["untested_source_dirs"], [])
+        self.assertIs(report["remote_mode"], False)
+        self.assertIs(report["remote_diagnose_skipped"], False)
+
+    def test_v102_remote_ssh_host_honest_diagnostics_reporting(self) -> None:
+        self.assertEqual(
+            self.run_cli(
+                "init", "--project", "RemoteApp", "--depth", "1",
+                "--repo-dir", "/srv/remote_repo", "--ssh-host", "gpu-box",
+            )[0],
+            0,
+        )
+        remote_payload = json.dumps(
+            {
+                "passed": True,
+                "violations": [],
+                "measured_lines": {"src/main.py": 42, "tests/test_main.py": 18},
+                "repo_mass": {
+                    "source_files": 1,
+                    "source_lines": 42,
+                    "test_files": 1,
+                    "test_lines": 18,
+                    "estimated_tokens": 300,
+                },
+            }
+        ).encode("utf-8")
+
+        def fake_ssh_ok(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            _ = (args, kwargs)
+            return subprocess.CompletedProcess(
+                args=["ssh"], returncode=0, stdout=remote_payload, stderr=b""
+            )
+
+        rep_plain = self.root / "remote_plain.json"
+        rep_diag = self.root / "remote_diag.json"
+        with (
+            mock.patch("pm_track_lib.code_checks.shutil.which", return_value="/usr/bin/ssh"),
+            mock.patch("pm_track_lib.code_checks.subprocess.run", side_effect=fake_ssh_ok),
+        ):
+            rc1, out1, err1 = self.run_cli(
+                "check-code", "--ssh-host", "gpu-box", "--repo-dir", "/srv/remote_repo",
+                "--report-out", str(rep_plain),
+            )
+            rc2, out2, err2 = self.run_cli(
+                "check-code", "--ssh-host", "gpu-box", "--repo-dir", "/srv/remote_repo",
+                "--diagnose", "--report-out", str(rep_diag),
+            )
+
+        self.assertEqual(rc1, 0, err1)
+        self.assertEqual(rc2, 0, err2)
+        expected_diag_line = (
+            "Diagnostics: skipped over --ssh-host "
+            "(remote check covers lines, layers, conflict markers, and stray files only)"
+        )
+        for out_txt in (out1, out2):
+            self.assertIn(expected_diag_line, out_txt)
+            self.assertNotIn("duplicate_blocks=0", out_txt)
+            self.assertNotIn("unreferenced_symbols=0", out_txt)
+
+        r1 = json.loads(rep_plain.read_text(encoding="utf-8"))
+        self.assertIs(r1["remote_mode"], True)
+        self.assertIs(r1["remote_diagnose_skipped"], False)
+        self.assertIsNone(r1["diagnose"])
+
+        r2 = json.loads(rep_diag.read_text(encoding="utf-8"))
+        self.assertIs(r2["remote_mode"], True)
+        self.assertIs(r2["remote_diagnose_skipped"], True)
+        self.assertIsNone(r2["diagnose"])
+
+        st = self.load_state()
+        last_mass = st["code_rules"]["last_repo_mass"]
+        self.assertIs(last_mass["remote_mode"], True)
+        self.assertIs(last_mass["remote_diagnose_skipped"], True)
+        self.assertEqual(last_mass["duplicate_blocks_count"], 0)
+        self.assertEqual(last_mass["unreferenced_symbols_count"], 0)
+        self.assertEqual(self.run_cli("check-schema")[0], 0)
 
 
 if __name__ == "__main__":

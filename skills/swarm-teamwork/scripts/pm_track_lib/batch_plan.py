@@ -366,6 +366,8 @@ def _apply_workers(
     errors: list[str],
 ) -> int:
     workers = data.setdefault("workers", {})
+    archived_workers = set(data.get("archived_workers") or [])
+    seen_names: set[str] = set()
     milestones = data.get("milestones", {})
     added = 0
     for idx, item in _iter_section(plan, "workers", errors):
@@ -376,9 +378,16 @@ def _apply_workers(
         model = _str(item.get("model"))
         workspace = _str(item.get("workspace"))
 
-        if not is_valid_worker_name(name) or name in workers:
+        if not is_valid_worker_name(name) or name in workers or name in seen_names:
             errors.append(f"workers[{idx}] ('{name}') is invalid or already exists.")
             continue
+        if name in archived_workers:
+            errors.append(
+                f"Worker '{name}' was already used and archived in an earlier milestone. "
+                "Choose a fresh worker name."
+            )
+            continue
+        seen_names.add(name)
         if (
             not _is_int(tier)
             or tier not in (1, 2, 3)

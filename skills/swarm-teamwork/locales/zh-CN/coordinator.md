@@ -1,4 +1,4 @@
-# Swarm Teamwork 主控协调指南（v1.0.1）
+# Swarm Teamwork 主控协调指南（v1.0.2）
 
 在已确认的实时模型上使用 `schema_version` 4 状态协调原生多代理（旧版状态文件须在启动时干净重写；运行 `pm_track.py --help` 查看全部 40 条子命令）。
 

@@ -1,11 +1,11 @@
-# Startup Guide: Models and Environment (v1.0.1)
+# Startup Guide: Models and Environment (v1.0.2)
 
 Read once in Block A (`coordinator`/`explorer`). Verify with tools first; write `"cannot be confirmed"` if unverified.
 
 ## 1. Model Selection (Coordinator)
 
 - Run `swarm{action:"models", all:true}` and `pm_track.py sync-models --models-json <json-or-file> --catalog <catalog-path>`.
-- Match effort (`low`, `medium`, `high`, or `xhigh` after repeated failures) to scope and risk.
+- Match effort (`low`/`medium`/`high`, `xhigh` after repeated failures) to scope and risk.
 - Present pricing, context, vision, quotas, sources; confirm models via `ask_question`.
 
 ## 2. Environment Probe (Block A Explorer)

@@ -1,4 +1,4 @@
-# 实现角色指南（v1.0.1）
+# 实现角色指南（v1.0.2）
 
 适用于 `implementer`、`fixer` 或 `test-author`。遵守任务简报、运行期读写边界，挂载 [technical-writing-guide.md](./technical-writing-guide.md) 时一并遵守。
 
@@ -19,6 +19,6 @@
 
 ## 3. 导出与回执
 
-- 将单元测试日志（`bugfix` 先保留失败复现日志）及退出码写入 `<artifact_dir>/logs/<task-id>-unit.log`。
+- 将单元测试日志（`bugfix` 先保留失败复现日志）及退出码写入 `<artifact_dir>/logs/<task-id>-unit.log`；自定义测试或压测脚本须经仓库测试运行器（`pytest`、`unittest`、`ctest`、`cargo test`、`go test`）执行，或断言已执行用例数 `> 0`。
 - 在 `git` 模式下确认 `git status --short` 仅含 `files` 内文件，本地提交并用 `git diff --binary <base-ref>..HEAD` 导出 `<artifact_dir>/patches/<task-id>.patch`（`snapshot` 模式撰写变更摘要）。
 - 发送简短回执（`@<next>`、`[done]`/`[blocked]`、路径、退出码）后调用 `swarm_wait`。

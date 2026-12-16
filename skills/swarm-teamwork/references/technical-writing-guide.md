@@ -1,4 +1,4 @@
-# Technical Writing and Cold-Review Guide (v1.0.1)
+# Technical Writing and Cold-Review Guide (v1.0.2)
 
 ## 1. Reader Boundary and Reproducible Exposition
 
@@ -14,12 +14,12 @@ Keep one logical unit per paragraph, subject close to main verb, minimal nested 
 
 ## 3. Grounded Wording and Literal Labels
 
-Repeat standard field terms instead of decorative synonyms; prefer plain words over filler or buzzwords, keeping rarer terms only for real distinctions.
+Repeat standard field terms over synonyms; prefer plain words over filler/buzzwords, keeping rarer terms only for real distinctions.
 
-Name titles, axes, legends, headers, and highlights literally after the measured or computed quantity. Avoid invented shorthand, opaque stacked modifiers, anthropomorphic verbs absent from equations, and exclamation marks; match degree words to shown results.
+Name titles, axes, legends, headers, and highlights literally after the measured/computed quantity. Avoid invented shorthand, stacked modifiers, anthropomorphic verbs absent from equations, and exclamation marks; match scope words to shown results.
 
 ## 4. Brief Scrubbing and Cold Review
 
-Delegators (`coordinator`/`lead`) must define what outside readers see and scrub code identifiers, CSV headers, and shorthand from briefs.
+Delegators (`coordinator`/`lead`) define reader visibility and scrub code identifiers, CSV headers, and shorthand from briefs.
 
-Run a fresh read-only cold review before finalizing any standalone paper, report, figure/table deliverable, or external guide; reject unclear labels even if equation-defined.
+Run a fresh read-only cold review before finalizing any standalone paper, report, figure/table, or external guide; reject unclear labels even if equation-defined.

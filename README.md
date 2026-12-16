@@ -33,7 +33,7 @@ Each worker receives one lean role guide and an explicit artifact read allowlist
 
 ## Schema v4 Upgrade Note
 
-Version `1.0.1` uses `schema_version` 4 and drops backward compatibility with older schemas (`schema_version` 1, 2, and 3) in `schedule.json`, `model-catalog.json`, and `runtime-guards.json`. Run `pm_track.py check-schema` at startup to list outdated files so `coordinator` rewrites them cleanly to `schema_version` 4; older `runtime-guards.json` files are ignored and cleanly rewritten on the next v4 sync.
+Version `1.0.2` uses `schema_version` 4 and drops backward compatibility with older schemas (`schema_version` 1, 2, and 3) in `schedule.json`, `model-catalog.json`, and `runtime-guards.json`. Run `pm_track.py check-schema` at startup to list outdated files so `coordinator` rewrites them cleanly to `schema_version` 4; older `runtime-guards.json` files are ignored and cleanly rewritten on the next v4 sync.
 
 ## What Is Included
 
@@ -49,7 +49,7 @@ Version `1.0.1` uses `schema_version` 4 and drops backward compatibility with ol
 - `hooks.json`, `run_guard.cmd`, `run_guard.sh`, and `swarm_guard.py`: Fail-closed `PreToolUse` boundary launcher and guard verified by `pm_track.py verify-hooks --use-cache`.
 - Unit test suite in `skills/swarm-teamwork/scripts/tests/`: Modular domain `unittest` package (`skills/swarm-teamwork/scripts/tests/test_*.py`).
 
-## Workflow Overview (v1.0.1)
+## Workflow Overview (v1.0.2)
 
 1. **Block A (Setup and Scoping)**: Confirm Python 3.10+ through the fail-closed guard launcher. Run `check-schema`, `verify-hooks --use-cache`, `env-probe --write-python-path`, and `pm_track.py init` before spawning any Block A `explorer` or `critic`.
    - **Models and Inspection**: Call `swarm{action:"models", all:true}` and `sync-models`, inspect the repository read-only, and confirm models and effort.

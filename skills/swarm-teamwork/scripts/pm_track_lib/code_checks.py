@@ -1222,6 +1222,7 @@ def _run_remote_code_structure_check(
     *,
     layers: list[str],
     ssh_host: str,
+    diagnose: bool = False,
     skip_git: bool = False,
     ignore_scopes: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -1244,6 +1245,8 @@ def _run_remote_code_structure_check(
             "duplicate_blocks": [],
             "unreferenced_symbols": [],
             "diagnose": None,
+            "remote_mode": True,
+            "remote_diagnose_skipped": bool(diagnose),
         }
 
     remote_script = textwrap.dedent(
@@ -1731,6 +1734,8 @@ def _run_remote_code_structure_check(
             "duplicate_blocks": [],
             "unreferenced_symbols": [],
             "diagnose": None,
+            "remote_mode": True,
+            "remote_diagnose_skipped": bool(diagnose),
         }
     try:
         parsed = json.loads(proc.stdout.decode("utf-8", errors="replace"))
@@ -1745,6 +1750,8 @@ def _run_remote_code_structure_check(
             "duplicate_blocks": [],
             "unreferenced_symbols": [],
             "diagnose": None,
+            "remote_mode": True,
+            "remote_diagnose_skipped": bool(diagnose),
         }
     if isinstance(parsed, dict) and parsed.get("error"):
         err = str(parsed["error"])
@@ -1757,6 +1764,8 @@ def _run_remote_code_structure_check(
             "duplicate_blocks": [],
             "unreferenced_symbols": [],
             "diagnose": None,
+            "remote_mode": True,
+            "remote_diagnose_skipped": bool(diagnose),
         }
 
     violations = [str(v) for v in parsed.get("violations", [])]
@@ -1781,6 +1790,8 @@ def _run_remote_code_structure_check(
         "duplicate_blocks": [],
         "unreferenced_symbols": [],
         "diagnose": None,
+        "remote_mode": True,
+        "remote_diagnose_skipped": bool(diagnose),
     }
 
 
@@ -1809,6 +1820,7 @@ def analyze_code_structure(
             str(repo_dir),
             layers=layers,
             ssh_host=host,
+            diagnose=diagnose,
             skip_git=skip_git,
             ignore_scopes=remote_scopes,
         )
@@ -1832,6 +1844,8 @@ def analyze_code_structure(
             "duplicate_blocks": [],
             "unreferenced_symbols": [],
             "diagnose": None,
+            "remote_mode": False,
+            "remote_diagnose_skipped": False,
         }
     root_resolved = root.resolve()
 
@@ -2083,6 +2097,8 @@ def analyze_code_structure(
         "duplicate_blocks": duplicate_blocks,
         "unreferenced_symbols": unreferenced_symbols,
         "diagnose": diagnose_report,
+        "remote_mode": False,
+        "remote_diagnose_skipped": False,
     }
 
 
@@ -2149,6 +2165,7 @@ def _format_concise_summary(
     diagnose_report: dict[str, Any] | None,
     report_out: str | None,
     baseline_saved: bool,
+    remote_mode: bool = False,
 ) -> str:
     """Build a concise check-code stdout summary strictly bounded to at most 25 lines."""
     status = "PASSED" if passed else "FAILED"
@@ -2167,10 +2184,16 @@ def _format_concise_summary(
     ]
     if net_delta is not None:
         lines.append(f"Net delta: {_format_delta_str(net_delta)}")
-    lines.append(
-        f"Diagnostics: duplicate_blocks={len(duplicate_blocks)}, "
-        f"unreferenced_symbols={len(unreferenced_symbols)}"
-    )
+    if remote_mode:
+        lines.append(
+            "Diagnostics: skipped over --ssh-host "
+            "(remote check covers lines, layers, conflict markers, and stray files only)"
+        )
+    else:
+        lines.append(
+            f"Diagnostics: duplicate_blocks={len(duplicate_blocks)}, "
+            f"unreferenced_symbols={len(unreferenced_symbols)}"
+        )
     if baseline_saved:
         lines.append("Saved: baseline")
 
@@ -2307,6 +2330,9 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
         skip_git=skip_git,
     )
 
+    remote_mode = bool(result.get("remote_mode", False))
+    remote_diagnose_skipped = bool(result.get("remote_diagnose_skipped", False))
+
     baseline_saved = False
     if state_path.exists():
         with file_lock(state_path):
@@ -2330,6 +2356,8 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
                 "net_delta": eff_net_delta,
                 "duplicate_blocks_count": len(result["duplicate_blocks"]),
                 "unreferenced_symbols_count": len(result["unreferenced_symbols"]),
+                "remote_mode": remote_mode,
+                "remote_diagnose_skipped": remote_diagnose_skipped,
                 "measured_at": utc_now(),
             }
             save_schedule(state_path, state)
@@ -2348,6 +2376,8 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
         "duplicate_blocks": result["duplicate_blocks"],
         "unreferenced_symbols": result["unreferenced_symbols"],
         "diagnose": result["diagnose"],
+        "remote_mode": remote_mode,
+        "remote_diagnose_skipped": remote_diagnose_skipped,
         "baseline_saved": baseline_saved,
     }
 
@@ -2372,6 +2402,7 @@ def cmd_check_code(args: argparse.Namespace, state_path: Path) -> int:
             diagnose_report=result["diagnose"],
             report_out=report_out_posix,
             baseline_saved=baseline_saved,
+            remote_mode=remote_mode,
         )
     )
     return 0 if result["passed"] else 1

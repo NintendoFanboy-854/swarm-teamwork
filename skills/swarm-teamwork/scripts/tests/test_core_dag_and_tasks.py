@@ -2189,6 +2189,102 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         self.assertIs(st_after["tasks"]["T-01"]["awaiting_user_decision"], False)
         self.assertEqual(self.run_cli("validate")[0], 0)
 
+    def test_v102_apply_plan_rejects_archived_worker_reuse_and_intra_batch_dup(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2", "--active")
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-m1", "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "model-a", "--workspace", "share", "--milestone", "M1",
+            )[0],
+            0,
+        )
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Wave 1 task",
+            "--owner-worker", "impl-m1", "--files", "src/w1.py",
+        )
+        self.complete_task("T-01", reviewer="ver-m1")
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-m1")[0], 0)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "5")[0], 0)
+
+        art = self.root / "gc_arch_art"
+        art.mkdir()
+        rc_gc, _, err_gc = self.run_cli(
+            "gc", "--artifact-dir", str(art), "--archive-closed-milestones", "--seq", "6"
+        )
+        self.assertEqual(rc_gc, 0, err_gc)
+        st_archived = self.load_state()
+        self.assertNotIn("impl-m1", st_archived["workers"])
+        self.assertIn("impl-m1", st_archived["archived_workers"])
+
+        # Negative 1: apply-plan rejects reusing archived worker name atomically
+        raw_before = self.state_file.read_bytes()
+        reuse_plan = {
+            "workers": [
+                {
+                    "name": "impl-m1",
+                    "parent": "coordinator",
+                    "tier": 1,
+                    "role": "implementer",
+                    "model": "model-a",
+                    "workspace": "share",
+                    "milestone": "M2",
+                }
+            ]
+        }
+        rc_reuse, _, err_reuse = self.run_cli("apply-plan", "--plan-json", json.dumps(reuse_plan))
+        self.assertEqual(rc_reuse, 1)
+        self.assertIn("was already used and archived in an earlier milestone", err_reuse)
+        self.assertEqual(self.state_file.read_bytes(), raw_before)
+
+        # Negative 2: intra-batch duplicate worker name fails cleanly
+        dup_plan = {
+            "workers": [
+                {
+                    "name": "impl-m2",
+                    "parent": "coordinator",
+                    "tier": 1,
+                    "role": "implementer",
+                    "model": "model-a",
+                    "workspace": "share",
+                    "milestone": "M2",
+                },
+                {
+                    "name": "impl-m2",
+                    "parent": "coordinator",
+                    "tier": 1,
+                    "role": "implementer",
+                    "model": "model-b",
+                    "workspace": "share",
+                    "milestone": "M2",
+                },
+            ]
+        }
+        rc_dup, _, err_dup = self.run_cli("apply-plan", "--plan-json", json.dumps(dup_plan))
+        self.assertEqual(rc_dup, 1)
+        self.assertIn("already exists", err_dup)
+        self.assertEqual(self.state_file.read_bytes(), raw_before)
+
+        # Positive: fresh worker name succeeds
+        fresh_plan = {
+            "workers": [
+                {
+                    "name": "impl-m2",
+                    "parent": "coordinator",
+                    "tier": 1,
+                    "role": "implementer",
+                    "model": "model-a",
+                    "workspace": "share",
+                    "milestone": "M2",
+                }
+            ]
+        }
+        rc_fresh, _, err_fresh = self.run_cli("apply-plan", "--plan-json", json.dumps(fresh_plan))
+        self.assertEqual(rc_fresh, 0, err_fresh)
+        self.assertIn("impl-m2", self.load_state()["workers"])
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

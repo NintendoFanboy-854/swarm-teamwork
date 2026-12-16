@@ -1,4 +1,4 @@
-# 验收、挑战与终审指南（v1.0.1）
+# 验收、挑战与终审指南（v1.0.2）
 
 仅阅读公共规则及自身所属角色小节。运行期钩子强制执行只读路径与回执路由。
 
@@ -17,8 +17,8 @@
 ## 2. 验收员与安全审计员（`verifier` / `sec-auditor`）
 
 - **补丁检查**：在 `git` 模式下运行 `git worktree add --detach <artifact_dir>/tmp/<worker>/check <base-ref>`，应用补丁并将日志写入 `<artifact_dir>/logs/<task-id>-verify.log`，回复前运行 `git worktree remove --force`（`snapshot` 模式比对目录）。
-- **核心核验**：检查文件范围、已登记指标、`bugfix` 前后复现、完整性模式、`check-code --diagnose` 及安全风险（鉴权、命令执行、路径、网络、解析器），并审查新增或修改测试的断言与失败路径。
-- **对抗探针**：针对 `boundary`（空、零、极值、畸形）、`stress`/`concurrency`（高负载、并发、锁竞争）、`property`/`numerical`（不变量、容差、守恒、收敛阶）与 `fault`（缺文件、错配置、超时、干净错误退出）编写非空有效探针。
+- **核心核验**：检查文件范围、已登记指标、`bugfix` 前后复现、完整性模式、`check-code --diagnose`（`--ssh-host` 模式跳过 AST 重复块与未引用符号诊断，除非直接在远端主机运行）及安全风险（鉴权、命令执行、路径、网络、解析器），并审查新增或修改测试的断言与失败路径。
+- **对抗探针**：针对 `boundary`（空、零、极值、畸形）、`stress`/`concurrency`（高负载、并发、锁竞争）、`property`/`numerical`（非光滑输入下的守恒或耗散、收敛阶、对称性、参考解差分校验）与 `fault`（缺文件、错配置、超时、干净错误退出）编写非空有效探针；自定义探针须经标准测试运行器执行或断言已执行用例数 `> 0`。
 - **评审报告**：撰写 `<artifact_dir>/reviews/<task-id>-r<round>.md`（含 `PASS`/`FAIL`、`--lens`、命令、退出码、阻塞标记、文件行号、复现与预期/实测对比），所有 `FAIL` 路由至 `@<lead>`。
 - **冷审**：配合 [technical-writing-guide.md](./technical-writing-guide.md) 检查读者边界、方法学、公式清晰度与字面标签；即使公式已定义，不清晰标签仍须打回。
 

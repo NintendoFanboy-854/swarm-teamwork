@@ -1,4 +1,4 @@
-# 波次负责人指南（v1.0.1）
+# 波次负责人指南（v1.0.2）
 
 适用于 `program-lead`、`orch-m{N}`、`lead-<area>` 或 Block B `coordinator`。运行 `pm_track.py <cmd> --help` 查看全部 40 条子命令；需求或核心目标修改须上报 `@coordinator`。
 
@@ -8,8 +8,8 @@
 - 将计划视为可修订假设：仅细化当前活跃波次的具体任务，保持并行任务 `--files` 互不重叠（并行 A/B 探索使用 `--competitive-group <id>`），共享文件任务通过 `--deps` 排定先后。
 - 默认一任务一全新代理、一波次一全新负责人；结合 `validate` 复用指标与 `HANDOFF.md` 轮换长会话代理。
 - 在 `add-task` / `apply-plan` 中：多视角评审传入 `--review-lenses <csv>`，高风险任务传入 `--require-adversarial`，外部交付物传入 `--require-cold-review`。
-- 通过 `set-metric --name <n> [--min <v>] [--max <v>]` 登记指标阈值。先通过 `add-worker --task <tid>`（或 `apply-plan` 的 `workers` 数组）注册代理，再运行 `apply-plan --write-briefs`（任务 JSON 键 `external_deliverable`）或 `write-brief --external-deliverable` 生成简报，最后将返回的 `board_pointer` 传入 `swarm{action:"add"}` 派生代理。
-- 派发外部交付物简报前清除原始代码标识符、CSV 列名与非正式缩写。
+- 通过 `set-metric --name <n> [--min <v>] [--max <v>]` 登记指标阈值（大型参数扫描或正/反适用域矩阵保留为目标仓库测试套件，经 `set-metric` 汇总）。先通过 `add-worker --task <tid>`（或 `apply-plan` 的 `workers` 数组）注册代理，再运行 `apply-plan --write-briefs`（任务 JSON 键 `external_deliverable`）或 `write-brief --external-deliverable` 生成简报，最后将返回的 `board_pointer` 传入 `swarm{action:"add"}` 派生代理。
+- 简报中直接引用契约或公式的精确位置，勿转述公式或索引规则；派发外部交付物简报前清除原始代码标识符、CSV 列名与非正式缩写。
 
 ## 2. 评审、架构挑战与合入
 
@@ -20,6 +20,6 @@
 
 ## 3. 清理、关闭波次与配额恢复
 
-- 关闭波次前运行 `check-code --diagnose`，删除死代码并清理无意重复，不强行制造生硬抽象。
-- 自底向上销毁波次代理与 `monitor-m{N}`，登记 `kill-worker`，执行 `close-milestone --id <mid> --seq <seq> --close-wave`。
+- 关闭波次前运行 `check-code --diagnose`（`--ssh-host` 仅执行结构、分层、冲突与杂散文件检查；AST 重复块与未引用符号诊断须在远端主机直接运行 `check-code --diagnose`），删除死代码并清理无意重复，不强行制造生硬抽象。
+- 在 `DECISIONS.md` 与 `CONTRACTS.md` 中为波次相关小节添加 `## [<mid>]` 前缀，以便 `close-milestone --id <mid> --seq <seq> --close-wave` 自动归档已关闭波次小节；自底向上销毁波次代理与 `monitor-m{N}` 并登记 `kill-worker`。
 - 切勿因配额限制销毁代理。待其进入 `waiting` 后调用 `swarm{action:"model"}` 并运行 `switch-model`。余量 `<= 5%` 时运行 `check-quota`，遇到 HTTP 429 时运行 `vendor-cooldown`；所有供应商均处于冷却期时发布附带 UTC 恢复时间的暂停通知。
