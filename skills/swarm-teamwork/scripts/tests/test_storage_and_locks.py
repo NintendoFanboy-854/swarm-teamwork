@@ -241,6 +241,10 @@ class TestStorageAndLocks(PMTrackTestBase):
         self.assertEqual(e1["worker_guards"], {})
 
         # lock-request updates request_locked to True immediately
+        self.assertEqual(
+            self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Core guard sync")[0],
+            0,
+        )
         rc_lk, _, err_lk = self.run_cli("lock-request", "--goal", "Ship v1.0.0 cleanly")
         self.assertEqual(rc_lk, 0, err_lk)
         g2 = json.loads(guards_path.read_text(encoding="utf-8"))

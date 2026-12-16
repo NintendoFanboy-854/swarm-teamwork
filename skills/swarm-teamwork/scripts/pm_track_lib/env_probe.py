@@ -15,7 +15,9 @@ import urllib.request
 
 from .storage import (
     atomic_write_text,
+    err_exit,
     get_guards_path,
+    is_protected_output_path,
     run_git_cmd,
     utc_now,
 )
@@ -81,7 +83,7 @@ def _probe_pypi(url: str = _DEFAULT_PYPI_URL, timeout: float = _DEFAULT_PYPI_TIM
     req = urllib.request.Request(
         url,
         method="HEAD",
-        headers={"User-Agent": "swarm-teamwork/1.0.2"},
+        headers={"User-Agent": "swarm-teamwork/1.1.0"},
     )
     t0 = time.monotonic()
     try:
@@ -197,15 +199,19 @@ def probe_environment(
 def cmd_env_probe(args: argparse.Namespace, state_path: Path | None = None) -> int:
     """CLI handler for pm_track.py env-probe."""
     del state_path
+    raw_out = getattr(args, "out", None)
+    out_path = Path(str(raw_out).strip()) if raw_out and str(raw_out).strip() else None
+    if out_path is not None and is_protected_output_path(out_path):
+        return err_exit(
+            f"Refusing to write env-probe --out to protected file '{out_path.name}'."
+        )
     report = probe_environment(
         repo_dir=getattr(args, "repo_dir", None),
         ssh_host=getattr(args, "ssh_host", None),
         write_python_path=bool(getattr(args, "write_python_path", False)),
         check_pypi=bool(getattr(args, "check_pypi", False)),
     )
-    raw_out = getattr(args, "out", None)
-    if raw_out and str(raw_out).strip():
-        out_path = Path(str(raw_out).strip())
+    if out_path is not None:
         if out_path.suffix.lower() == ".md":
             atomic_write_text(out_path, _render_env_markdown(report))
         else:

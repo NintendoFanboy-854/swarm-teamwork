@@ -1325,6 +1325,1047 @@ class TestModelsAndQuota(PMTrackTestBase):
         g_after = json.loads(guards_file.read_text(encoding="utf-8"))
         self.assertEqual(g_after["schedules"][state_key]["worker_guards"]["impl-sw"]["model"], "gemini-3.1-pro-high")
 
+    def test_v110_transcript_parsing_resilience_and_serial_worker_slicing(self) -> None:
+        from pm_track_lib.cost_telemetry import (
+            compute_project_cost_telemetry,
+            parse_transcript_turns,
+        )
+
+        tdir = self.root / "transcripts"
+        tdir.mkdir()
+
+        # 1. Malformed lines, non-UTF-8 bytes, non-MODEL lines, and valid MODEL turns
+        conv_res = "conv-resilient"
+        res_file = tdir / f"{conv_res}.jsonl"
+        raw_chunks = [
+            b"\n",
+            b"{bad json line\n",
+            b'["list-not-dict"]\n',
+            b'{"source":"SYSTEM","type":"SYSTEM_MESSAGE","input_tokens":999}\n',
+            b'{"source":"MODEL","type":"GENERIC","content":"no tokens"}\n',
+            b'{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-16T01:00:00Z",'
+            b'"model":"model-a","input_tokens":1000,"cache_read_tokens":200,"output_tokens":150,'
+            b'"tool_calls":[{"name":"read_file"},{"name":"edit_file"}]}\n',
+            b'{"source":"MODEL","type":"CUSTOM","timestamp":"2026-12-16T01:01:00Z",'
+            b'"model":"model-a","input_tokens":500,"cache_read_tokens":0,"output_tokens":50,'
+            b'"tool_calls":1,"note":"bad-utf8-\xff\xfe"}\n',
+        ]
+        res_file.write_bytes(b"".join(raw_chunks))
+        turns = parse_transcript_turns(conv_res, transcript_dir=tdir)
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(turns[0]["input_tokens"], 1000)
+        self.assertEqual(turns[0]["cache_read_tokens"], 200)
+        self.assertEqual(turns[0]["output_tokens"], 150)
+        self.assertEqual(turns[0]["tool_calls"], 2)
+        self.assertEqual(turns[1]["input_tokens"], 500)
+        self.assertEqual(turns[1]["output_tokens"], 50)
+        self.assertEqual(turns[1]["tool_calls"], 1)
+        self.assertEqual(parse_transcript_turns("missing-conv", transcript_dir=tdir), [])
+
+        # Nested .system_generated/logs/transcript.jsonl resolution
+        nested_path = tdir / "conv-nested" / ".system_generated" / "logs" / "transcript.jsonl"
+        nested_path.parent.mkdir(parents=True)
+        nested_path.write_text(
+            json.dumps(
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:05:00Z",
+                    "model": "model-lead",
+                    "input_tokens": 400,
+                    "cache_read_tokens": 100,
+                    "output_tokens": 80,
+                    "tool_calls": [],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(len(parse_transcript_turns("conv-nested", transcript_dir=tdir)), 1)
+
+        # 2. Multi-task serial worker time-window slicing (100% sum, zero double-counting)
+        serial_conv = "conv-serial"
+        serial_lines = [
+            {
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-16T02:00:10Z",
+                "model": "model-impl",
+                "input_tokens": 1000,
+                "cache_read_tokens": 100,
+                "output_tokens": 200,
+                "tool_calls": [{"name": "a"}],
+            },
+            {
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-16T02:04:59Z",
+                "model": "model-impl",
+                "input_tokens": 2000,
+                "cache_read_tokens": 300,
+                "output_tokens": 400,
+                "tool_calls": [{"name": "a"}, {"name": "b"}],
+            },
+            {
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-16T02:05:00Z",
+                "model": "model-impl",
+                "input_tokens": 3000,
+                "cache_read_tokens": 500,
+                "output_tokens": 600,
+                "tool_calls": [{"name": "c"}],
+            },
+            {
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-16T02:06:30Z",
+                "model": "model-impl",
+                "input_tokens": 4000,
+                "cache_read_tokens": 700,
+                "output_tokens": 800,
+                "tool_calls": [{"name": "d"}, {"name": "e"}, {"name": "f"}],
+            },
+        ]
+        (tdir / f"{serial_conv}.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in serial_lines) + "\n", encoding="utf-8"
+        )
+
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-worker", "--name", "impl-ser", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "model-impl", "--workspace", "share",
+            "--milestone", "M1", "--conversation-id", serial_conv,
+        )
+        self.run_cli(
+            "add-worker", "--name", "lead-m1", "--parent", "coordinator", "--tier", "1",
+            "--role", "lead", "--model", "model-lead", "--workspace", "inherit",
+            "--milestone", "M1", "--conversation-id", "conv-nested",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-1", "--milestone", "M1", "--title", "First",
+            "--owner-worker", "impl-ser", "--files", "src/a.py",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-2", "--milestone", "M1", "--title", "Second",
+            "--owner-worker", "impl-ser", "--files", "src/a.py", "--deps", "T-1",
+        )
+        state = self.load_state()
+        state["replan_log"].extend(
+            [
+                {
+                    "timestamp": "2026-12-16T02:00:00Z",
+                    "action": "set-task-status",
+                    "target": "T-1",
+                    "detail": "todo -> in_progress",
+                    "reason": "start T-1",
+                },
+                {
+                    "timestamp": "2026-12-16T02:05:00Z",
+                    "action": "set-task-status",
+                    "target": "T-2",
+                    "detail": "todo -> in_progress",
+                    "reason": "start T-2",
+                },
+            ]
+        )
+
+        tel = compute_project_cost_telemetry(state, transcript_dir=tdir)
+        t1_tot = tel["tasks"]["T-1"]["total"]
+        t2_tot = tel["tasks"]["T-2"]["total"]
+        self.assertEqual(t1_tot["input_tokens"], 3000)
+        self.assertEqual(t1_tot["output_tokens"], 600)
+        self.assertEqual(t1_tot["turns"], 2)
+        self.assertEqual(t2_tot["input_tokens"], 7000)
+        self.assertEqual(t2_tot["output_tokens"], 1400)
+        self.assertEqual(t2_tot["turns"], 2)
+        # Sum of slices == 100% of worker tokens/turns/tool_calls
+        self.assertEqual(t1_tot["input_tokens"] + t2_tot["input_tokens"], 10000)
+        self.assertEqual(t1_tot["cache_read_tokens"] + t2_tot["cache_read_tokens"], 1600)
+        self.assertEqual(t1_tot["output_tokens"] + t2_tot["output_tokens"], 2000)
+        self.assertEqual(t1_tot["tool_calls"] + t2_tot["tool_calls"], 7)
+        # Orchestration lead goes strictly to milestone overhead, never into tasks
+        self.assertEqual(tel["milestones"]["M1"]["input_tokens"], 400)
+        self.assertEqual(tel["milestones"]["M1"]["output_tokens"], 80)
+        self.assertEqual(tel["tasks_total"]["input_tokens"], 10000)
+        self.assertEqual(tel["total"]["input_tokens"], 10400)
+
+    def test_v110_effective_author_cost_rework_chain_usd_and_reviewer_escapes(self) -> None:
+        from pm_track_lib.cost_telemetry import refresh_schedule_cost_snapshots
+        from pm_track_lib.model_stats import _merge_catalog_model_stats, compute_model_stats
+
+        tdir = self.root / "rework_transcripts"
+        tdir.mkdir()
+
+        def _write_conv(cid: str, rows: list[dict[str, object]]) -> None:
+            (tdir / f"{cid}.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+
+        # Initial author (model-cheap) runs pass0 before fail review at 03:05:00Z
+        _write_conv(
+            "c-impl",
+            [
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T03:00:00Z",
+                    "model": "model-cheap",
+                    "input_tokens": 10000,
+                    "cache_read_tokens": 2000,
+                    "output_tokens": 2000,
+                    "tool_calls": [{"name": "write_file"}],
+                }
+            ],
+        )
+        # Reviewer 1 (model-rev1) fails at 03:05:00Z (pass0), then re-reviews at 03:12:00Z (local_rework)
+        _write_conv(
+            "c-rev1",
+            [
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T03:04:00Z",
+                    "model": "model-rev1",
+                    "input_tokens": 4000,
+                    "cache_read_tokens": 500,
+                    "output_tokens": 1000,
+                    "tool_calls": [],
+                },
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T03:12:00Z",
+                    "model": "model-rev1",
+                    "input_tokens": 3000,
+                    "cache_read_tokens": 500,
+                    "output_tokens": 500,
+                    "tool_calls": [],
+                },
+            ],
+        )
+        # Challenger (model-chal) always attributed to local_rework
+        _write_conv(
+            "c-chal",
+            [
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T03:06:00Z",
+                    "model": "model-chal",
+                    "input_tokens": 2000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 500,
+                    "tool_calls": [],
+                }
+            ],
+        )
+        # Fixer (model-strong) takes over after challenge: 03:10 local_rework + 03:25 escaped_rework (after reopen 03:20)
+        _write_conv(
+            "c-fix",
+            [
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T03:10:00Z",
+                    "model": "model-strong",
+                    "input_tokens": 6000,
+                    "cache_read_tokens": 1000,
+                    "output_tokens": 1500,
+                    "tool_calls": [{"name": "edit_file"}],
+                },
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T03:25:00Z",
+                    "model": "model-strong",
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 1000,
+                    "output_tokens": 1000,
+                    "tool_calls": [{"name": "edit_file"}],
+                },
+            ],
+        )
+        # Reviewer 2 (model-rev2) approves after reopen at 03:30:00Z (escaped_rework)
+        _write_conv(
+            "c-rev2",
+            [
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T03:30:00Z",
+                    "model": "model-rev2",
+                    "input_tokens": 2500,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 500,
+                    "tool_calls": [],
+                }
+            ],
+        )
+
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        for wname, role, model, cid in (
+            ("impl-a", "implementer", "model-cheap", "c-impl"),
+            ("fix-a", "fixer", "model-strong", "c-fix"),
+            ("rev-1", "verifier", "model-rev1", "c-rev1"),
+            ("rev-2", "verifier", "model-rev2", "c-rev2"),
+            ("chal-1", "challenger", "model-chal", "c-chal"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", wname, "--parent", "coordinator", "--tier", "1",
+                    "--role", role, "--model", model, "--workspace", "share",
+                    "--milestone", "M1", "--conversation-id", cid,
+                )[0],
+                0,
+            )
+        self.run_cli(
+            "add-task", "--id", "T-RW", "--milestone", "M1", "--title", "Reworked task",
+            "--owner-worker", "fix-a", "--files", "src/rw.py",
+        )
+        state = self.load_state()
+        state["replan_log"].append(
+            {
+                "timestamp": "2026-12-16T03:08:00Z",
+                "action": "update-task",
+                "target": "T-RW",
+                "detail": "owner_worker: impl-a -> fix-a",
+                "reason": "fresh fixer after challenge",
+            }
+        )
+        t = state["tasks"]["T-RW"]
+        t["status"] = "done"
+        t["completed_model"] = "model-strong"
+        t["last_completed_model"] = "model-strong"
+        t["reopen_count"] = 1
+        t["reopened_at"] = "2026-12-16T03:20:00Z"
+        t["reopened_at_review_count"] = 2
+        t["verifications"] = [
+            {
+                "label": "v1",
+                "cmd": "pytest",
+                "exit_code": 0,
+                "log_path": "logs/v1.log",
+                "log_sha256": "a" * 64,
+                "timestamp": "2026-12-16T03:02:00Z",
+                "duration_sec": 4.0,
+                "owner_model": "model-cheap",
+            },
+            {
+                "label": "v2",
+                "cmd": "pytest",
+                "exit_code": 0,
+                "log_path": "logs/v2.log",
+                "log_sha256": "b" * 64,
+                "timestamp": "2026-12-16T03:26:00Z",
+                "duration_sec": 6.5,
+                "owner_model": "model-strong",
+            },
+        ]
+        t["reviews"] = [
+            {
+                "reviewer": "rev-1",
+                "reviewer_model": "model-rev1",
+                "author_model": "model-cheap",
+                "result": "fail",
+                "round": 1,
+                "timestamp": "2026-12-16T03:05:00Z",
+            },
+            {
+                "reviewer": "rev-1",
+                "reviewer_model": "model-rev1",
+                "author_model": "model-strong",
+                "result": "pass",
+                "round": 2,
+                "timestamp": "2026-12-16T03:13:00Z",
+            },
+            {
+                "reviewer": "rev-2",
+                "reviewer_model": "model-rev2",
+                "author_model": "model-strong",
+                "result": "pass",
+                "round": 3,
+                "timestamp": "2026-12-16T03:31:00Z",
+            },
+        ]
+        t["challenge_reviews"] = [
+            {
+                "challenger": "chal-1",
+                "challenger_model": "model-chal",
+                "challenged_owner": "impl-a",
+                "decision": "replan",
+                "reason": "fix arch",
+                "timestamp": "2026-12-16T03:07:00Z",
+            }
+        ]
+
+        tel = refresh_schedule_cost_snapshots(state, transcript_dir=tdir)
+        t_cost = tel["tasks"]["T-RW"]
+        self.assertEqual(t_cost["initial_author_model"], "model-cheap")
+        # pass0: c-impl (10000/2000) + c-rev1@03:04 (4000/1000) = 14000 in / 3000 out
+        self.assertEqual(t_cost["pass0"]["input_tokens"], 14000)
+        self.assertEqual(t_cost["pass0"]["output_tokens"], 3000)
+        self.assertEqual(t_cost["pass0"]["verify_sec"], 4.0)
+        # local_rework: c-chal (2000/500) + c-fix@03:10 (6000/1500) + c-rev1@03:12 (3000/500) = 11000 in / 2500 out
+        self.assertEqual(t_cost["local_rework"]["input_tokens"], 11000)
+        self.assertEqual(t_cost["local_rework"]["output_tokens"], 2500)
+        # escaped_rework: c-fix@03:25 (5000/1000) + c-rev2@03:30 (2500/500) = 7500 in / 1500 out
+        self.assertEqual(t_cost["escaped_rework"]["input_tokens"], 7500)
+        self.assertEqual(t_cost["escaped_rework"]["output_tokens"], 1500)
+        self.assertEqual(t_cost["escaped_rework"]["verify_sec"], 6.5)
+
+        stats, _ = compute_model_stats(state, transcript_dir=tdir)
+        cheap = stats["model-cheap"]
+        self.assertEqual(cheap["author_cost_tasks"], 1)
+        self.assertEqual(cheap["pass0_input_tokens"], 14000)
+        self.assertEqual(cheap["pass0_output_tokens"], 3000)
+        self.assertEqual(cheap["rework_chain_input_tokens"], 18500)
+        self.assertEqual(cheap["rework_chain_output_tokens"], 4000)
+        self.assertEqual(cheap["effective_tokens_per_done_task"], 39500.0)
+
+        # Reviewer token attribution & escaped regressions
+        self.assertEqual(stats["model-rev1"]["review_input_tokens"], 7000)
+        self.assertEqual(stats["model-rev1"]["review_output_tokens"], 1500)
+        self.assertEqual(stats["model-rev1"]["reviewer_escaped_regressions"], 1)
+        self.assertEqual(stats["model-rev2"]["reviewer_escaped_regressions"], 0)
+        self.assertEqual(stats["model-chal"]["review_input_tokens"], 2000)
+
+        # Fallback when reopened_at_review_count is absent (uses reopened_at timestamp)
+        del state["tasks"]["T-RW"]["reopened_at_review_count"]
+        stats_fb, _ = compute_model_stats(state, transcript_dir=tdir)
+        self.assertEqual(stats_fb["model-rev1"]["reviewer_escaped_regressions"], 1)
+        self.assertEqual(stats_fb["model-rev2"]["reviewer_escaped_regressions"], 0)
+
+        # Catalog merge computes effective_usd_per_done_task when pricing is numeric
+        cat_entry = v3_catalog_entry("Cheap Model")
+        cat_entry["prompt_per_m"] = 2.0
+        cat_entry["completion_per_m"] = 10.0
+        _merge_catalog_model_stats(cat_entry, "DemoApp", cheap, "2026-12-16T04:00:00Z")
+        # (32500 / 1e6) * 2.0 + (7000 / 1e6) * 10.0 = 0.065 + 0.070 = 0.135
+        self.assertEqual(cat_entry["local_stats"]["effective_tokens_per_done_task"], 39500.0)
+        self.assertAlmostEqual(cat_entry["local_stats"]["effective_usd_per_done_task"], 0.135, places=6)
+        # Re-merging same project is idempotent
+        _merge_catalog_model_stats(cat_entry, "DemoApp", cheap, "2026-12-16T04:05:00Z")
+        self.assertEqual(cat_entry["local_stats"]["author_cost_tasks"], 1)
+        self.assertAlmostEqual(cat_entry["local_stats"]["effective_usd_per_done_task"], 0.135, places=6)
+
+    def test_v110_remediation_f2_f3_f5_f8_f9_and_retroactive_backfill(self) -> None:
+        """Verify F2, F3, F5, F8, F9, and full end-to-end pre-v1.1.0 retroactive backfill."""
+        from pm_track_lib.cost_telemetry import (
+            compute_project_cost_telemetry,
+            parse_transcript_turns,
+        )
+        from pm_track_lib.model_stats import (
+            _extract_litellm_fields,
+            _extract_openrouter_fields,
+            compute_model_stats,
+        )
+
+        # --- F3: path traversal & symlinked parent dir rejection ---
+        f3_root = self.root / "f3_tdir"
+        f3_root.mkdir(parents=True)
+        outside_secret = self.root / "outside_secret.jsonl"
+        outside_secret.write_text(
+            json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": 777}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(parse_transcript_turns("../outside_secret", transcript_dir=f3_root), [])
+        self.assertEqual(parse_transcript_turns("a/b", transcript_dir=f3_root), [])
+        self.assertEqual(parse_transcript_turns("a\\b", transcript_dir=f3_root), [])
+        real_conv_dir = self.root / "real_conv_outside"
+        (real_conv_dir / ".system_generated" / "logs").mkdir(parents=True)
+        (real_conv_dir / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": 42}) + "\n",
+            encoding="utf-8",
+        )
+        link_conv = f3_root / "link_conv"
+        os.symlink(real_conv_dir, link_conv, target_is_directory=True)
+        self.assertEqual(parse_transcript_turns("link_conv", transcript_dir=f3_root), [])
+
+        # --- F5: custom orchestration roles (orch-m1, program-lead) never leak into task buckets ---
+        f5_tdir = self.root / "f5_tdir"
+        f5_tdir.mkdir(parents=True)
+        for cid, tok in (("c-imp", 400), ("c-orch-m1", 111), ("c-prog-lead", 222)):
+            (f5_tdir / f"{cid}.jsonl").write_text(
+                json.dumps(
+                    {
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-16T01:00:00Z",
+                        "input_tokens": tok,
+                        "output_tokens": 10,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        f5_state = {
+            "schema_version": 4,
+            "milestones": {"M1": {"id": "M1", "status": "active"}},
+            "workers": {
+                "imp-1": {"role": "implementer", "model": "m1", "conversation_id": "c-imp", "milestone": "M1"},
+                "orch-m1": {
+                    "role": "orch-m1", "model": "m1", "conversation_id": "c-orch-m1",
+                    "milestone": "M1", "assigned_tasks": ["T1"],
+                },
+                "prog-lead": {
+                    "role": "program-lead", "model": "m1", "conversation_id": "c-prog-lead",
+                    "milestone": None, "assigned_tasks": ["T1"],
+                },
+            },
+            "tasks": {
+                "T1": {"id": "T1", "milestone": "M1", "status": "done", "owner_worker": "imp-1", "deps": []},
+            },
+            "replan_log": [],
+        }
+        tel_f5 = compute_project_cost_telemetry(f5_state, transcript_dir=f5_tdir)
+        self.assertEqual(tel_f5["tasks"]["T1"]["total"]["input_tokens"], 400)
+        self.assertEqual(tel_f5["milestones"]["M1"]["input_tokens"], 111)
+        self.assertEqual(tel_f5["project_overhead"]["input_tokens"], 222)
+        self.assertEqual(tel_f5["orchestration_overhead"]["input_tokens"], 333)
+
+        # --- F8: per-bucket merge keeps deleted pass0 + live post-reopen escaped_rework ---
+        f8_tdir = self.root / "f8_tdir"
+        f8_tdir.mkdir(parents=True)
+        (f8_tdir / "c-reopen-fix.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T05:00:00Z",
+                    "model": "model-strong",
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                    "tool_calls": 1,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        f8_state = {
+            "schema_version": 4,
+            "milestones": {"M1": {"id": "M1", "status": "active"}},
+            "workers": {
+                "imp-old": {"role": "implementer", "model": "model-cheap", "conversation_id": "c-deleted-pass0"},
+                "imp-new": {"role": "implementer", "model": "model-strong", "conversation_id": "c-reopen-fix"},
+            },
+            "tasks": {
+                "T-F8": {
+                    "id": "T-F8",
+                    "milestone": "M1",
+                    "status": "done",
+                    "owner_worker": "imp-new",
+                    "reopened_at": "2026-12-16T04:00:00Z",
+                    "cost": {
+                        "pass0": {
+                            "input_tokens": 1000, "cache_read_tokens": 50, "output_tokens": 200,
+                            "turns": 5, "tool_calls": 6, "verify_sec": 3.0,
+                        },
+                        "local_rework": {
+                            "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
+                            "turns": 0, "tool_calls": 0, "verify_sec": 0.0,
+                        },
+                        "escaped_rework": {
+                            "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
+                            "turns": 0, "tool_calls": 0, "verify_sec": 0.0,
+                        },
+                        "total": {
+                            "input_tokens": 1000, "cache_read_tokens": 50, "output_tokens": 200,
+                            "turns": 5, "tool_calls": 6, "verify_sec": 3.0,
+                        },
+                        "rework_token_ratio": 0.0,
+                        "wall_span_sec": 25.0,
+                        "initial_author_model": "model-cheap",
+                        "review_by_model": {"m-rev": {"input_tokens": 300, "cache_read_tokens": 0, "output_tokens": 50}},
+                    },
+                }
+            },
+            "replan_log": [],
+        }
+        tel_f8 = compute_project_cost_telemetry(f8_state, transcript_dir=f8_tdir)["tasks"]["T-F8"]
+        self.assertEqual(tel_f8["pass0"]["turns"], 5)
+        self.assertEqual(tel_f8["pass0"]["input_tokens"], 1000)
+        self.assertEqual(tel_f8["escaped_rework"]["turns"], 1)
+        self.assertEqual(tel_f8["escaped_rework"]["input_tokens"], 500)
+        self.assertEqual(tel_f8["total"]["turns"], 6)
+        self.assertEqual(tel_f8["total"]["input_tokens"], 1500)
+        self.assertEqual(tel_f8["total"]["output_tokens"], 300)
+        self.assertEqual(tel_f8["rework_token_ratio"], round(600 / 1800, 4))
+        self.assertEqual(tel_f8["initial_author_model"], "model-cheap")
+        self.assertEqual(tel_f8["review_by_model"]["m-rev"]["input_tokens"], 300)
+
+        # --- F9: sync-models numeric prompt_per_m / completion_per_m extraction ---
+        or_fields = _extract_openrouter_fields(
+            "openai/gpt-5", {"id": "openai/gpt-5", "pricing": {"prompt": "0.0000025", "completion": "0.00001"}}
+        )
+        self.assertEqual(or_fields["prompt_per_m"], 2.5)
+        self.assertEqual(or_fields["completion_per_m"], 10.0)
+        ll_fields = _extract_litellm_fields(
+            "claude-4", "claude-4", {"input_cost_per_token": 0.000003, "output_cost_per_token": 0.000015}
+        )
+        self.assertEqual(ll_fields["prompt_per_m"], 3.0)
+        self.assertEqual(ll_fields["completion_per_m"], 15.0)
+
+        # --- F2: reviewer_escaped_regressions preserved across gc AND close-milestone --close-wave ---
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        for mode in ("gc", "close-wave"):
+            f2_dir = self.root / f"f2_{mode}"
+            (f2_dir / "logs").mkdir(parents=True)
+            self.state_file = f2_dir / "schedule.json"
+            self.assertEqual(self.run_cli("init", "--project", f"F2-{mode}", "--depth", "1")[0], 0)
+            self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Core")[0], 0)
+            self.assertEqual(self.run_cli("lock-request", "--goal", "Preserve escaped reviewer regressions")[0], 0)
+            self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "W1", "--active")[0], 0)
+            for wname, role, mod in (
+                ("imp-a", "implementer", "m-auth"),
+                ("rev-old", "verifier", "m-rev-old"),
+                ("rev-new", "verifier", "m-rev-new"),
+            ):
+                self.assertEqual(
+                    self.run_cli(
+                        "add-worker", "--name", wname, "--parent", "coordinator", "--tier", "1",
+                        "--role", role, "--model", mod, "--workspace", "inherit", "--milestone", "M1",
+                    )[0],
+                    0,
+                )
+            self.assertEqual(
+                self.run_cli(
+                    "add-task", "--id", "T1", "--milestone", "M1", "--title", "Reopen target",
+                    "--owner-worker", "imp-a", "--files", "a.py", "--reqs", "REQ-1",
+                )[0],
+                0,
+            )
+            self.assertEqual(
+                self.run_cli("run-verify", "--task", "T1", "--cmd", pass_cmd, "--log-dir", str(f2_dir / "logs"), "--label", "v1")[0],
+                0,
+            )
+            self.assertEqual(
+                self.run_cli("complete-task", "--id", "T1", "--reviewer", "rev-old", "--round", "1")[0],
+                0,
+            )
+            self.assertEqual(
+                self.run_cli("set-task-status", "--id", "T1", "--status", "todo", "--reopen", "--reason", "bug escaped")[0],
+                0,
+            )
+            self.assertEqual(
+                self.run_cli("run-verify", "--task", "T1", "--cmd", pass_cmd, "--log-dir", str(f2_dir / "logs"), "--label", "v2")[0],
+                0,
+            )
+            self.assertEqual(
+                self.run_cli("complete-task", "--id", "T1", "--reviewer", "rev-new", "--round", "2")[0],
+                0,
+            )
+            for wname in ("imp-a", "rev-old", "rev-new"):
+                self.assertEqual(self.run_cli("kill-worker", "--name", wname)[0], 0)
+
+            cat_path = f2_dir / "model-catalog.json"
+            cat_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 4,
+                        "models": {
+                            "m-auth": v3_catalog_entry("Author"),
+                            "m-rev-old": v3_catalog_entry("Rev Old"),
+                            "m-rev-new": v3_catalog_entry("Rev New"),
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            if mode == "gc":
+                self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "10")[0], 0)
+                rc_gc, _, err_gc = self.run_cli("gc", "--artifact-dir", str(f2_dir), "--archive-closed-milestones")
+                self.assertEqual(rc_gc, 0, err_gc)
+                st_gc = self.load_state()
+                self.assertEqual(st_gc["tasks"]["T1"]["archived_stats"]["escaped_reviewer_models"], ["m-rev-old"])
+                ms_gc, _ = compute_model_stats(st_gc, state_path=self.state_file)
+                self.assertEqual(ms_gc["m-rev-old"]["reviewer_escaped_regressions"], 1)
+                self.assertEqual(ms_gc["m-rev-new"]["reviewer_escaped_regressions"], 0)
+            else:
+                rc_cw, _, err_cw = self.run_cli(
+                    "close-milestone", "--id", "M1", "--seq", "10", "--close-wave",
+                    "--artifact-dir", str(f2_dir), "--catalog", str(cat_path),
+                )
+                self.assertEqual(rc_cw, 0, err_cw)
+                cat_after = json.loads(cat_path.read_text(encoding="utf-8"))
+                self.assertEqual(cat_after["models"]["m-rev-old"]["local_stats"]["reviewer_escaped_regressions"], 1)
+                self.assertEqual(cat_after["models"]["m-rev-new"]["local_stats"]["reviewer_escaped_regressions"], 0)
+
+        # --- Full end-to-end retroactive v1.0.x backfill ---
+        brain_root = self.root / "retro_brain"
+        coord_uuid = "22222222-2222-2222-2222-222222222222"
+        coord_dir = brain_root / coord_uuid
+        proj_dir = coord_dir / "proj_v10x"
+        (proj_dir / "archive" / "M1").mkdir(parents=True)
+        (coord_dir / ".system_generated" / "swarm").mkdir(parents=True)
+
+        def write_chunked_transcript(cid: str, records: list[dict], chunk_size: int = 100) -> None:
+            cdir = brain_root / cid / ".system_generated" / "logs" / "chunks" / "transcript"
+            cdir.mkdir(parents=True, exist_ok=True)
+            raw = ("\n".join(json.dumps(r) for r in records) + "\n").encode("utf-8")
+            for idx in range(0, len(raw), chunk_size):
+                (cdir / f"{idx // chunk_size:08d}.jsonl").write_bytes(raw[idx : idx + chunk_size])
+
+        write_chunked_transcript(
+            "conv-imp-1",
+            [
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:01:00Z", "model": "model-retro",
+                    "input_tokens": 1000, "cache_read_tokens": 200, "output_tokens": 300, "tool_calls": 2,
+                },
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:05:00Z", "model": "model-retro",
+                    "input_tokens": 1500, "cache_read_tokens": 300, "output_tokens": 400, "tool_calls": 1,
+                },
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:15:00Z", "model": "model-retro",
+                    "input_tokens": 2000, "cache_read_tokens": 500, "output_tokens": 500, "tool_calls": 2,
+                },
+            ],
+            chunk_size=100,
+        )
+        write_chunked_transcript(
+            "conv-ver-1",
+            [
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:20:00Z", "model": "model-rev-retro",
+                    "input_tokens": 600, "cache_read_tokens": 100, "output_tokens": 150, "tool_calls": 1,
+                }
+            ],
+            chunk_size=100,
+        )
+        write_chunked_transcript(
+            "conv-lead-m1",
+            [
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:00:30Z", "model": "model-lead",
+                    "input_tokens": 400, "cache_read_tokens": 0, "output_tokens": 100, "tool_calls": 1,
+                }
+            ],
+            chunk_size=100,
+        )
+        write_chunked_transcript(
+            "conv-imp-2",
+            [
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T02:00:00Z", "model": "model-retro",
+                    "input_tokens": 3000, "cache_read_tokens": 400, "output_tokens": 600, "tool_calls": 3,
+                }
+            ],
+            chunk_size=100,
+        )
+
+        (coord_dir / ".system_generated" / "swarm" / "members.json").write_text(
+            json.dumps(
+                {
+                    "title": "Retro",
+                    "members": {
+                        "imp-1": {"conversation_id": "conv-imp-1", "applied_model": "model-retro", "role": "worker"},
+                        "ver-1": {"conversation_id": "conv-ver-1", "applied_model": "model-rev-retro", "role": "worker"},
+                        "lead-m1": {"conversation_id": "conv-lead-m1", "applied_model": "model-lead", "role": "worker"},
+                        "imp-2": {"conversation_id": "conv-imp-2", "applied_model": "model-retro", "role": "worker"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (proj_dir / "archive" / "M1" / "state-archive.json").write_text(
+            json.dumps(
+                {
+                    "milestone": "M1",
+                    "tasks": {
+                        "T1": {
+                            "id": "T1", "milestone": "M1", "status": "done", "owner_worker": "imp-1",
+                            "completed_model": "model-retro", "created_at": "2026-12-16T01:00:00Z",
+                            "verifications": [{"timestamp": "2026-12-16T01:06:00Z", "exit_code": 0, "duration_sec": 12.0, "owner_model": "model-retro"}],
+                            "reviews": [],
+                        },
+                        "T2": {
+                            "id": "T2", "milestone": "M1", "status": "done", "owner_worker": "imp-1",
+                            "completed_model": "model-retro", "created_at": "2026-12-16T01:08:00Z",
+                            "verifications": [{"timestamp": "2026-12-16T01:18:00Z", "exit_code": 0, "duration_sec": 8.0, "owner_model": "model-retro"}],
+                            "reviews": [{"reviewer": "ver-1", "reviewer_model": "model-rev-retro", "result": "pass", "timestamp": "2026-12-16T01:21:00Z"}],
+                        },
+                    },
+                    "workers": {
+                        "imp-1": {"role": "implementer", "model": "model-retro", "milestone": "M1", "status": "killed"},
+                        "ver-1": {"role": "verifier", "model": "model-rev-retro", "milestone": "M1", "status": "killed"},
+                        "lead-m1": {"role": "lead", "model": "model-lead", "milestone": "M1", "status": "killed"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (proj_dir / "archive" / "replan_log.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"timestamp": "2026-12-16T01:00:10Z", "action": "set-task-status", "target": "T1", "detail": "todo -> in_progress", "reason": "start"}),
+                    json.dumps({"timestamp": "2026-12-16T01:10:00Z", "action": "set-task-status", "target": "T2", "detail": "todo -> in_progress", "reason": "next"}),
+                    "not-valid-json-line",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        retro_sched = proj_dir / "schedule.json"
+        retro_state = {
+            "schema_version": 4,
+            "project": "RetroV10x",
+            "depth": 2,
+            "milestones": {
+                "M1": {"id": "M1", "title": "Wave 1", "status": "closed", "active": False},
+                "M2": {"id": "M2", "title": "Wave 2", "status": "active", "active": True},
+            },
+            "tasks": {
+                "T1": {"id": "T1", "milestone": "M1", "status": "done", "deps": []},
+                "T2": {"id": "T2", "milestone": "M1", "status": "done", "deps": ["T1"]},
+                "T3": {
+                    "id": "T3", "milestone": "M2", "status": "done", "deps": ["T2"],
+                    "owner_worker": "imp-2", "completed_model": "model-retro",
+                    "verifications": [{"timestamp": "2026-12-16T02:01:00Z", "exit_code": 0, "duration_sec": 5.0}],
+                    "reviews": [],
+                },
+            },
+            "workers": {
+                "imp-2": {"role": "implementer", "model": "model-retro", "milestone": "M2", "status": "active"},
+            },
+            "archived_workers": ["imp-1", "ver-1", "lead-m1"],
+            "replan_log": [],
+        }
+        retro_sched.write_text(json.dumps(retro_state, indent=2) + "\n", encoding="utf-8")
+        retro_before_txt = retro_sched.read_text(encoding="utf-8")
+
+        self.state_file = retro_sched
+        # Bare model-stats is read-only on schedule.json yet returns full retroactive stats
+        rc_ro, out_ro, err_ro = self.run_cli("model-stats")
+        self.assertEqual(rc_ro, 0, err_ro)
+        self.assertEqual(retro_sched.read_text(encoding="utf-8"), retro_before_txt)
+        ro_payload = json.loads(out_ro)
+        retro_m = ro_payload["models"]["model-retro"]
+        self.assertEqual(retro_m["author_cost_tasks"], 3)
+        # T1: 1000+1500=2500 in / 700 out; T2: 2000+600=2600 in / 650 out; T3: 3000 in / 600 out => 8100 in / 1950 out
+        self.assertEqual(retro_m["pass0_input_tokens"], 8100)
+        self.assertEqual(retro_m["pass0_output_tokens"], 1950)
+        self.assertEqual(retro_m["effective_tokens_per_done_task"], round((8100 + 1950) / 3, 1))
+        self.assertEqual(ro_payload["models"]["model-rev-retro"]["review_input_tokens"], 600)
+
+        # model-stats --catalog updates catalog with USD AND backfills schedule.json
+        retro_cat = proj_dir / "model-catalog.json"
+        cat_m = v3_catalog_entry("Retro Model")
+        cat_m["prompt_per_m"] = 2.0
+        cat_m["completion_per_m"] = 10.0
+        retro_cat.write_text(
+            json.dumps({"schema_version": 4, "models": {"model-retro": cat_m}}, indent=2),
+            encoding="utf-8",
+        )
+        rc_mc, _, err_mc = self.run_cli("model-stats", "--catalog", str(retro_cat))
+        self.assertEqual(rc_mc, 0, err_mc)
+        st_backfilled = self.load_state()
+        self.assertEqual(st_backfilled["workers"]["imp-2"]["conversation_id"], "conv-imp-2")
+        self.assertEqual(st_backfilled["tasks"]["T1"]["cost"]["total"]["input_tokens"], 2500)
+        self.assertEqual(st_backfilled["tasks"]["T2"]["cost"]["total"]["input_tokens"], 2600)
+        self.assertEqual(st_backfilled["tasks"]["T3"]["cost"]["total"]["input_tokens"], 3000)
+        self.assertEqual(st_backfilled["milestones"]["M1"]["orchestration_overhead"]["input_tokens"], 400)
+        cat_updated = json.loads(retro_cat.read_text(encoding="utf-8"))
+        # ((8100 / 1e6) * 2.0 + (1950 / 1e6) * 10.0) / 3 = (0.0162 + 0.0195) / 3 = 0.0119
+        self.assertAlmostEqual(
+            cat_updated["models"]["model-retro"]["local_stats"]["effective_usd_per_done_task"],
+            0.0119,
+            places=6,
+        )
+
+        # handoff renders full reconstructed DAG costs & weighted critical path
+        ho_path = proj_dir / "HANDOFF.md"
+        rc_ho, _, err_ho = self.run_cli("handoff", "--out", str(ho_path))
+        self.assertEqual(rc_ho, 0, err_ho)
+        ho_text = ho_path.read_text(encoding="utf-8")
+        self.assertIn("## Cost, Rework, and Critical Path", ho_text)
+        self.assertIn("T1 -> T2 -> T3", ho_text)
+
+    def test_v110_n4_rejects_negative_and_nonfinite_pricing_sentinels(self) -> None:
+        from pm_track_lib.model_stats import (
+            _extract_litellm_fields,
+            _extract_openrouter_fields,
+            _merge_catalog_model_stats,
+        )
+
+        for bad_or in (
+            {"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}},
+            {"id": "openrouter/nan", "pricing": {"prompt": "nan", "completion": "0.00001"}},
+            {"id": "openrouter/inf", "pricing": {"prompt": "inf", "completion": "0.00001"}},
+        ):
+            fields = _extract_openrouter_fields(bad_or["id"], bad_or)
+            self.assertEqual(fields["pricing_note"], "unverified")
+            self.assertNotIn("prompt_per_m", fields)
+            self.assertNotIn("completion_per_m", fields)
+
+        bad_ll = _extract_litellm_fields(
+            "m-neg", "m-neg", {"input_cost_per_token": -0.0001, "output_cost_per_token": 0.0002}
+        )
+        self.assertEqual(bad_ll["pricing_note"], "unverified")
+        self.assertNotIn("prompt_per_m", bad_ll)
+        self.assertNotIn("completion_per_m", bad_ll)
+
+        free_or = _extract_openrouter_fields(
+            "free/model", {"id": "free/model", "pricing": {"prompt": "0", "completion": "0"}}
+        )
+        self.assertEqual(free_or["prompt_per_m"], 0.0)
+        self.assertEqual(free_or["completion_per_m"], 0.0)
+        self.assertEqual(free_or["pricing_note"], "$0.00/$0.00 per 1M tokens")
+
+        summary = {
+            "tasks_total": 1,
+            "tasks_done": 1,
+            "first_pass_done": 1,
+            "total_rejection_rounds": 0,
+            "verify_runs": 1,
+            "verify_failures": 0,
+            "reviews_total": 1,
+            "reviews_rejected": 0,
+            "author_cost_tasks": 1,
+            "pass0_input_tokens": 1_000_000,
+            "pass0_cache_read_tokens": 500_000,
+            "pass0_output_tokens": 500_000,
+        }
+        neg_entry = v3_catalog_entry("Neg Priced")
+        neg_entry["prompt_per_m"] = -1000000.0
+        neg_entry["completion_per_m"] = -1000000.0
+        _merge_catalog_model_stats(neg_entry, "NegProj", summary, "2026-12-16T00:00:00Z")
+        self.assertNotIn("effective_usd_per_done_task", neg_entry["local_stats"])
+
+        neg_cache_entry = v3_catalog_entry("Neg Cache")
+        neg_cache_entry["prompt_per_m"] = 2.0
+        neg_cache_entry["completion_per_m"] = 10.0
+        neg_cache_entry["cache_read_per_m"] = -5.0
+        _merge_catalog_model_stats(neg_cache_entry, "NegCacheProj", summary, "2026-12-16T00:00:00Z")
+        self.assertAlmostEqual(
+            neg_cache_entry["local_stats"]["effective_usd_per_done_task"], 7.0, places=6
+        )
+
+    def test_v110_o3_pricing_bool_negzero_resync_and_catalog_schema(self) -> None:
+        import math
+        from pm_track_lib.model_stats import _extract_litellm_fields, _extract_openrouter_fields
+        from pm_track_lib.schema_check import check_catalog_schema
+
+        # Booleans rejected before float() coercion
+        bool_or = _extract_openrouter_fields(
+            "openai/bool", {"id": "openai/bool", "pricing": {"prompt": True, "completion": "0.000001"}}
+        )
+        self.assertEqual(bool_or["pricing_note"], "unverified")
+        self.assertNotIn("prompt_per_m", bool_or)
+        self.assertNotIn("completion_per_m", bool_or)
+
+        bool_ll = _extract_litellm_fields(
+            "ll-bool", "ll-bool", {"input_cost_per_token": True, "output_cost_per_token": 0.000002}
+        )
+        self.assertEqual(bool_ll["pricing_note"], "unverified")
+        self.assertNotIn("prompt_per_m", bool_ll)
+        self.assertNotIn("completion_per_m", bool_ll)
+
+        # -0.0 normalized to +0.0 without negative sign formatting
+        nz_or = _extract_openrouter_fields(
+            "openai/nz", {"id": "openai/nz", "pricing": {"prompt": "-0.0", "completion": "-0.0"}}
+        )
+        self.assertEqual(nz_or["pricing_note"], "$0.00/$0.00 per 1M tokens")
+        self.assertEqual(math.copysign(1.0, nz_or["prompt_per_m"]), 1.0)
+        self.assertEqual(math.copysign(1.0, nz_or["completion_per_m"]), 1.0)
+
+        nz_ll = _extract_litellm_fields(
+            "ll-nz", "ll-nz", {"input_cost_per_token": -0.0, "output_cost_per_token": -0.0}
+        )
+        self.assertEqual(nz_ll["pricing_note"], "$0.00/$0.00 per 1M tokens")
+        self.assertEqual(math.copysign(1.0, nz_ll["prompt_per_m"]), 1.0)
+
+        # check_catalog_schema rejects negative, boolean, non-numeric, and non-finite rate fields
+        default_dims = {
+            "planning_and_precision": "unknown",
+            "agentic_coding": "unknown",
+            "critique_discipline": "unknown",
+        }
+        for bad_key, bad_val in (
+            ("prompt_per_m", -1.0),
+            ("completion_per_m", -0.5),
+            ("cache_read_per_m", -2.0),
+            ("prompt_per_m", True),
+            ("completion_per_m", "2.0"),
+        ):
+            bad_cat = self.root / f"bad_cat_{bad_key}_{type(bad_val).__name__}.json"
+            bad_cat.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 4,
+                        "models": {
+                            "m-bad": {
+                                "supports_vision": None,
+                                "dimensions": dict(default_dims),
+                                bad_key: bad_val,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            conflicts = check_catalog_schema(bad_cat)
+            self.assertTrue(conflicts, f"Expected schema conflict for {bad_key}={bad_val!r}")
+            self.assertIn(bad_key, conflicts[0])
+
+        # Stale valid catalog entry re-synced against OpenRouter "-1" pops stale numeric rate keys
+        stale_iso = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        resync_cat = self.root / "resync_o3_cat.json"
+        resync_cat.write_text(
+            json.dumps(
+                {
+                    "schema_version": 4,
+                    "models": {
+                        "openrouter/auto": {
+                            "vendor": "openrouter",
+                            "pricing_note": "$5.00/$10.00 per 1M tokens",
+                            "prompt_per_m": 5.0,
+                            "completion_per_m": 10.0,
+                            "supports_vision": None,
+                            "dimensions": dict(default_dims),
+                            "synced_at": stale_iso,
+                        }
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        or_payload = {
+            "data": [
+                {
+                    "id": "openrouter/auto",
+                    "name": "Auto",
+                    "context_length": 128000,
+                    "pricing": {"prompt": "-1", "completion": "-1"},
+                }
+            ]
+        }
+        with MockCatalogServer({"/or": (200, or_payload), "/ll": (200, {})}) as base_url:
+            rc_rs, _, err_rs = self.run_cli(
+                "sync-models", "--models-json", json.dumps(["openrouter/auto"]),
+                "--catalog", str(resync_cat),
+                "--api-url", f"{base_url}/or",
+                "--litellm-url", f"{base_url}/ll",
+            )
+        self.assertEqual(rc_rs, 0, err_rs)
+        after_cat = json.loads(resync_cat.read_text(encoding="utf-8"))
+        auto_entry = after_cat["models"]["openrouter/auto"]
+        self.assertEqual(auto_entry["pricing_note"], "unverified")
+        self.assertNotIn("prompt_per_m", auto_entry)
+        self.assertNotIn("completion_per_m", auto_entry)
+        self.assertEqual(check_catalog_schema(resync_cat), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from .cost_telemetry import refresh_schedule_cost_snapshots
 from .requirements import (
     _resolve_existing_file, default_request_anchor, find_req_and_source_warnings,
     find_unconfirmed_user_check_milestones, parse_blocked_domains, validate_req_and_source_links,
@@ -17,7 +18,7 @@ from .storage import (
     CLOSED_MILESTONE_STATUSES, DROPPED_MILESTONE_STATUSES, INACTIVE_TASK_STATUSES, SCHEMA_VERSION,
     VALID_TASK_KINDS, VALID_VCS_MODES, append_replan_log, atomic_write_text, emit_jit_hints,
     err_exit as _err, file_lock, get_progress_renderer, is_milestone_closed, is_milestone_dropped, is_safe_repo_relpath,
-    is_task_inactive, load_local_catalog_models, load_schedule, normalize_path, parse_csv_list,
+    is_task_inactive, is_valid_resource_lock_name, load_local_catalog_models, load_schedule, normalize_path, parse_csv_list,
     path_matches_scope, record_seq_snapshot, save_schedule, scopes_overlap, sync_runtime_guards,
     utc_now,
 )
@@ -248,6 +249,7 @@ def cmd_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
             record_seq_snapshot(data, args.seq)
         elif int(data.get("last_milestone_seq", 0)) == 0:
             stale_seq_warning = True
+        refresh_schedule_cost_snapshots(data, state_path=state_path)
         save_schedule(state_path, data)
         sync_runtime_guards(state_path, data)
     if stale_seq_warning:
@@ -389,6 +391,16 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
     sources = parse_csv_list(getattr(args, "sources", ""), normalize_paths=False)
     review_lenses = parse_csv_list(getattr(args, "review_lenses", ""), normalize_paths=False)
     required_metrics = parse_csv_list(getattr(args, "required_metrics", ""), normalize_paths=False)
+    raw_rlock = getattr(args, "resource_lock", None)
+    if raw_rlock is not None and str(raw_rlock) != "":
+        resource_lock: str | None = str(raw_rlock)
+        if not is_valid_resource_lock_name(resource_lock):
+            return _err(
+                f"Invalid --resource-lock '{resource_lock}': "
+                "must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+            )
+    else:
+        resource_lock = None
 
     with file_lock(state_path):
         data = load_schedule(state_path)
@@ -419,6 +431,7 @@ def cmd_add_task(args: argparse.Namespace, state_path: Path) -> int:
             "owner_worker": args.owner_worker, "files": files, "deps": deps,
             "reqs": reqs, "sources": sources,
             "review_lenses": review_lenses, "required_metrics": required_metrics,
+            "resource_lock": resource_lock,
             "kind": kind, "competitive_group": comp_group,
             "status": "todo",
             "needs_arch_challenge": False,
@@ -730,6 +743,12 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         current_status = task.get("status", "todo")
         if current_status == "done" or is_task_inactive(task):
             return _err(f"Cannot update task '{args.id}' because its status is '{current_status}'.")
+        if task.get("awaiting_user_decision") is True and not clear_user_decision:
+            return _err(
+                f"Cannot modify or move task '{args.id}' while awaiting_user_decision is True. "
+                "Resolve via coordinator update-task --clear-user-decision, update-req, "
+                "lock-request --amend-goal, cancel-task, or drop-milestone."
+            )
 
         new_milestone = args.milestone if args.milestone is not None else task.get("milestone")
         if args.milestone is not None:
@@ -745,6 +764,19 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         cand_cg = (
             (str(raw_cg).strip() or None) if raw_cg is not None else task.get("competitive_group")
         )
+        raw_rlock = getattr(args, "resource_lock", None)
+        if raw_rlock is not None:
+            if str(raw_rlock) == "":
+                cand_rlock: str | None = None
+            else:
+                cand_rlock = str(raw_rlock)
+                if not is_valid_resource_lock_name(cand_rlock):
+                    return _err(
+                        f"Invalid --resource-lock '{cand_rlock}': "
+                        "must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+                    )
+        else:
+            cand_rlock = task.get("resource_lock")
         new_kind = getattr(args, "kind", None)
         if new_kind is not None and new_kind not in VALID_TASK_KINDS:
             return _err(f"Invalid --kind '{new_kind}'.")
@@ -852,6 +884,9 @@ def cmd_update_task(args: argparse.Namespace, state_path: Path) -> int:
         if raw_cg is not None and cand_cg != task.get("competitive_group"):
             changes.append(f"competitive_group: {task.get('competitive_group')} -> {cand_cg}")
             task["competitive_group"] = cand_cg
+        if raw_rlock is not None and cand_rlock != task.get("resource_lock"):
+            changes.append(f"resource_lock: {task.get('resource_lock')} -> {cand_rlock}")
+            task["resource_lock"] = cand_rlock
         if args.files is not None and new_files != task.get("files", []):
             old_files = list(task.get("files", []))
             if len(old_files) + len(new_files) > 8:
@@ -1050,6 +1085,11 @@ def cmd_resolve_challenge(args: argparse.Namespace, state_path: Path) -> int:
         if is_task_inactive(task):
             return _err(
                 f"Cannot resolve challenge on inactive task '{task_id}' (status '{task.get('status')}')."
+            )
+        if task.get("awaiting_user_decision") is True:
+            return _err(
+                f"Task '{task_id}' already has an unresolved awaiting_user_decision escalation. "
+                "Wait for coordinator resolution before recording another challenge review."
             )
         if task.get("needs_arch_challenge") is not True and task.get("status") != "blocked":
             return _err(

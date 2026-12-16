@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from .briefs import write_task_or_worker_brief
+from .cost_telemetry import refresh_schedule_cost_snapshots
 from .gc_archive import _plan_and_apply_gc, list_linked_worktrees, render_handoff_markdown
 from .model_stats import _merge_catalog_model_stats, compute_model_stats
 from .requirements import (
@@ -51,6 +52,7 @@ from .storage import (
     is_safe_repo_relpath,
     is_task_inactive,
     is_unsafe_root_dir,
+    is_valid_resource_lock_name,
     is_valid_worker_name,
     load_local_catalog_models,
     load_schedule,
@@ -600,6 +602,18 @@ def _apply_tasks(
             errors.append(f"Task '{tid}' has invalid kind '{kind}'.")
             continue
 
+        raw_rlock = item.get("resource_lock")
+        if raw_rlock is None or raw_rlock == "":
+            resource_lock: str | None = None
+        elif not isinstance(raw_rlock, str) or not is_valid_resource_lock_name(raw_rlock):
+            errors.append(
+                f"Task '{tid}' has invalid resource_lock '{raw_rlock}': "
+                "must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+            )
+            continue
+        else:
+            resource_lock = raw_rlock
+
         tasks[tid] = {
             "id": tid,
             "milestone": mid,
@@ -611,6 +625,7 @@ def _apply_tasks(
             "sources": srcs,
             "review_lenses": review_lenses,
             "required_metrics": required_metrics,
+            "resource_lock": resource_lock,
             "kind": kind,
             "competitive_group": _str(item.get("competitive_group")) or None,
             "status": "todo",
@@ -756,14 +771,22 @@ def _apply_lock_request(
         req_sha = compute_file_sha256(req_path)
 
     if not bool(anchor.get("locked", False)):
+        active_must = snapshot_active_must_baseline(data)
+        if not active_must:
+            errors.append(
+                "lock_request requires at least one active 'must' requirement "
+                "(register via add-req or the plan 'requirements' section first)."
+            )
+            return False
         provisional = has_unconfirmed_user_check(data)
+        baseline_must = [] if provisional else active_must
         data["request_anchor"] = {
             "locked": True,
             "provisional": provisional,
             "core_goal": goal,
             "request_file": req_file_posix,
             "request_sha256": req_sha,
-            "baseline_must": [] if provisional else snapshot_active_must_baseline(data),
+            "baseline_must": baseline_must,
             "goal_history": [],
             "locked_at": now,
             "updated_at": now,
@@ -777,20 +800,32 @@ def _apply_lock_request(
         )
         return True
 
+    existing_goal = _str(anchor.get("core_goal"))
     if bool(anchor.get("provisional", False)):
         if not reason:
             errors.append(
                 "lock_request.reason is required when revising a provisional request anchor."
             )
             return False
+        if bool(cfg.get("amend_goal", False)) and goal == existing_goal:
+            errors.append(
+                "lock_request.amend_goal requires a new goal that differs from the current core goal."
+            )
+            return False
+        finalized = not has_unconfirmed_user_check(data)
+        active_must = snapshot_active_must_baseline(data) if finalized else []
+        if finalized and not active_must:
+            errors.append(
+                "Cannot finalize request anchor without at least one active 'must' requirement."
+            )
+            return False
         anchor["core_goal"] = goal
         anchor["request_file"] = req_file_posix
         anchor["request_sha256"] = req_sha
         anchor["updated_at"] = now
-        finalized = not has_unconfirmed_user_check(data)
         if finalized:
             anchor["provisional"] = False
-            anchor["baseline_must"] = snapshot_active_must_baseline(data)
+            anchor["baseline_must"] = active_must
         detail = f"provisional core goal -> {goal}"
         if finalized:
             detail += "; finalized"
@@ -801,7 +836,6 @@ def _apply_lock_request(
             )
         return True
 
-    existing_goal = _str(anchor.get("core_goal"))
     if bool(cfg.get("amend_goal", False)):
         if not reason:
             errors.append("lock_request.amend_goal requires a non-empty reason.")
@@ -981,12 +1015,19 @@ def cmd_apply_plan(args: argparse.Namespace, state_path: Path) -> int:
                 "; ".join(summary_parts),
                 "batch plan apply",
             )
+        if rendered_md is not None and render_out_raw:
+            try:
+                atomic_write_text(Path(_str(render_out_raw)), rendered_md)
+            except OSError as exc:
+                print(
+                    f"Error: failed to write --render-out '{_str(render_out_raw)}': {exc}",
+                    file=sys.stderr,
+                )
+                return 1
         save_schedule(state_path, data)
         if lock_applied:
             write_anchor_mirror(state_path, data["request_anchor"])
         sync_runtime_guards(state_path, data)
-        if rendered_md is not None and render_out_raw:
-            atomic_write_text(Path(_str(render_out_raw)), rendered_md)
 
     written_briefs: list[dict[str, Any]] = []
     write_briefs_flag = bool(getattr(args, "write_briefs", False)) or bool(
@@ -1141,6 +1182,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
             return _err(f"close-wave aborted before mutating disk: {exc}")
 
         data = candidate
+        refresh_schedule_cost_snapshots(data, state_path=state_path, artifact_dir=artifact_dir)
         save_schedule(state_path, data)
         sync_runtime_guards(state_path, data)
 
@@ -1194,7 +1236,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
 
     catalog_updated: list[str] = []
     if catalog_path.exists() and catalog_path.is_file():
-        stats, _ = compute_model_stats(data)
+        stats, _ = compute_model_stats(data, state_path=state_path, artifact_dir=artifact_dir)
         project_key = str(data.get("project") or state_path.stem).strip() or "default"
         schedule_posix = state_path.resolve().as_posix()
         with file_lock(catalog_path):
@@ -1226,7 +1268,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
     handoff_path = artifact_dir / "HANDOFF.md"
     progress_path = artifact_dir / "PROGRESS.md"
     handoff_md = render_handoff_markdown(
-        data, state_path, repo_dir=eff_repo, ssh_host=eff_ssh
+        data, state_path, repo_dir=eff_repo, ssh_host=eff_ssh, artifact_dir=artifact_dir
     )
     atomic_write_text(handoff_path, handoff_md)
 

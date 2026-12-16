@@ -1856,6 +1856,347 @@ class TestGCRenderAndView(PMTrackTestBase):
         self.assertIn("`DE-99`", sec_de)
         self.assertIn("Avoid busy spin loop", sec_de)
 
+    def test_v110_handoff_artifact_dir_cost_section_critical_path_and_gc_preservation(self) -> None:
+        from pm_track_lib.cost_telemetry import compute_weighted_critical_path
+
+        # 1. Zero-cost schedule omits Cost, Rework, and Critical Path section
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli(
+            "add-task", "--id", "T-Z", "--milestone", "M1", "--title", "Idle",
+            "--owner-worker", "impl-z", "--files", "src/z.py",
+        )
+        ho_zero = self.root / "HANDOFF_ZERO.md"
+        rc_z, _, err_z = self.run_cli("handoff", "--out", str(ho_zero))
+        self.assertEqual(rc_z, 0, err_z)
+        self.assertNotIn("## Cost, Rework, and Critical Path", ho_zero.read_text(encoding="utf-8"))
+        self.assertEqual(compute_weighted_critical_path(self.load_state()), (0.0, []))
+
+        # 2. Separate artifact_dir archive scan + cost section + weighted critical path
+        state_dir = self.root / "state_sep"
+        state_dir.mkdir()
+        sep_art = self.root / "sep_artifacts"
+        arch_m0 = sep_art / "archive" / "M0"
+        arch_m0.mkdir(parents=True)
+        self.state_file = state_dir / "schedule.json"
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M0", "--title", "Closed Wave", "--status", "closed")
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Active Wave", "--active")
+        self.run_cli("set-metric", "--name", "throughput", "--min", "100", "--unit", "ops/s")
+
+        # Write archived metric + archived task cost into separate artifact_dir
+        (arch_m0 / "state-archive.json").write_text(
+            json.dumps(
+                {
+                    "milestone": "M0",
+                    "tasks": {
+                        "T-00": {
+                            "id": "T-00",
+                            "milestone": "M0",
+                            "status": "done",
+                            "verifications": [
+                                {
+                                    "timestamp": "2026-12-16T01:00:00Z",
+                                    "exit_code": 0,
+                                    "log_sha256": "a" * 64,
+                                    "metrics": {"throughput": 140},
+                                }
+                            ],
+                            "cost": {
+                                "pass0": {
+                                    "input_tokens": 5000, "cache_read_tokens": 5000,
+                                    "output_tokens": 1000, "turns": 2, "tool_calls": 2,
+                                    "verify_sec": 3.0,
+                                },
+                                "local_rework": {
+                                    "input_tokens": 0, "cache_read_tokens": 0,
+                                    "output_tokens": 0, "turns": 0, "tool_calls": 0,
+                                    "verify_sec": 0.0,
+                                },
+                                "escaped_rework": {
+                                    "input_tokens": 0, "cache_read_tokens": 0,
+                                    "output_tokens": 0, "turns": 0, "tool_calls": 0,
+                                    "verify_sec": 0.0,
+                                },
+                                "total": {
+                                    "input_tokens": 5000, "cache_read_tokens": 5000,
+                                    "output_tokens": 1000, "turns": 2, "tool_calls": 2,
+                                    "verify_sec": 3.0,
+                                },
+                                "rework_token_ratio": 0.0,
+                                "wall_span_sec": 12.0,
+                                "initial_author_model": "model-a",
+                                "review_by_model": {},
+                            },
+                        }
+                    },
+                    "workers": {},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        # Weighted diamond DAG on active tasks: T-1 (10s) -> T-2 (25s) -> T-4 (8s) vs T-1 -> T-3 (5s) -> T-4
+        for tid, deps in (("T-1", ""), ("T-2", "T-1"), ("T-3", "T-1"), ("T-4", "T-2,T-3")):
+            args_add = [
+                "add-task", "--id", tid, "--milestone", "M1", "--title", f"Node {tid}",
+                "--owner-worker", f"impl-{tid.lower()}", "--files", f"src/{tid.lower()}.py",
+            ]
+            if deps:
+                args_add.extend(["--deps", deps])
+            self.assertEqual(self.run_cli(*args_add)[0], 0)
+        # Cancelled heavier branch must be excluded from critical path
+        self.run_cli(
+            "add-task", "--id", "T-CAN", "--milestone", "M1", "--title", "Cancelled heavy",
+            "--owner-worker", "impl-can", "--files", "src/can.py", "--deps", "T-1",
+        )
+        self.assertEqual(
+            self.run_cli("cancel-task", "--id", "T-CAN", "--reason", "dropped")[0], 0
+        )
+
+        st = self.load_state()
+        cost_specs = {
+            "T-1": (4000, 1000, 1000, 0, 0, 10.0, 2.0),
+            "T-2": (6000, 2000, 2000, 3000, 1000, 25.0, 4.0),
+            "T-3": (2000, 0, 500, 500, 200, 5.0, 1.0),
+            "T-4": (3000, 1000, 500, 0, 0, 2.0, 8.0),
+            "T-CAN": (1000, 0, 100, 0, 0, 999.0, 0.0),
+        }
+        for tid, (p0_in, p0_cr, p0_out, rw_in, rw_out, span, vsec) in cost_specs.items():
+            tot_in = p0_in + rw_in
+            tot_out = p0_out + rw_out
+            ratio = round((rw_in + rw_out) / (tot_in + tot_out), 4) if (tot_in + tot_out) else 0.0
+            st["tasks"][tid]["cost"] = {
+                "pass0": {
+                    "input_tokens": p0_in, "cache_read_tokens": p0_cr, "output_tokens": p0_out,
+                    "turns": 1, "tool_calls": 1, "verify_sec": vsec,
+                },
+                "local_rework": {
+                    "input_tokens": rw_in, "cache_read_tokens": 0, "output_tokens": rw_out,
+                    "turns": 1 if rw_in else 0, "tool_calls": 0, "verify_sec": 0.0,
+                },
+                "escaped_rework": {
+                    "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
+                    "turns": 0, "tool_calls": 0, "verify_sec": 0.0,
+                },
+                "total": {
+                    "input_tokens": tot_in, "cache_read_tokens": p0_cr, "output_tokens": tot_out,
+                    "turns": 2 if rw_in else 1, "tool_calls": 1, "verify_sec": vsec,
+                },
+                "rework_token_ratio": ratio,
+                "wall_span_sec": span,
+                "initial_author_model": "model-a",
+                "review_by_model": {},
+            }
+        st["tasks"]["T-2"]["rejection_rounds"] = 1
+        st["milestones"]["M1"]["orchestration_overhead"] = {
+            "input_tokens": 2000,
+            "cache_read_tokens": 0,
+            "output_tokens": 500,
+            "turns": 3,
+            "tool_calls": 2,
+            "verify_sec": 0.0,
+        }
+        self.state_file.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+        cp_sec, cp_path = compute_weighted_critical_path(st)
+        # T-1 (10.0) -> T-2 (25.0) -> T-4 (max(2.0, 8.0) = 8.0) = 43.0s
+        self.assertEqual(cp_sec, 43.0)
+        self.assertEqual(cp_path, ["T-1", "T-2", "T-4"])
+
+        ho_sep = self.root / "HANDOFF_SEP.md"
+        rc_h, _, err_h = self.run_cli(
+            "handoff", "--out", str(ho_sep), "--artifact-dir", str(sep_art)
+        )
+        self.assertEqual(rc_h, 0, err_h)
+        h_md = ho_sep.read_text(encoding="utf-8")
+        self.assertIn("| `throughput` | `>= 100` | 140 | ops/s | `pass` |", h_md)
+        self.assertIn("## Cost, Rework, and Critical Path", h_md)
+        self.assertIn("T-1 -> T-2 -> T-4 (43.0s)", h_md)
+        self.assertIn("`T-2` (4000 rework tokens", h_md)
+        self.assertIn("Orchestration overhead token share:", h_md)
+        self.assertNotIn("\x21", h_md)
+        self.assertNotIn("\u2014", h_md)
+
+        # 3. gc --archive-closed-milestones preserves task["cost"] on compacted tombstones
+        gc_art = self.root / "gc_cost_art"
+        (gc_art / "logs").mkdir(parents=True)
+        self.state_file = gc_art / "schedule.json"
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Closed", "--active")
+        self.run_cli(
+            "add-worker", "--name", "impl-gc", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "model-gc", "--workspace", "share", "--milestone", "M1",
+        )
+        self.run_cli(
+            "add-worker", "--name", "ver-gc", "--parent", "coordinator", "--tier", "1",
+            "--role", "verifier", "--model", "model-ver", "--workspace", "inherit", "--milestone", "M1",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-GC", "--milestone", "M1", "--title", "Compact me",
+            "--owner-worker", "impl-gc", "--files", "src/gc.py",
+        )
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
+        for lbl in ("v1", "v2"):
+            self.assertEqual(
+                self.run_cli(
+                    "run-verify", "--task", "T-GC", "--cmd", pass_cmd,
+                    "--log-dir", str(gc_art / "logs"), "--label", lbl,
+                )[0],
+                0,
+            )
+        self.assertEqual(
+            self.run_cli("record-review", "--task", "T-GC", "--reviewer", "ver-gc", "--result", "fail", "--round", "1")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-GC", "--cmd", pass_cmd,
+                "--log-dir", str(gc_art / "logs"), "--label", "v3",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("complete-task", "--id", "T-GC", "--reviewer", "ver-gc", "--round", "2", "--kill-worker")[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("kill-worker", "--name", "ver-gc")[0], 0)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "10")[0], 0)
+
+        # Seed persisted task["cost"] before compaction and verify it survives worker pruning & trimming
+        st_gc = self.load_state()
+        st_gc["tasks"]["T-GC"]["cost"] = {
+            "pass0": {
+                "input_tokens": 9000, "cache_read_tokens": 1000, "output_tokens": 1500,
+                "turns": 3, "tool_calls": 4, "verify_sec": 2.5,
+            },
+            "local_rework": {
+                "input_tokens": 3000, "cache_read_tokens": 500, "output_tokens": 500,
+                "turns": 1, "tool_calls": 1, "verify_sec": 1.2,
+            },
+            "escaped_rework": {
+                "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
+                "turns": 0, "tool_calls": 0, "verify_sec": 0.0,
+            },
+            "total": {
+                "input_tokens": 12000, "cache_read_tokens": 1500, "output_tokens": 2000,
+                "turns": 4, "tool_calls": 5, "verify_sec": 3.7,
+            },
+            "rework_token_ratio": 0.25,
+            "wall_span_sec": 45.0,
+            "initial_author_model": "model-gc",
+            "review_by_model": {"model-ver": {"input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 200}},
+        }
+        self.state_file.write_text(json.dumps(st_gc, indent=2) + "\n", encoding="utf-8")
+
+        rc_gc, _, err_gc = self.run_cli(
+            "gc", "--artifact-dir", str(gc_art), "--archive-closed-milestones"
+        )
+        self.assertEqual(rc_gc, 0, err_gc)
+        st_after = self.load_state()
+        self.assertNotIn("impl-gc", st_after["workers"])
+        self.assertIn("cost", st_after["tasks"]["T-GC"])
+        self.assertEqual(st_after["tasks"]["T-GC"]["cost"]["total"]["input_tokens"], 12000)
+        self.assertEqual(st_after["tasks"]["T-GC"]["cost"]["total"]["turns"], 4)
+        self.assertEqual(st_after["tasks"]["T-GC"]["cost"]["total"]["verify_sec"], 3.7)
+        arch_gc = json.loads((gc_art / "archive" / "M1" / "state-archive.json").read_text(encoding="utf-8"))
+        self.assertEqual(arch_gc["tasks"]["T-GC"]["cost"]["total"]["input_tokens"], 12000)
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_v110_f4_fresh_cp_chunked_kb_and_retro_handoff(self) -> None:
+        """Verify F4 live critical path override, chunked _resolve_transcript_kb, and retroactive handoff backfill."""
+        from pm_track_lib.gc_archive import render_handoff_markdown
+        from pm_track_lib.validation import _resolve_transcript_kb
+
+        # 1. Chunked _resolve_transcript_kb sums *.jsonl chunks accurately and blocks traversal
+        kb_root = self.root / "kb_chunks"
+        cdir = kb_root / "conv-kb-1" / ".system_generated" / "logs" / "chunks" / "transcript"
+        cdir.mkdir(parents=True)
+        (cdir / "00000000.jsonl").write_bytes(b"a" * 1024)
+        (cdir / "00000001.jsonl").write_bytes(b"b" * 512)
+        self.assertEqual(_resolve_transcript_kb("conv-kb-1", transcript_dir=kb_root), 1.5)
+        self.assertIsNone(_resolve_transcript_kb("../conv-kb-1", transcript_dir=kb_root))
+
+        # 2. F4: render_handoff_markdown uses fresh live wall_span_sec over stale persisted task["cost"]
+        f4_brain = self.root / "f4_brain"
+        f4_coord = f4_brain / "33333333-3333-3333-3333-333333333333"
+        f4_proj = f4_coord / "proj"
+        f4_proj.mkdir(parents=True)
+        (f4_coord / ".system_generated" / "swarm").mkdir(parents=True)
+        (f4_coord / ".system_generated" / "swarm" / "members.json").write_text(
+            json.dumps(
+                {
+                    "title": "F4",
+                    "members": {
+                        "imp-f4": {"conversation_id": "conv-f4-1", "applied_model": "m1", "role": "worker"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        f4_cdir = f4_brain / "conv-f4-1" / ".system_generated" / "logs" / "chunks" / "transcript"
+        f4_cdir.mkdir(parents=True)
+        f4_lines = (
+            json.dumps(
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:00:00Z", "input_tokens": 100, "output_tokens": 20,
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-16T01:02:00Z", "input_tokens": 200, "output_tokens": 40,
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+        (f4_cdir / "00000000.jsonl").write_bytes(f4_lines[:90])
+        (f4_cdir / "00000001.jsonl").write_bytes(f4_lines[90:])
+
+        f4_sched = f4_proj / "schedule.json"
+        f4_state = {
+            "schema_version": 4,
+            "project": "F4Test",
+            "depth": 1,
+            "milestones": {"M1": {"id": "M1", "title": "W1", "status": "active", "active": True}},
+            "workers": {"imp-f4": {"role": "implementer", "model": "m1", "status": "active", "milestone": "M1"}},
+            "tasks": {
+                "T1": {
+                    "id": "T1", "milestone": "M1", "status": "done", "owner_worker": "imp-f4", "deps": [],
+                    "cost": {
+                        "pass0": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20, "turns": 1, "tool_calls": 0, "verify_sec": 0.0},
+                        "local_rework": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "turns": 0, "tool_calls": 0, "verify_sec": 0.0},
+                        "escaped_rework": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "turns": 0, "tool_calls": 0, "verify_sec": 0.0},
+                        "total": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 20, "turns": 1, "tool_calls": 0, "verify_sec": 0.0},
+                        "rework_token_ratio": 0.0,
+                        "wall_span_sec": 5.0,
+                        "initial_author_model": "m1",
+                        "review_by_model": {},
+                    },
+                }
+            },
+            "replan_log": [],
+        }
+        f4_sched.write_text(json.dumps(f4_state, indent=2) + "\n", encoding="utf-8")
+
+        md_direct = render_handoff_markdown(f4_state, f4_sched)
+        self.assertIn("T1 (120.0s)", md_direct)
+        self.assertNotIn("T1 (5.0s)", md_direct)
+
+        # 3. Retroactive handoff CLI backfills schedule.json (conversation_id + fresh cost) and renders HANDOFF.md
+        self.state_file = f4_sched
+        ho_out = f4_proj / "HANDOFF.md"
+        rc_ho, _, err_ho = self.run_cli("handoff", "--out", str(ho_out))
+        self.assertEqual(rc_ho, 0, err_ho)
+        self.assertIn("T1 (120.0s)", ho_out.read_text(encoding="utf-8"))
+        st_saved = self.load_state()
+        self.assertEqual(st_saved["workers"]["imp-f4"]["conversation_id"], "conv-f4-1")
+        self.assertEqual(st_saved["tasks"]["T1"]["cost"]["wall_span_sec"], 120.0)
+        self.assertEqual(st_saved["tasks"]["T1"]["cost"]["total"]["input_tokens"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

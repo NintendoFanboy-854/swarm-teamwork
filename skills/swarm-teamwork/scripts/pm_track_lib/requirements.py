@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .cost_telemetry import _load_archived_records, compute_sunk_cost_for_tasks
 from .storage import (
     SCHEMA_VERSION,
     VALID_REQ_KINDS,
@@ -258,6 +259,12 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
         now = utc_now()
 
         if not bool(anchor.get("locked", False)):
+            active_must = snapshot_active_must_baseline(data)
+            if not active_must:
+                return _err(
+                    "Cannot lock request anchor without at least one active 'must' requirement. "
+                    "Register core requirements via 'pm_track.py add-req --id <REQ-ID> --kind must --title <text>' first."
+                )
             req_file_posix = anchor.get("request_file")
             req_sha = anchor.get("request_sha256")
             if raw_req_file and str(raw_req_file).strip():
@@ -267,7 +274,7 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                 req_file_posix = req_path.resolve().as_posix()
                 req_sha = compute_file_sha256(req_path)
             provisional = has_unconfirmed_user_check(data)
-            baseline_must = [] if provisional else snapshot_active_must_baseline(data)
+            baseline_must = [] if provisional else active_must
             data["request_anchor"] = {
                 "locked": True,
                 "provisional": provisional,
@@ -299,6 +306,16 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                     "Provisional request anchor is locked. Pass a non-empty --reason to revise "
                     "the core goal or refresh the request hash."
                 )
+            if amend_goal and goal == str(anchor.get("core_goal") or "").strip():
+                return _err(
+                    "--amend-goal requires a new --goal that differs from the current core goal."
+                )
+            finalized = not has_unconfirmed_user_check(data)
+            active_must = snapshot_active_must_baseline(data) if finalized else []
+            if finalized and not active_must:
+                return _err(
+                    "Cannot finalize request anchor without at least one active 'must' requirement."
+                )
             if raw_req_file and str(raw_req_file).strip():
                 req_path = Path(str(raw_req_file).strip())
                 if not req_path.is_file():
@@ -316,10 +333,9 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                 anchor["request_sha256"] = compute_file_sha256(req_path)
             anchor["core_goal"] = goal
             anchor["updated_at"] = now
-            finalized = not has_unconfirmed_user_check(data)
             if finalized:
                 anchor["provisional"] = False
-                anchor["baseline_must"] = snapshot_active_must_baseline(data)
+                anchor["baseline_must"] = active_must
             detail = f"provisional core goal -> {goal}"
             if finalized:
                 detail += "; finalized"
@@ -488,12 +504,32 @@ def cmd_add_req(args: argparse.Namespace, state_path: Path) -> int:
     return 0
 
 
+def _format_sunk_cost_summary(sunk_cost: dict[str, Any] | None) -> str:
+    """Format non-zero sunk token and verification duration totals for rework notices."""
+    if not isinstance(sunk_cost, dict):
+        return ""
+    in_tok = int(sunk_cost.get("input_tokens", 0))
+    out_tok = int(sunk_cost.get("output_tokens", 0))
+    v_sec = float(sunk_cost.get("verify_sec", 0.0))
+    if in_tok <= 0 and out_tok <= 0 and v_sec <= 0.0:
+        return ""
+    parts: list[str] = []
+    if in_tok > 0 or out_tok > 0:
+        parts.append(f"{in_tok} input / {out_tok} output tokens")
+    if v_sec > 0.0:
+        parts.append(f"{v_sec:g}s verify")
+    return ", ".join(parts)
+
+
 def compute_req_impact(
     data: dict[str, Any],
     req_id: str,
     new_status: str | None = None,
     new_kind: str | None = None,
     title_changed: bool = False,
+    *,
+    state_path: Path | None = None,
+    transcript_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Compute exact 0/1 DAG reachability impact for a requirement change."""
     tasks: dict[str, Any] = data.get("tasks", {})
@@ -505,12 +541,19 @@ def compute_req_impact(
         data.get("request_anchor", {}) if isinstance(data.get("request_anchor"), dict) else {}
     )
 
+    arch_tasks: dict[str, dict[str, Any]] | None = None
     direct_set: set[str] = set()
     dependents: dict[str, list[str]] = {}
     for tid, task in tasks.items():
         if not isinstance(task, dict) or is_task_inactive(task):
             continue
         t_reqs = task.get("reqs")
+        if t_reqs is None and state_path is not None:
+            if arch_tasks is None:
+                _, arch_tasks, _ = _load_archived_records(state_path=state_path)
+            arch_rec = arch_tasks.get(tid)
+            if isinstance(arch_rec, dict):
+                t_reqs = arch_rec.get("reqs")
         if isinstance(t_reqs, list) and req_id in t_reqs:
             direct_set.add(tid)
         for dep_id in task.get("deps", []):
@@ -581,6 +624,13 @@ def compute_req_impact(
             if b_status == "active" and b_kind == "must":
                 baseline_must_remaining += 1
 
+    sunk_cost = compute_sunk_cost_for_tasks(
+        data,
+        verified_tasks,
+        state_path=state_path,
+        transcript_dir=transcript_dir,
+    )
+
     return {
         "req_id": req_id,
         "direct_tasks": sorted(direct_set),
@@ -592,6 +642,7 @@ def compute_req_impact(
         "is_relaxing": is_relaxing,
         "baseline_must_total": baseline_must_total,
         "baseline_must_remaining": baseline_must_remaining,
+        "sunk_cost": sunk_cost,
     }
 
 
@@ -651,6 +702,7 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
             new_status=new_status,
             new_kind=new_kind,
             title_changed=title_changed,
+            state_path=state_path,
         )
         if dry_run:
             print(json.dumps(impact, indent=2))
@@ -670,6 +722,8 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
 
         verified_tasks: list[str] = impact["verified_tasks"]
         closed_milestones: list[str] = impact["closed_milestones"]
+        sunk_summary = _format_sunk_cost_summary(impact.get("sunk_cost"))
+        sunk_clause = f"; sunk cost: {sunk_summary}" if sunk_summary else ""
         if verified_tasks:
             verified_str = ", ".join(verified_tasks)
             closed_str = ", ".join(closed_milestones) if closed_milestones else "none"
@@ -677,14 +731,14 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
                 print(json.dumps(impact, indent=2))
                 return _err(
                     f"Requirement change on '{req_id}' impacts verified task(s) [{verified_str}] "
-                    f"and closed milestone(s) [{closed_str}]. "
+                    f"and closed milestone(s) [{closed_str}]{sunk_clause}. "
                     "Re-run with --confirm-rework and either --reopen-affected or --keep-done."
                 )
             if not reopen_affected and not keep_done:
                 print(json.dumps(impact, indent=2))
                 return _err(
                     f"Requirement change on '{req_id}' impacts verified task(s) [{verified_str}] "
-                    f"and closed milestone(s) [{closed_str}]. "
+                    f"and closed milestone(s) [{closed_str}]{sunk_clause}. "
                     "Pass --reopen-affected or --keep-done together with --confirm-rework."
                 )
             if keep_done and not impact["is_relaxing"]:
@@ -759,6 +813,8 @@ def cmd_update_req(args: argparse.Namespace, state_path: Path) -> int:
             changes.append(f"reopened tasks: {', '.join(reopened_tasks)}")
         if reopened_milestones:
             changes.append(f"reopened milestones: {', '.join(reopened_milestones)}")
+        if verified_tasks and sunk_summary:
+            changes.append(f"sunk cost: {sunk_summary}")
 
         detail = "; ".join(changes)
         append_replan_log(data, "update-req", req_id, detail, reason)
@@ -827,8 +883,13 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
 
         promoted = False
         if is_locked and is_prov and not has_unconfirmed_user_check(data):
+            active_must = snapshot_active_must_baseline(data)
+            if not active_must:
+                return _err(
+                    "Cannot finalize request anchor without at least one active 'must' requirement."
+                )
             anchor["provisional"] = False
-            anchor["baseline_must"] = snapshot_active_must_baseline(data)
+            anchor["baseline_must"] = active_must
             anchor["updated_at"] = now
             promoted = True
             append_replan_log(

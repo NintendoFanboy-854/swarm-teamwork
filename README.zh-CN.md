@@ -33,7 +33,7 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 
 ## Schema v4 升级说明
 
-`1.0.2` 版本采用 `schema_version` 4，不再向后兼容旧版（`schema_version` 1、2、3）格式的 `schedule.json`、`model-catalog.json` 与 `runtime-guards.json`。启动时运行 `pm_track.py check-schema` 列出过期文件，由 `coordinator` 干净重写为 `schema_version` 4；旧版 `runtime-guards.json` 会被忽略，并在下一次 v4 同步时自动干净重写。
+`1.1.0` 版本采用 `schema_version` 4，不再向后兼容旧版（`schema_version` 1、2、3）格式的 `schedule.json`、`model-catalog.json` 与 `runtime-guards.json`。启动时运行 `pm_track.py check-schema` 列出过期文件，由 `coordinator` 干净重写为 `schema_version` 4；旧版 `runtime-guards.json` 会被忽略，并在下一次 v4 同步时自动干净重写。
 
 ## 包含内容
 
@@ -49,17 +49,17 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 - `hooks.json`、`run_guard.cmd`、`run_guard.sh` 与 `swarm_guard.py`：闭环拒绝型 `PreToolUse` 启动器与边界守护，由 `pm_track.py verify-hooks --use-cache` 自检。
 - 单元测试套件（`skills/swarm-teamwork/scripts/tests/`）：基于标准库 `unittest` 的模块化领域测试包（`skills/swarm-teamwork/scripts/tests/test_*.py`）。
 
-## 工作流概览（v1.0.2）
+## 工作流概览（v1.1.0）
 
 1. **Block A（启动检查与意图澄清）**：通过闭环拒绝型启动器确认 Python 3.10+ 可用。在派生任何 Block A `explorer` 或 `critic` 前，依次运行 `check-schema`、`verify-hooks --use-cache`、`env-probe --write-python-path` 与 `pm_track.py init`。
-   - **模型与环境探测**：调用 `swarm{action:"models", all:true}` 与 `sync-models`，只读探测仓库并向用户确认模型与推理档位。
-   - **意图澄清与 Checkpoint 1**：使用分歧具体示例与 `wont` 项澄清边界，若探测暴露前提与现实冲突则直接汇报复现证据而不锁定错误目标；运行 `add-req` 以及可选 `add-milestone --user-check`（`M0`）或 `--confirm-before-activate`，在 Checkpoint 1 暂停并销毁 Block A 代理，随后执行 `lock-request`（`M0` 经确认后由 `confirm-intent` 转为永久锁定）。
+   - **模型与环境探测**：调用 `swarm{action:"models", all:true}` 与 `sync-models`，只读探测仓库（按需派生已注册 `explorer`），并将模型与推理档位确认推迟至 Checkpoint 1。
+   - **意图澄清与 Checkpoint 1**：顶层 `coordinator` 逐题开展决策树访谈（仅 `[skip-interview]` 跳过），多任务项目派生只读 `critic`；若探测暴露前提与现实冲突则直接汇报证据而不锁定目标；通过 `add-req` 登记至少 1 条活跃 `must` 及可选 `M0`/`--confirm-before-activate`，在 Checkpoint 1 一并确认模型/档位与范围并暂停，销毁 Block A 代理后执行 `lock-request`（`confirm-intent` 转正 `M0`）。
 2. **Block B（滚动波次迭代执行）**：将计划视为可修订假设（仅细化当前活跃波次，并在任务阻塞与波次关闭时输出滚动波次即时提示以修订、裁剪或重开）。先通过 `add-worker --task <tid>`（或 `apply-plan` 中的 `workers` 数组）注册代理，再生成简报（`apply-plan --write-briefs` / `write-brief`），随后将 `board_pointer` 传入 `swarm{action:"add"}` 派生代理，并通过 `view` 查看活跃状态。
-   - **单任务与多任务裁剪**：单任务项目跳过可选规划文档与 `final-auditor`；2 个及以上有效任务的项目须通过至少一条对抗验证并在 Block C 运行独立 `final-auditor`。任务支持 `--review-lenses`、`--require-adversarial`、`--require-cold-review` 与 `--required-metrics`（配合统一的 `set-metric --min`/`--max` 阈值检查）。
+   - **单任务与多任务裁剪**：单任务项目跳过可选规划文档与 `final-auditor`；2 个及以上有效任务的项目须通过至少一条对抗验证并在 Block C 运行独立 `final-auditor`。任务支持 `--review-lenses`、`--require-adversarial`、`--require-cold-review`、`--required-metrics`（配合 `set-metric --min`/`--max` 阈值检查）与 `--resource-lock`（配合 `run-verify` 串行化重算力任务）。
    - **需求变更与架构挑战**：核心目标锁定后，仅 `coordinator` 可执行 `lock-request --amend-goal`、`update-req` 或 `update-task --clear-user-decision`。重复打回、重开后再失败、重叠 `dead_end` 问题或任务阻塞冲突均会触发全新只读 `challenger` 评审与三路 `resolve-challenge --decision <continue|replan|escalate-user>`。
    - **需求与现实冲突硬锁（`escalate-user`）**：当 `challenger` 实测复现需求与仓库/运行环境（或 `frozen_paths`/`wont`）冲突时，`resolve-challenge --decision escalate-user --review-file <path>` 会置位 `awaiting_user_decision` 硬锁，拦截绕过修改与任务完成，直至 `coordinator` 落实用户决策。
-   - **减法式诊断与冷审**：`check-code` 仅拦截反向层导入、残留临时/缓存文件与合并冲突标记；`check-code --diagnose` 输出非阻塞结构诊断。外部交付物挂载 `technical-writing-guide.md`，派发前脱敏简报，并在完成前通过全新只读冷审。
-   - **原子波次收尾**：完成 `complete-task` 后自底向上销毁波次代理与 `monitor-m{N}`、登记 `kill-worker`，运行 `close-milestone --id <mid> --seq <seq> --close-wave` 一次性完成校验、关闭波次、归档压缩、合并 `model-stats`、渲染 `HANDOFF.md` 与 `PROGRESS.md` 以及复核。
+   - **减法式诊断与冷审**：`check-code` 仅拦截反向层导入、残留临时/缓存文件与合并冲突标记；`check-code --diagnose` 在本地与远端 `--ssh-host` 均输出完整的非阻塞结构与 AST 诊断。外部交付物挂载 `technical-writing-guide.md`，派发前脱敏简报，并在完成前通过全新只读冷审。
+   - **原子波次收尾**：完成 `complete-task` 后自底向上销毁波次代理与 `monitor-m{N}`、登记 `kill-worker`，运行 `close-milestone --id <mid> --seq <seq> --close-wave` 一次性完成校验、关闭波次、归档压缩、合并 `model-stats` 并生成含 DAG 对话成本与返工统计的 `HANDOFF.md` 与 `PROGRESS.md`，随后完成复核。
 3. **Block C（终审与交付）**：多任务项目运行 `final-auditor`，外部交付物确认已通过冷审。局部缺陷在 Block C 修复，结构性缺陷重开 Block B。自底向上销毁剩余代理、登记 `kill-worker`，执行 `close-milestone --id <mid> --seq <seq> --close-wave --check-completion`，随后交付 Checkpoint 2。
 
 ## CLI 子命令（共 40 条）

@@ -1,4 +1,4 @@
-# Swarm Teamwork 主控协调指南（v1.0.2）
+# Swarm Teamwork 主控协调指南（v1.1.0）
 
 在已确认的实时模型上使用 `schema_version` 4 状态协调原生多代理（旧版状态文件须在启动时干净重写；运行 `pm_track.py --help` 查看全部 40 条子命令）。
 
@@ -38,9 +38,10 @@
 
 0. **Python 3.10+ 检查**：缺失 Python 3.10+ 时 `run_guard.cmd`/`.sh` 会闭环拒绝并提示原因。若 `/swarm-teamwork` 后为空，请向用户询问任务后停止。
 1. **先初始化**：在派生任何 `explorer` 或 `critic` 前，依次运行 `check-schema`、`verify-hooks --use-cache`、`env-probe --write-python-path` 与 `pm_track.py init`。
-2. **模型与环境**：调用 `swarm{action:"models", all:true}` 并运行 `sync-models`，只读检查仓库（按需派生已注册的 `explorer`），向用户确认模型与推理档位。
-3. **意图澄清**：仅在 `[skip-interview]` 时跳过提问。区分核心问题与实现步骤，用分歧具体示例与 `wont` 排除项探测边界，需求草稿含糊时派生已注册的 `critic`。
-4. **Checkpoint 1**：运行 `add-req` 以及可选 `add-milestone --user-check`（`M0` 样板）或 `--confirm-before-activate`。若只读探测暴露用户前提与仓库/运行环境的冲突，须在 Checkpoint 1 直接汇报复现证据，切勿锁定错误目标；否则展示汇总并暂停，销毁 Block A 代理后执行 `lock-request`（`M0` 经用户确认后运行 `confirm-intent` 转为永久锁定）。
+2. **模型与环境**：调用 `swarm{action:"models", all:true}` 并运行 `sync-models`，只读探测仓库（按需派生已注册 `explorer`），将模型与推理档位确认推迟至 Checkpoint 1。
+3. **意图澄清**：由顶层 `coordinator` 单跳直接开展决策树访谈（严禁派生子代理直接向用户提问）；仅在 `[skip-interview]` 时跳过提问（若需求极为模糊，用户也可先运行 `/grill-me` 对齐再附带 `[skip-interview]` 启动 `/swarm-teamwork`）。严禁询问可通过 `explorer` 或只读探测从仓库核实的事实；对其余设计分支按依赖顺序通过 `ask_question` 每次提 1 题并附推荐默认项，直至达成共识。
+   - 须明确 4 条硬边界：（1）可证伪验收标准与多维不变量（`set-metric` / `required_metrics`）；（2）不可触碰资产与禁改目录（`--frozen-paths` / `--denied-paths`）；（3）出错与越界失败行为；（4）需样板评审或波次前再对齐的里程碑（`--user-check` / `--confirm-before-activate`）。多任务项目（非 `[skip-interview]`）须起草 `REQUEST.md` 并始终派生已注册只读 `critic` 独立评审。
+4. **Checkpoint 1**：通过 `add-req` 登记至少 1 条活跃 `must` 需求（`lock-request` 强制要求）以及可选 `add-milestone --user-check`（`M0` 样板）或 `--confirm-before-activate`。若只读探测暴露前提与仓库/运行环境冲突，须直接汇报复现证据而不锁定错误目标；否则将模型与推理档位、需求、`wont` 排除项、指标边界与波次暂停点一并呈现供一次性审批，暂停并销毁 Block A 代理后执行 `lock-request`（`M0` 经确认后由 `confirm-intent` 转正）。
 
 ## Block B：迭代波次执行
 

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import os
 from pathlib import Path
+import re
+import stat
 from typing import Any
 
 from .storage import (
@@ -20,6 +23,7 @@ from .storage import (
     is_milestone_dropped,
     is_safe_repo_relpath,
     is_task_inactive,
+    is_valid_resource_lock_name,
     is_valid_worker_name,
     normalize_path,
     scopes_overlap,
@@ -137,41 +141,98 @@ def compute_dag_blocking(
     return {tid: (len(desc[tid]), depth[tid]) for tid in task_ids}
 
 
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REPARSE_TAGS = frozenset(
+    tag
+    for tag in (
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0),
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0),
+    )
+    if tag
+)
+
+
+def is_safe_conv_id(conv_id: str) -> bool:
+    """Return True if conv_id is a strict single-segment safe identifier without traversal."""
+    cleaned = str(conv_id or "").strip()
+    return bool(_SAFE_CONV_ID_RE.fullmatch(cleaned)) and ".." not in cleaned
+
+
+def is_safe_path_under(base: Path, target: Path) -> bool:
+    """Return True if target is under base with no symlinks or junctions from base to target."""
+    try:
+        rel = target.relative_to(base)
+    except ValueError:
+        return False
+    cur = base
+    try:
+        for step in (None, *rel.parts):
+            if step is not None:
+                cur = cur / step
+            if cur.is_symlink():
+                return False
+            if _REPARSE_TAGS and getattr(os.lstat(cur), "st_reparse_tag", 0) in _REPARSE_TAGS:
+                return False
+        return target.resolve().is_relative_to(base.resolve())
+    except OSError:
+        return False
+
+
+def resolve_transcript_files(
+    conv_id: str, transcript_dir: Path | str | None = None
+) -> list[Path]:
+    """Resolve safe flat or chunked transcript *.jsonl paths for conv_id."""
+    cleaned = str(conv_id or "").strip()
+    if not is_safe_conv_id(cleaned):
+        return []
+    if transcript_dir is not None and str(transcript_dir).strip():
+        base = Path(str(transcript_dir).strip())
+        flat_candidates = [
+            base / f"{cleaned}.jsonl",
+            base / cleaned / ".system_generated" / "logs" / "transcript.jsonl",
+            base / cleaned / "transcript.jsonl",
+        ]
+    else:
+        base = Path.home() / ".gemini" / "antigravity" / "brain"
+        flat_candidates = [
+            base / cleaned / ".system_generated" / "logs" / "transcript.jsonl",
+        ]
+    for cand in flat_candidates:
+        try:
+            if is_safe_path_under(base, cand) and cand.is_file():
+                return [cand]
+        except OSError:
+            continue
+    chunks_dir = base / cleaned / ".system_generated" / "logs" / "chunks" / "transcript"
+    try:
+        if is_safe_path_under(base, chunks_dir) and chunks_dir.is_dir():
+            chunks = sorted(
+                (
+                    p
+                    for p in chunks_dir.iterdir()
+                    if p.suffix.lower() == ".jsonl" and is_safe_path_under(base, p) and p.is_file()
+                ),
+                key=lambda p: p.name,
+            )
+            if chunks:
+                return chunks
+    except OSError:
+        pass
+    return []
+
+
 def _resolve_transcript_kb(
     conv_id: str, transcript_dir: Path | str | None = None
 ) -> float | None:
-    """Return transcript file size in KB if a matching transcript exists, else None."""
-    cleaned = str(conv_id or "").strip()
-    if not cleaned:
+    """Return transcript size in KB across flat or chunked transcript files, else None."""
+    files = resolve_transcript_files(conv_id, transcript_dir=transcript_dir)
+    if not files:
         return None
-    candidates: list[Path] = []
-    if transcript_dir is not None and str(transcript_dir).strip():
-        base = Path(str(transcript_dir).strip())
-        candidates.extend(
-            [
-                base / f"{cleaned}.jsonl",
-                base / cleaned / ".system_generated" / "logs" / "transcript.jsonl",
-                base / cleaned / "transcript.jsonl",
-            ]
-        )
-    else:
-        candidates.append(
-            Path.home()
-            / ".gemini"
-            / "antigravity"
-            / "brain"
-            / cleaned
-            / ".system_generated"
-            / "logs"
-            / "transcript.jsonl"
-        )
-    for cand in candidates:
-        try:
-            if cand.is_file():
-                return round(cand.stat().st_size / 1024.0, 2)
-        except OSError:
-            continue
-    return None
+    try:
+        total_bytes = sum(p.stat().st_size for p in files)
+        return round(total_bytes / 1024.0, 2)
+    except OSError:
+        return None
 
 
 def compute_worker_reuse_facts(
@@ -659,6 +720,18 @@ def _is_passing_verification(v: Any) -> bool:
     )
 
 
+def _find_unbounded_metrics(req_metrics: list[str], baselines: dict[str, Any]) -> list[str]:
+    """Return required metric names lacking registered min or max bounds in baselines."""
+    return [
+        m
+        for m in req_metrics
+        if not (
+            isinstance(baselines.get(m), dict)
+            and (baselines[m].get("min") is not None or baselines[m].get("max") is not None)
+        )
+    ]
+
+
 def _collect_latest_passing_metrics(verifs: list[Any]) -> dict[str, float]:
     """Collect the latest numeric metric values from passing verification records."""
     latest: dict[str, float] = {}
@@ -931,6 +1004,13 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
 
     req_metrics = [str(x).strip() for x in (task.get("required_metrics") or []) if str(x).strip()]
     if req_metrics:
+        baselines = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+        unbounded = _find_unbounded_metrics(req_metrics, baselines)
+        if unbounded:
+            errors.append(
+                f"Task '{tid}' required metric(s) lack registered min/max bounds "
+                f"(run set-metric first): {', '.join(unbounded)}."
+            )
         latest_task_metrics = _collect_latest_passing_metrics(fresh_verifs)
         missing_m = [m for m in req_metrics if m not in latest_task_metrics]
         if missing_m:
@@ -938,12 +1018,17 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
                 f"Task '{tid}' lacks passing verification measurement(s) for required metric(s): "
                 f"{', '.join(missing_m)}."
             )
-        measured_req = {m: latest_task_metrics[m] for m in req_metrics if m in latest_task_metrics}
-        if measured_req:
-            m_ok, _, m_summary = evaluate_metrics(measured_req, data.get("metrics") or {})
+        unbounded_set = set(unbounded)
+        checkable = {
+            m: latest_task_metrics[m]
+            for m in req_metrics
+            if m in latest_task_metrics and m not in unbounded_set
+        }
+        if checkable:
+            m_ok, _, m_rep = evaluate_metrics(checkable, baselines)
             if not m_ok:
                 errors.append(
-                    f"Task '{tid}' required metric baseline check failed: {m_summary}."
+                    f"Task '{tid}' required metric(s) failed registered bounds: {m_rep}"
                 )
 
     bound_repo = str(data.get("repo_dir") or "").strip()
@@ -1070,6 +1155,7 @@ def validate_schedule(
             msg += f" Downstream blocked tasks: {', '.join(blocked_nodes)}."
         errors.append(msg)
 
+    baselines_map = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
     for tid in sorted(tasks):
         task = tasks[tid]
         if is_task_inactive(task):
@@ -1079,6 +1165,29 @@ def validate_schedule(
                 errors.append(
                     f"[ownership] Task '{tid}' has unsafe file path '{raw_file}': "
                     "must be a relative path inside the repository without '..' or drive prefixes."
+                )
+        raw_rlock = task.get("resource_lock")
+        if raw_rlock is not None and raw_rlock != "":
+            if not isinstance(raw_rlock, str) or not is_valid_resource_lock_name(raw_rlock):
+                errors.append(
+                    f"[resource-lock] Task '{tid}' has invalid resource_lock '{raw_rlock}': "
+                    "must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+                )
+        if (
+            warnings is not None
+            and task.get("status") != "done"
+            and task.get("milestone") not in dropped_milestones
+        ):
+            req_m = [
+                str(x).strip()
+                for x in (task.get("required_metrics") or [])
+                if str(x).strip()
+            ]
+            unreg = _find_unbounded_metrics(req_m, baselines_map)
+            if unreg:
+                warnings.append(
+                    f"[metrics] Task '{tid}' required metric(s) lack registered min/max bounds "
+                    f"(run set-metric before completion): {', '.join(unreg)}."
                 )
 
     anc = compute_dag_ancestors(active_ids, deps_map)

@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -13,6 +14,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from .cost_telemetry import compute_project_cost_telemetry, refresh_schedule_cost_snapshots
 from .schema_check import check_catalog_schema
 from .storage import (
     MODEL_STAT_KEYS,
@@ -26,6 +28,7 @@ from .storage import (
     infer_model_vendor,
     is_task_inactive,
     load_schedule,
+    save_schedule,
     utc_now,
 )
 
@@ -40,6 +43,17 @@ _EXTENDED_SCALAR_KEYS = (
     "first_task_rejections",
     "reused_task_runs",
     "reused_task_rejections",
+    "author_cost_tasks",
+    "pass0_input_tokens",
+    "pass0_cache_read_tokens",
+    "pass0_output_tokens",
+    "rework_chain_input_tokens",
+    "rework_chain_cache_read_tokens",
+    "rework_chain_output_tokens",
+    "review_input_tokens",
+    "review_cache_read_tokens",
+    "review_output_tokens",
+    "reviewer_escaped_regressions",
 )
 _EFFORT_SUFFIX_RE = re.compile(
     r"(?:[\s_-]+(?:low|medium|med|high|xhigh|minimal|thinking)|"
@@ -83,8 +97,55 @@ def _latest_task_author_snapshot(task: dict[str, Any]) -> str | None:
     return candidates[-1][2]
 
 
-def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int]:
-    """Compute per-model empirical statistics from tasks, verifications, and reviews.
+def _parse_utc_dt(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    cand = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    try:
+        dt = datetime.fromisoformat(cand)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _compute_effective_tokens(entry: dict[str, Any]) -> float | None:
+    """Compute effective active tokens (pass0 + rework chain) per cost-tracked done task."""
+    n_tasks = int(entry.get("author_cost_tasks", 0))
+    if n_tasks <= 0:
+        return None
+    active_tokens = (
+        int(entry.get("pass0_input_tokens", 0))
+        + int(entry.get("pass0_output_tokens", 0))
+        + int(entry.get("rework_chain_input_tokens", 0))
+        + int(entry.get("rework_chain_output_tokens", 0))
+    )
+    return round(active_tokens / n_tasks, 1)
+
+
+def _resolve_reviewer_model_id(review: dict[str, Any], workers: dict[str, Any]) -> str:
+    """Resolve reviewer model ID from a review entry or worker registry."""
+    r_model_id = str(review.get("reviewer_model") or "").strip()
+    if r_model_id:
+        return r_model_id
+    reviewer_name = str(review.get("reviewer", "")).strip()
+    reviewer_worker = workers.get(reviewer_name) if reviewer_name else None
+    if isinstance(reviewer_worker, dict):
+        return str(reviewer_worker.get("model") or "").strip()
+    return ""
+
+
+def compute_model_stats(
+    data: dict[str, Any],
+    transcript_dir: Path | str | None = None,
+    *,
+    state_path: Path | None = None,
+    artifact_dir: Path | str | None = None,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Compute per-model empirical statistics from tasks, verifications, reviews, and transcripts.
 
     Returns (stats_by_model_id, unassigned_todo_tasks).
     """
@@ -93,6 +154,13 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
     stats: dict[str, dict[str, Any]] = {}
     unassigned_todo_tasks = 0
     worker_task_counts: dict[str, int] = {}
+    telemetry = compute_project_cost_telemetry(
+        data,
+        state_path=state_path,
+        artifact_dir=artifact_dir,
+        transcript_dir=transcript_dir,
+    )
+    task_costs: dict[str, Any] = telemetry.get("tasks", {})
 
     ordered_tids = sorted(
         tasks,
@@ -108,6 +176,7 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
             if isinstance(task.get("archived_stats"), dict)
             else None
         )
+        t_cost = task_costs.get(tid) if isinstance(task_costs.get(tid), dict) else None
 
         if (
             is_task_inactive(task)
@@ -132,10 +201,14 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
             if isinstance(worker_dict, dict)
             else ""
         )
+        t_cost_init = (
+            str(t_cost.get("initial_author_model") or "").strip() if t_cost is not None else ""
+        )
         model_id = (
             str(task.get("completed_model") or "").strip()
             or _latest_task_author_snapshot(task)
             or worker_model
+            or t_cost_init
             or "unknown"
         )
 
@@ -152,6 +225,47 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
             entry["tasks_done"] += 1
             if task_rejections == 0:
                 entry["first_pass_done"] += 1
+            if t_cost is not None:
+                c_tot = t_cost.get("total") if isinstance(t_cost.get("total"), dict) else {}
+                c_turns = int(c_tot.get("turns", 0))
+                c_active = int(c_tot.get("input_tokens", 0)) + int(c_tot.get("output_tokens", 0))
+                if c_turns > 0 or c_active > 0:
+                    init_model = str(t_cost.get("initial_author_model") or "").strip() or model_id
+                    c_entry = stats.setdefault(init_model, _empty_extended_stat_entry())
+                    p0 = t_cost.get("pass0") if isinstance(t_cost.get("pass0"), dict) else {}
+                    lr = (
+                        t_cost.get("local_rework")
+                        if isinstance(t_cost.get("local_rework"), dict)
+                        else {}
+                    )
+                    er = (
+                        t_cost.get("escaped_rework")
+                        if isinstance(t_cost.get("escaped_rework"), dict)
+                        else {}
+                    )
+                    c_entry["author_cost_tasks"] += 1
+                    c_entry["pass0_input_tokens"] += int(p0.get("input_tokens", 0))
+                    c_entry["pass0_cache_read_tokens"] += int(p0.get("cache_read_tokens", 0))
+                    c_entry["pass0_output_tokens"] += int(p0.get("output_tokens", 0))
+                    c_entry["rework_chain_input_tokens"] += int(lr.get("input_tokens", 0)) + int(
+                        er.get("input_tokens", 0)
+                    )
+                    c_entry["rework_chain_cache_read_tokens"] += int(
+                        lr.get("cache_read_tokens", 0)
+                    ) + int(er.get("cache_read_tokens", 0))
+                    c_entry["rework_chain_output_tokens"] += int(lr.get("output_tokens", 0)) + int(
+                        er.get("output_tokens", 0)
+                    )
+
+        if t_cost is not None and isinstance(t_cost.get("review_by_model"), dict):
+            for r_mod, r_toks in t_cost["review_by_model"].items():
+                rm_clean = str(r_mod or "").strip()
+                if not rm_clean or not isinstance(r_toks, dict):
+                    continue
+                rm_entry = stats.setdefault(rm_clean, _empty_extended_stat_entry())
+                rm_entry["review_input_tokens"] += int(r_toks.get("input_tokens", 0))
+                rm_entry["review_cache_read_tokens"] += int(r_toks.get("cache_read_tokens", 0))
+                rm_entry["review_output_tokens"] += int(r_toks.get("output_tokens", 0))
 
         if owner:
             seen_idx = worker_task_counts.get(owner, 0)
@@ -166,10 +280,39 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
         reopen_cnt = int(task.get("reopen_count", 0))
         if reopen_cnt == 0 and task.get("reopened_at"):
             reopen_cnt = 1
+        arch_escaped_raw = (
+            arch_stats.get("escaped_reviewer_models")
+            if isinstance(arch_stats, dict) and isinstance(arch_stats.get("escaped_reviewer_models"), list)
+            else []
+        )
         if reopen_cnt > 0:
             reg_model = str(task.get("last_completed_model") or "").strip() or model_id
             reg_entry = stats.setdefault(reg_model, _empty_extended_stat_entry())
             reg_entry["escaped_regressions"] += reopen_cnt
+        if reopen_cnt > 0 or arch_escaped_raw:
+            reopened_rev_cnt = task.get("reopened_at_review_count")
+            reopened_dt = _parse_utc_dt(task.get("reopened_at"))
+            escaped_rev_models: set[str] = {
+                str(rm).strip() for rm in arch_escaped_raw if str(rm or "").strip()
+            }
+            if isinstance(reopened_rev_cnt, int) and not isinstance(reopened_rev_cnt, bool):
+                for idx, rev in enumerate(reviews):
+                    if idx < reopened_rev_cnt and isinstance(rev, dict) and rev.get("result") == "pass":
+                        rm_id = _resolve_reviewer_model_id(rev, workers)
+                        if rm_id:
+                            escaped_rev_models.add(rm_id)
+            elif reopened_dt is not None:
+                for rev in reviews:
+                    if not isinstance(rev, dict) or rev.get("result") != "pass":
+                        continue
+                    r_dt = _parse_utc_dt(rev.get("timestamp"))
+                    if r_dt is not None and r_dt < reopened_dt:
+                        rm_id = _resolve_reviewer_model_id(rev, workers)
+                        if rm_id:
+                            escaped_rev_models.add(rm_id)
+            for rm_id in sorted(escaped_rev_models):
+                rm_entry = stats.setdefault(rm_id, _empty_extended_stat_entry())
+                rm_entry["reviewer_escaped_regressions"] += 1
 
         for v in verifications:
             if not isinstance(v, dict):
@@ -185,12 +328,7 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
         for r in reviews:
             if not isinstance(r, dict):
                 continue
-            r_model_id = str(r.get("reviewer_model") or "").strip()
-            if not r_model_id:
-                reviewer_name = str(r.get("reviewer", "")).strip()
-                reviewer_worker = workers.get(reviewer_name) if reviewer_name else None
-                if isinstance(reviewer_worker, dict):
-                    r_model_id = str(reviewer_worker.get("model") or "").strip()
+            r_model_id = _resolve_reviewer_model_id(r, workers)
             if not r_model_id:
                 continue
             r_entry = stats.setdefault(r_model_id, _empty_extended_stat_entry())
@@ -219,7 +357,20 @@ def compute_model_stats(data: dict[str, Any]) -> tuple[dict[str, dict[str, Any]]
                     r_entry["reviews_total"] += int(bucket.get("reviews_total", 0))
                     r_entry["reviews_rejected"] += int(bucket.get("reviews_rejected", 0))
 
+    for m_entry in stats.values():
+        m_entry["effective_tokens_per_done_task"] = _compute_effective_tokens(m_entry)
+
     return {k: stats[k] for k in sorted(stats)}, unassigned_todo_tasks
+
+
+def _is_nonneg_finite(val: Any) -> bool:
+    """Return True if val is a non-boolean finite int/float >= 0.0."""
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
 
 
 def _merge_catalog_model_stats(
@@ -261,11 +412,36 @@ def _merge_catalog_model_stats(
         for key in (*MODEL_STAT_KEYS, *_EXTENDED_SCALAR_KEYS):
             totals[key] += int(pstats.get(key, 0))
 
-    model_entry["local_stats"] = {
+    eff_tokens = _compute_effective_tokens(totals)
+    eff_usd: float | None = None
+    prompt_per_m = model_entry.get("prompt_per_m")
+    completion_per_m = model_entry.get("completion_per_m")
+    if (
+        totals["author_cost_tasks"] > 0
+        and _is_nonneg_finite(prompt_per_m)
+        and _is_nonneg_finite(completion_per_m)
+    ):
+        tot_in = totals["pass0_input_tokens"] + totals["rework_chain_input_tokens"]
+        tot_out = totals["pass0_output_tokens"] + totals["rework_chain_output_tokens"]
+        usd_total = (
+            (tot_in / 1_000_000.0) * float(prompt_per_m)
+            + (tot_out / 1_000_000.0) * float(completion_per_m)
+        )
+        cache_per_m = model_entry.get("cache_read_per_m")
+        if _is_nonneg_finite(cache_per_m):
+            tot_cache = totals["pass0_cache_read_tokens"] + totals["rework_chain_cache_read_tokens"]
+            usd_total += (tot_cache / 1_000_000.0) * float(cache_per_m)
+        eff_usd = round(usd_total / totals["author_cost_tasks"], 6)
+
+    local_payload: dict[str, Any] = {
         **totals,
+        "effective_tokens_per_done_task": eff_tokens,
         "by_project": by_project,
         "updated_at": now,
     }
+    if eff_usd is not None:
+        local_payload["effective_usd_per_done_task"] = eff_usd
+    model_entry["local_stats"] = local_payload
 
     has_observed_activity = (
         totals["tasks_done"] > 0
@@ -283,7 +459,13 @@ def _merge_catalog_model_stats(
 def cmd_model_stats(args: argparse.Namespace, state_path: Path) -> int:
     with file_lock(state_path):
         data = load_schedule(state_path)
-    stats, unassigned_todo_tasks = compute_model_stats(data)
+        if args.catalog:
+            before_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
+            refresh_schedule_cost_snapshots(data, state_path=state_path)
+            after_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
+            if after_json != before_json:
+                save_schedule(state_path, data)
+    stats, unassigned_todo_tasks = compute_model_stats(data, state_path=state_path)
     catalog_updated: list[str] = []
     unmatched_models: list[str] = []
 
@@ -412,7 +594,7 @@ def _fetch_json_url(url: str, timeout: float) -> Any | None:
     """Fetch JSON document over HTTP/HTTPS or file URL using stdlib urllib."""
     try:
         req = urllib.request.Request(
-            url, headers={"User-Agent": "swarm-teamwork/1.0.2", "Accept": "application/json"}
+            url, headers={"User-Agent": "swarm-teamwork/1.1.0", "Accept": "application/json"}
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -424,16 +606,8 @@ def _fetch_json_url(url: str, timeout: float) -> Any | None:
 def _is_entry_fresh(entry: dict[str, Any], now_dt: datetime, max_days: int = 30) -> bool:
     """Return True if a catalog entry was synced within max_days."""
     for key in ("synced_at", "updated_at"):
-        raw = str(entry.get(key) or "").strip()
-        if not raw:
-            continue
-        cand = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
-        try:
-            dt = datetime.fromisoformat(cand)
-        except ValueError:
-            continue
-        dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-        if now_dt - dt < timedelta(days=max_days):
+        dt = _parse_utc_dt(entry.get(key))
+        if dt is not None and now_dt - dt < timedelta(days=max_days):
             return True
     return False
 
@@ -470,6 +644,19 @@ def _build_openrouter_index(payload: Any) -> dict[str, dict[str, Any]]:
     return index
 
 
+def _parse_rate_per_m(raw: Any) -> float | None:
+    """Convert a per-token price into a non-negative finite USD/1M rate, rejecting booleans."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw) * 1_000_000.0
+    except (ValueError, TypeError):
+        return None
+    if not _is_nonneg_finite(val):
+        return None
+    return 0.0 if val == 0.0 else val
+
+
 def _extract_openrouter_fields(model_id: str, item: dict[str, Any]) -> dict[str, Any]:
     raw_id = str(item.get("id") or "").strip()
     vendor = raw_id.split("/", 1)[0].strip().lower() if "/" in raw_id else ""
@@ -478,14 +665,9 @@ def _extract_openrouter_fields(model_id: str, item: dict[str, Any]) -> dict[str,
     context_window = int(ctx) if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and ctx > 0 else None
 
     pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
-    prompt_m: float | None = None
-    comp_m: float | None = None
-    try:
-        if pricing.get("prompt") is not None:
-            prompt_m = float(pricing["prompt"]) * 1_000_000.0
-        if pricing.get("completion") is not None:
-            comp_m = float(pricing["completion"]) * 1_000_000.0
-    except (ValueError, TypeError):
+    prompt_m = _parse_rate_per_m(pricing.get("prompt"))
+    comp_m = _parse_rate_per_m(pricing.get("completion"))
+    if prompt_m is None or comp_m is None:
         prompt_m = comp_m = None
     pricing_note = (
         f"${prompt_m:.2f}/${comp_m:.2f} per 1M tokens"
@@ -502,13 +684,17 @@ def _extract_openrouter_fields(model_id: str, item: dict[str, Any]) -> dict[str,
         input_side = arch["modality"].split("->", 1)[0].lower()
         supports_vision = "image" in input_side
 
-    return {
+    out: dict[str, Any] = {
         "vendor": vendor,
         "pricing_note": pricing_note,
         "context_window": context_window,
         "supports_vision": supports_vision,
         "sync_source": "openrouter",
     }
+    if prompt_m is not None and comp_m is not None:
+        out["prompt_per_m"] = round(prompt_m, 4)
+        out["completion_per_m"] = round(comp_m, 4)
+    return out
 
 
 def _build_litellm_index(payload: Any) -> dict[str, tuple[str, dict[str, Any]]]:
@@ -536,14 +722,9 @@ def _extract_litellm_fields(model_id: str, key: str, item: dict[str, Any]) -> di
     context_window = (
         int(raw_ctx) if isinstance(raw_ctx, (int, float)) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else None
     )
-    prompt_m: float | None = None
-    comp_m: float | None = None
-    try:
-        if item.get("input_cost_per_token") is not None:
-            prompt_m = float(item["input_cost_per_token"]) * 1_000_000.0
-        if item.get("output_cost_per_token") is not None:
-            comp_m = float(item["output_cost_per_token"]) * 1_000_000.0
-    except (ValueError, TypeError):
+    prompt_m = _parse_rate_per_m(item.get("input_cost_per_token"))
+    comp_m = _parse_rate_per_m(item.get("output_cost_per_token"))
+    if prompt_m is None or comp_m is None:
         prompt_m = comp_m = None
     pricing_note = (
         f"${prompt_m:.2f}/${comp_m:.2f} per 1M tokens"
@@ -552,13 +733,17 @@ def _extract_litellm_fields(model_id: str, key: str, item: dict[str, Any]) -> di
     )
     raw_vis = item.get("supports_vision")
     supports_vision = raw_vis if isinstance(raw_vis, bool) else None
-    return {
+    out: dict[str, Any] = {
         "vendor": vendor,
         "pricing_note": pricing_note,
         "context_window": context_window,
         "supports_vision": supports_vision,
         "sync_source": "litellm",
     }
+    if prompt_m is not None and comp_m is not None:
+        out["prompt_per_m"] = round(prompt_m, 4)
+        out["completion_per_m"] = round(comp_m, 4)
+    return out
 
 
 def _match_in_index(norm_key: str, index: dict[str, Any]) -> Any | None:
@@ -702,6 +887,8 @@ def cmd_sync_models(args: argparse.Namespace, state_path: Path) -> int:
 
             entry = dict(existing) if existing is not None else {}
             entry.pop("cost_tier", None)
+            entry.pop("prompt_per_m", None)
+            entry.pop("completion_per_m", None)
             entry.update(matched_fields)
             entry["dimensions"] = dims
             entry["synced_at"] = now_iso

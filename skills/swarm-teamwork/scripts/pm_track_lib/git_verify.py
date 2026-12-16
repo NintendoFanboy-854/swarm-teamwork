@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -17,10 +18,12 @@ import time
 from typing import Any
 
 from .code_checks import resolve_code_check_config, run_code_structure_check
+from .cost_telemetry import refresh_schedule_cost_snapshots
 from .snapshot_vcs import diff_task_snapshot, find_frozen_violations, get_task_snapshot_path
 from .storage import (
     VALID_PROBE_KINDS, _remove_worker_isolated_sessions, append_replan_log, atomic_write_text,
-    emit_jit_hints, err_exit as _err, file_lock, get_progress_renderer, is_milestone_dropped, is_task_inactive,
+    emit_jit_hints, err_exit as _err, file_lock, get_progress_renderer, get_resource_lock_path,
+    is_milestone_dropped, is_task_inactive, is_valid_resource_lock_name,
     load_schedule, normalize_path, path_matches_scope, record_seq_snapshot, run_git_cmd,
     sanitize_filename_part, save_schedule, sync_runtime_guards, utc_now,
 )
@@ -320,6 +323,7 @@ def _apply_optional_verify_fields(
     metric_passed: bool | None = None, parsed_metrics: dict[str, float] | None = None,
     repro_fail: bool = False, adversarial: bool = False, probe_kind: str | None = None,
     vacuous_probe_rejected: bool = False,
+    resource_lock: str | None = None, lock_wait_sec: float | None = None,
 ) -> None:
     """Attach optional check flags, adversarial metadata, and git base to a verification record."""
     if tested_base:
@@ -341,6 +345,10 @@ def _apply_optional_verify_fields(
         record["probe_kind"] = probe_kind
     if vacuous_probe_rejected:
         record["vacuous_probe_rejected"] = True
+    if resource_lock:
+        record["resource_lock"] = resource_lock
+    if lock_wait_sec is not None:
+        record["lock_wait_sec"] = lock_wait_sec
 
 
 def _resolve_repo_and_ssh(
@@ -762,6 +770,20 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
     timeout_val = float(getattr(args, "timeout", 300.0))
     if timeout_val < 0:
         return _err("--timeout must be non-negative.")
+    lock_timeout = float(getattr(args, "lock_timeout", 1800.0))
+    if lock_timeout < 0:
+        return _err("--lock-timeout must be non-negative.")
+
+    raw_cli_lock = getattr(args, "resource_lock", None)
+    if raw_cli_lock is not None and str(raw_cli_lock) != "":
+        cli_lock: str | None = str(raw_cli_lock)
+        if not is_valid_resource_lock_name(cli_lock):
+            return _err(
+                f"Invalid --resource-lock '{cli_lock}': "
+                "must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+            )
+    else:
+        cli_lock = None
 
     cmd_arg = getattr(args, "cmd", None)
     verify_log_arg = getattr(args, "verify_log", None)
@@ -791,6 +813,15 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         if args.task not in tasks_check:
             return _err(f"Task '{args.task}' not found.")
         allowed_scopes = [norm for raw in tasks_check[args.task].get("files", []) if (norm := normalize_path(str(raw)))]
+        raw_task_lock = tasks_check[args.task].get("resource_lock")
+        task_lock = str(raw_task_lock) if isinstance(raw_task_lock, str) and raw_task_lock else None
+
+    eff_lock = cli_lock if cli_lock else task_lock
+    if eff_lock is not None and not is_valid_resource_lock_name(eff_lock):
+        return _err(
+            f"Invalid resource lock name '{eff_lock}': "
+            "must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+        )
 
     cwd, log_dir = (args.cwd if args.cwd else None), Path(args.log_dir)
 
@@ -826,17 +857,32 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
 
     raw_output, exit_code, timed_out, duration_sec = b"", 0, False, 0.0
     log_file: Path | None = None
-    if cmd_arg:
-        log_file = _allocate_verify_log_file(log_dir, args.task, args.label)
-        t0 = time.monotonic()
-        raw_output, exit_code, timed_out = _run_shell_with_timeout(cmd_arg, cwd, timeout_val)
-        duration_sec = round(max(0.0, time.monotonic() - t0), 3)
+    lock_wait_sec: float | None = None
+    with contextlib.ExitStack() as lock_stack:
+        if eff_lock is not None:
+            t_wait_start = time.monotonic()
+            try:
+                lock_stack.enter_context(
+                    file_lock(get_resource_lock_path(eff_lock), timeout_sec=lock_timeout)
+                )
+            except TimeoutError:
+                return _err(
+                    f"Timed out after {lock_timeout:g}s waiting for resource lock '{eff_lock}'."
+                )
+            t_acquired = time.monotonic()
+            lock_wait_sec = round(max(0.0, t_acquired - t_wait_start), 3)
 
-    file_passed, code_check_passed, reports, chk_err = _run_optional_checks(
-        args=args, data=data_snapshot, allowed_scopes=allowed_scopes, state_path=state_path,
-        check_files=check_files_flag, check_code=check_code_flag, cwd=cwd, log_dir=log_dir,
-        task_id=args.task,
-    )
+        if cmd_arg:
+            log_file = _allocate_verify_log_file(log_dir, args.task, args.label)
+            t0 = time.monotonic()
+            raw_output, exit_code, timed_out = _run_shell_with_timeout(cmd_arg, cwd, timeout_val)
+            duration_sec = round(max(0.0, time.monotonic() - t0), 3)
+
+        file_passed, code_check_passed, reports, chk_err = _run_optional_checks(
+            args=args, data=data_snapshot, allowed_scopes=allowed_scopes, state_path=state_path,
+            check_files=check_files_flag, check_code=check_code_flag, cwd=cwd, log_dir=log_dir,
+            task_id=args.task,
+        )
     if chk_err is not None:
         return _err(chk_err)
     metric_passed: bool | None = None
@@ -893,6 +939,7 @@ def cmd_run_verify(args: argparse.Namespace, state_path: Path) -> int:
         metric_passed=metric_passed, parsed_metrics=parsed_metrics, repro_fail=repro_fail_flag,
         adversarial=adversarial_flag, probe_kind=probe_kind,
         vacuous_probe_rejected=vacuous_rejected,
+        resource_lock=eff_lock, lock_wait_sec=lock_wait_sec,
     )
 
     with file_lock(state_path):
@@ -1259,6 +1306,7 @@ def cmd_complete_task(args: argparse.Namespace, state_path: Path) -> int:
                 return _err(fatal_err)
         if args.seq is not None:
             record_seq_snapshot(data, args.seq)
+        refresh_schedule_cost_snapshots(data, state_path=state_path)
         markdown: str | None = None
         if args.render_out:
             try:

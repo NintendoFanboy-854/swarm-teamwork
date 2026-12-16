@@ -11,6 +11,12 @@ import shutil
 import sys
 from typing import Any
 
+from .cost_telemetry import (
+    _parse_epoch,
+    compute_project_cost_telemetry,
+    compute_weighted_critical_path,
+    refresh_schedule_cost_snapshots,
+)
 from .storage import (
     GC_CORE_FILES, INACTIVE_TASK_STATUSES, _format_md_code, append_replan_log, atomic_write_text,
     file_lock, is_cooldown_active, is_milestone_closed, is_milestone_dropped, is_strictly_within,
@@ -477,6 +483,8 @@ def _compact_closed_state(
                                 prev_r.append(copy.deepcopy(r))
                         prev_rec["verifications"] = prev_v
                         prev_rec["reviews"] = prev_r
+                        if isinstance(tasks[tid].get("cost"), dict):
+                            prev_rec["cost"] = copy.deepcopy(tasks[tid]["cost"])
             for wname in mid_prunable:
                 arch_workers[wname] = copy.deepcopy(workers[wname])
 
@@ -539,6 +547,43 @@ def _compact_closed_state(
                     r_bucket["reviews_total"] = int(r_bucket.get("reviews_total", 0)) + 1
                     if r.get("result") == "fail":
                         r_bucket["reviews_rejected"] = int(r_bucket.get("reviews_rejected", 0)) + 1
+
+                reopen_cnt = int(t.get("reopen_count", 0))
+                if reopen_cnt > 0 or t.get("reopened_at"):
+                    escaped_models: set[str] = {
+                        str(m).strip()
+                        for m in (arch_stats.get("escaped_reviewer_models") or [])
+                        if str(m).strip()
+                    }
+                    reopened_rev_cnt = t.get("reopened_at_review_count")
+                    reopened_ep = _parse_epoch(t.get("reopened_at"))
+                    if isinstance(reopened_rev_cnt, int) and not isinstance(reopened_rev_cnt, bool):
+                        for idx, r in enumerate(revs):
+                            if idx < reopened_rev_cnt and isinstance(r, dict) and r.get("result") == "pass":
+                                r_mod = str(r.get("reviewer_model") or "").strip()
+                                if not r_mod:
+                                    rev_name = str(r.get("reviewer") or "").strip()
+                                    rev_w = workers.get(rev_name) if rev_name else None
+                                    if isinstance(rev_w, dict):
+                                        r_mod = str(rev_w.get("model") or "").strip()
+                                if r_mod:
+                                    escaped_models.add(r_mod)
+                    elif reopened_ep is not None:
+                        for r in revs:
+                            if not isinstance(r, dict) or r.get("result") != "pass":
+                                continue
+                            r_ep = _parse_epoch(r.get("timestamp"))
+                            if r_ep is not None and r_ep < reopened_ep:
+                                r_mod = str(r.get("reviewer_model") or "").strip()
+                                if not r_mod:
+                                    rev_name = str(r.get("reviewer") or "").strip()
+                                    rev_w = workers.get(rev_name) if rev_name else None
+                                    if isinstance(rev_w, dict):
+                                        r_mod = str(rev_w.get("model") or "").strip()
+                                if r_mod:
+                                    escaped_models.add(r_mod)
+                    if escaped_models:
+                        arch_stats["escaped_reviewer_models"] = sorted(escaped_models)
 
                 all_reviewers = {
                     str(x).strip()
@@ -1132,6 +1177,37 @@ def _plan_and_apply_gc(
                             state_changed = True
 
         if args.archive_closed_milestones:
+            def _cost_fp() -> str:
+                return json.dumps(
+                    {
+                        "tasks": {
+                            tid: t.get("cost")
+                            for tid, t in tasks.items()
+                            if isinstance(t, dict) and "cost" in t
+                        },
+                        "milestones": {
+                            mid: m.get("orchestration_overhead")
+                            for mid, m in milestones.items()
+                            if isinstance(m, dict) and "orchestration_overhead" in m
+                        },
+                        "project_overhead": data.get("project_overhead"),
+                        "worker_cids": {
+                            w: rec.get("conversation_id")
+                            for w, rec in data.get("workers", {}).items()
+                            if isinstance(rec, dict)
+                        },
+                    },
+                    sort_keys=True,
+                )
+
+            before_cost_json = _cost_fp()
+            refresh_schedule_cost_snapshots(
+                data,
+                state_path=state_path,
+                artifact_dir=artifact_dir,
+            )
+            if _cost_fp() != before_cost_json:
+                state_changed = True
             state_compacted_out = _compact_closed_state(data, archive_dir, inactive_ms, failures)
             if state_compacted_out:
                 state_changed = True
@@ -1279,7 +1355,9 @@ def _read_git_head(repo_dir: str | Path, ssh_host: str | None = None) -> str | N
 
 
 def _collect_handoff_latest_metrics(
-    data: dict[str, Any], state_path: Path
+    data: dict[str, Any],
+    state_path: Path,
+    artifact_dir: str | Path | None = None,
 ) -> dict[str, float]:
     """Collect latest numeric metric values across archived and active task verifications."""
     latest: dict[str, tuple[str, float]] = {}
@@ -1305,8 +1383,21 @@ def _collect_handoff_latest_metrics(
                         if prev is None or v_ts >= prev[0]:
                             latest[key] = (v_ts, float(raw_val))
 
-    archive_root = state_path.parent / "archive"
-    if archive_root.is_dir():
+    raw_roots: list[Path] = []
+    if artifact_dir is not None and str(artifact_dir).strip():
+        raw_roots.append(Path(str(artifact_dir).strip()) / "archive")
+    raw_roots.append(state_path.parent / "archive")
+    seen_roots: set[str] = set()
+    for archive_root in raw_roots:
+        try:
+            rkey = archive_root.resolve().as_posix()
+        except OSError:
+            rkey = archive_root.as_posix()
+        if rkey in seen_roots:
+            continue
+        seen_roots.add(rkey)
+        if not archive_root.is_dir() or archive_root.is_symlink():
+            continue
         try:
             subdirs = sorted(archive_root.iterdir(), key=lambda p: p.name)
         except OSError:
@@ -1335,6 +1426,7 @@ def render_handoff_markdown(
     *,
     repo_dir: str | None = None,
     ssh_host: str | None = None,
+    artifact_dir: str | Path | None = None,
 ) -> str:
     """Render a plain Markdown handoff snapshot from schedule data."""
     eff_ssh = (
@@ -1465,7 +1557,9 @@ def render_handoff_markdown(
 
     metrics_map = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
     if metrics_map:
-        latest_metrics = _collect_handoff_latest_metrics(data, state_path)
+        latest_metrics = _collect_handoff_latest_metrics(
+            data, state_path, artifact_dir=artifact_dir
+        )
         lines.extend(["", "## Metrics Snapshot", ""])
         lines.append("| Metric | Bounds | Latest Value | Unit | Status |")
         lines.append("| :--- | :--- | :---: | :--- | :---: |")
@@ -1616,6 +1710,84 @@ def render_handoff_markdown(
                 f"| {kb_str} |"
             )
 
+    cost_summary = compute_project_cost_telemetry(
+        data,
+        state_path=state_path,
+        artifact_dir=artifact_dir,
+    )
+    tot_cost = cost_summary["total"]
+    orch_cost = cost_summary["orchestration_overhead"]
+    tot_tokens = (
+        int(tot_cost["input_tokens"])
+        + int(tot_cost["cache_read_tokens"])
+        + int(tot_cost["output_tokens"])
+    )
+    if (
+        tot_tokens > 0
+        or float(tot_cost["verify_sec"]) > 0.0
+        or int(orch_cost["turns"]) > 0
+    ):
+        cp_tasks: dict[str, Any] = {}
+        cost_by_tid = cost_summary.get("tasks", {})
+        for tid, t_rec in tasks.items():
+            if not isinstance(t_rec, dict):
+                continue
+            if tid in cost_by_tid:
+                cp_tasks[tid] = {**t_rec, "cost": cost_by_tid[tid]}
+            else:
+                cp_tasks[tid] = t_rec
+        cp_sec, cp_path = compute_weighted_critical_path({"tasks": cp_tasks})
+
+        rework_candidates: list[tuple[int, int, str, float]] = []
+        for tid in sorted(set(tasks.keys()) | set(cost_by_tid.keys())):
+            t_rec = tasks.get(tid) if isinstance(tasks.get(tid), dict) else {}
+            t_c = cost_by_tid.get(tid) if isinstance(cost_by_tid.get(tid), dict) else {}
+            lr = t_c.get("local_rework") if isinstance(t_c.get("local_rework"), dict) else {}
+            er = t_c.get("escaped_rework") if isinstance(t_c.get("escaped_rework"), dict) else {}
+            rw_tokens = (
+                int(lr.get("input_tokens", 0))
+                + int(lr.get("output_tokens", 0))
+                + int(er.get("input_tokens", 0))
+                + int(er.get("output_tokens", 0))
+            )
+            fail_revs = sum(
+                1 for r in (t_rec.get("reviews") or []) if isinstance(r, dict) and r.get("result") == "fail"
+            )
+            rej_rounds = max(int(t_rec.get("rejection_rounds", 0)), fail_revs)
+            if rw_tokens > 0 or rej_rounds > 0:
+                ratio_pct = round(100.0 * float(t_c.get("rework_token_ratio", 0.0)), 1)
+                rework_candidates.append((rw_tokens, rej_rounds, tid, ratio_pct))
+        rework_candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        top_rework = rework_candidates[:3]
+
+        lines.extend(["", "## Cost, Rework, and Critical Path", ""])
+        lines.append(
+            f"- Total tokens: `{int(tot_cost['input_tokens'])}` input, "
+            f"`{int(tot_cost['cache_read_tokens'])}` cache-read "
+            f"(`{cost_summary['cache_read_pct']:.1f}%`), "
+            f"`{int(tot_cost['output_tokens'])}` output"
+        )
+        lines.append(f"- Total verification time: `{float(tot_cost['verify_sec']):.1f}s`")
+        lines.append(
+            f"- Orchestration overhead token share: "
+            f"`{cost_summary['overhead_token_share_pct']:.1f}%` "
+            f"(`{int(orch_cost['input_tokens'])}` input, "
+            f"`{int(orch_cost['output_tokens'])}` output, "
+            f"`{int(orch_cost['turns'])}` turns)"
+        )
+        if top_rework:
+            rw_parts = [
+                f"{_format_md_code(tid)} ({rw_tok} rework tokens, {ratio_pct:.1f}%, {rej_r} rejection(s))"
+                for rw_tok, rej_r, tid, ratio_pct in top_rework
+            ]
+            lines.append("- Top rework tasks: " + ", ".join(rw_parts))
+        else:
+            lines.append("- Top rework tasks: none")
+        if cp_sec > 0.0 and cp_path:
+            lines.append(
+                f"- Weighted critical path: {_format_md_code(' -> '.join(cp_path) + f' ({cp_sec:.1f}s)')}"
+            )
+
     lines.extend(["", "## First Recovery Command", ""])
     state_ref = state_path.as_posix()
     first_cmd = f"python -B scripts/pm_track.py --file {state_ref} validate"
@@ -1628,8 +1800,14 @@ def render_handoff_markdown(
 
 def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
     """Generate a plain Markdown handoff snapshot for session recovery."""
+    art_arg = getattr(args, "artifact_dir", None)
     with file_lock(state_path):
         data = load_schedule(state_path)
+        before_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        refresh_schedule_cost_snapshots(data, state_path=state_path, artifact_dir=art_arg)
+        after_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        if after_json != before_json:
+            save_schedule(state_path, data)
 
     cat_arg = getattr(args, "catalog", None)
     if cat_arg:
@@ -1640,6 +1818,7 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
         state_path,
         repo_dir=getattr(args, "repo_dir", None),
         ssh_host=getattr(args, "ssh_host", None),
+        artifact_dir=art_arg,
     )
     out_path = Path(getattr(args, "out", "HANDOFF.md") or "HANDOFF.md")
     atomic_write_text(out_path, markdown)

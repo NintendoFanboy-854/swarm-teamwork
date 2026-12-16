@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -118,6 +119,7 @@ _OBSOLETE_CATALOG_KEYS: dict[str, str] = {
 }
 
 _OLD_PLAYBOOK_REF_RE = re.compile(r"\b([A-Za-z0-9_-]+-playbook\.md)\b", re.IGNORECASE)
+_RESOURCE_LOCK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 
 _OLD_PROGRESS_MARKERS: tuple[tuple[str, str], ...] = (
     ("## 3. Active-Wave Schedule", "use '## 3. Active Wave Tasks'"),
@@ -189,6 +191,9 @@ def check_schedule_schema(path: Path) -> list[str]:
                 conflicts.append(
                     f"{label}: code_rules.{old_key}: obsolete key ({hint})."
                 )
+
+    if "project_overhead" in data and not isinstance(data.get("project_overhead"), dict):
+        conflicts.append(f"{label}: 'project_overhead' must be an object.")
 
     if "request_anchor" in data:
         anchor = data.get("request_anchor")
@@ -287,6 +292,16 @@ def check_schedule_schema(path: Path) -> list[str]:
                 conflicts.append(
                     f"{label}: tasks.{tid}.awaiting_user_decision must be a boolean."
                 )
+            if "resource_lock" in task:
+                rl = task.get("resource_lock")
+                if rl is not None and (not isinstance(rl, str) or not _RESOURCE_LOCK_RE.match(rl)):
+                    conflicts.append(
+                        f"{label}: tasks.{tid}.resource_lock must be null or match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,31}}$."
+                    )
+            if "cost" in task and not isinstance(task.get("cost"), dict):
+                conflicts.append(
+                    f"{label}: tasks.{tid}.cost must be an object."
+                )
             for old_key, hint in _OBSOLETE_TASK_KEYS.items():
                 if old_key in task:
                     conflicts.append(
@@ -337,6 +352,12 @@ def check_schedule_schema(path: Path) -> list[str]:
             if str(ms.get("status") or "").strip().lower() == "completed":
                 conflicts.append(
                     f"{label}: milestones.{mid}.status is 'completed' (use 'closed')."
+                )
+            if "orchestration_overhead" in ms and not isinstance(
+                ms.get("orchestration_overhead"), dict
+            ):
+                conflicts.append(
+                    f"{label}: milestones.{mid}.orchestration_overhead must be an object."
                 )
 
     requirements = data.get("requirements")
@@ -447,6 +468,19 @@ def check_catalog_schema(path: Path) -> list[str]:
                 conflicts.append(
                     f"{label}: models.{mid}.source_tier has invalid value {st!r} (expected 1, 2, or 3)."
                 )
+
+        for rate_key in ("prompt_per_m", "completion_per_m", "cache_read_per_m"):
+            if rate_key in entry and entry.get(rate_key) is not None:
+                rv = entry.get(rate_key)
+                if (
+                    isinstance(rv, bool)
+                    or not isinstance(rv, (int, float))
+                    or not math.isfinite(float(rv))
+                    or float(rv) < 0.0
+                ):
+                    conflicts.append(
+                        f"{label}: models.{mid}.{rate_key} must be a non-negative finite number or null."
+                    )
 
         local_stats = entry.get("local_stats")
         if isinstance(local_stats, dict):
@@ -723,18 +757,19 @@ def _compute_verify_hooks_fingerprint(hooks_file: Path) -> str:
             py_bins[cand] = {"resolved": located}
     scripts_dir = root / "skills" / "swarm-teamwork" / "scripts"
     guard_file = scripts_dir / "swarm_guard.py"
+    guard_policy_file = scripts_dir / "pm_track_lib" / "guard_policy.py"
     run_cmd_file = scripts_dir / "run_guard.cmd"
     run_sh_file = scripts_dir / "run_guard.sh"
     storage_file = scripts_dir / "pm_track_lib" / "storage.py"
     payload = {
         "hooks_sha256": compute_file_sha256(hooks_file) if hooks_file.is_file() else None,
         "swarm_guard_sha256": compute_file_sha256(guard_file) if guard_file.is_file() else None,
+        "guard_policy_sha256": compute_file_sha256(guard_policy_file) if guard_policy_file.is_file() else None,
         "run_guard_cmd_sha256": compute_file_sha256(run_cmd_file) if run_cmd_file.is_file() else None,
         "run_guard_sh_sha256": compute_file_sha256(run_sh_file) if run_sh_file.is_file() else None,
         "storage_sha256": compute_file_sha256(storage_file) if storage_file.is_file() else None,
         "python_path_cache": _inspect_python_path_cache(get_guards_path().parent),
         "platform": sys.platform,
-        "path": os.environ.get("PATH", ""),
         "conda_prefix": os.environ.get("CONDA_PREFIX", ""),
         "python_bins": py_bins,
     }

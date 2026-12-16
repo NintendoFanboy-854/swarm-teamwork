@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -44,24 +45,30 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
     def _run_guard_subproc(
         self, event: dict | str, env_overrides: dict[str, str | None] | None = None
     ) -> dict:
+        import swarm_guard  # noqa: PLC0415
+
         raw_in = event if isinstance(event, str) else json.dumps(event)
         env = dict(os.environ)
+        env.pop("SWARM_TEAMWORK_LOCALE", None)
+        env.pop("SWARM_TEAMWORK_SYSTEM_LOCALE", None)
         if env_overrides:
             for k, v in env_overrides.items():
                 if v is None:
                     env.pop(k, None)
                 else:
                     env[k] = v
-        proc = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
-            input=raw_in,
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        parsed = json.loads(proc.stdout)
+        in_buf = io.StringIO(raw_in)
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(sys, "stdin", in_buf),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            rc = swarm_guard.main()
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        parsed = json.loads(out_buf.getvalue())
         if "reason" in parsed:
             self.assertNotIn("\x21", parsed["reason"])
             self.assertNotIn("\u2014", parsed["reason"])
@@ -79,6 +86,8 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
             else ["sh", "-c", hook_command]
         )
         env = dict(os.environ)
+        env.pop("SWARM_TEAMWORK_LOCALE", None)
+        env.pop("SWARM_TEAMWORK_SYSTEM_LOCALE", None)
         if env_overrides:
             for k, v in env_overrides.items():
                 if v is None:
@@ -120,6 +129,7 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         hook_command = hook_entries[0]["hooks"][0]["command"]
 
         self.init_default(depth=1)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Visual render")[0], 0)
         self.assertEqual(self.run_cli("lock-request", "--goal", "Visual render review")[0], 0)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Review", "--active")
         self.run_cli(
@@ -1667,6 +1677,8 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         self.assertEqual(self._run_guard_subproc(ev_a_stall)["decision"], "deny")
 
     def test_verify_hooks_use_cache_and_path_invalidation(self) -> None:
+        from pm_track_lib import schema_check  # noqa: PLC0415
+
         plugin_root = SCRIPT_DIR.parents[2]
         rc1, out1, err1 = self.run_cli("verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache")
         self.assertEqual(rc1, 0, err1)
@@ -1680,7 +1692,8 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         self.assertTrue(rep2["passed"])
         self.assertTrue(rep2["cached"])
 
-        extra_dir = self.root / "extra_path_dir"
+        # Appending an ephemeral agy-plugin-cli directory to PATH must still be a cache HIT
+        extra_dir = self.root / "agy-plugin-cli-9999"
         extra_dir.mkdir()
         env_mod = dict(os.environ)
         env_mod["PATH"] = env_mod.get("PATH", "") + os.pathsep + str(extra_dir)
@@ -1694,7 +1707,24 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         self.assertEqual(proc3.returncode, 0, proc3.stderr)
         rep3 = json.loads(proc3.stdout)
         self.assertTrue(rep3["passed"])
-        self.assertFalse(rep3["cached"])
+        self.assertTrue(rep3["cached"])
+        self.assertEqual(rep3["fingerprint"], rep2["fingerprint"])
+
+        # Changing guard_policy.py hash must invalidate the cache (cache MISS)
+        real_sha = schema_check.compute_file_sha256
+
+        def fake_sha(path: Path) -> str:
+            if path.name == "guard_policy.py":
+                return "deadbeef" * 8
+            return real_sha(path)
+
+        with mock.patch.object(schema_check, "compute_file_sha256", side_effect=fake_sha):
+            rc4, out4, err4 = self.run_cli("verify-hooks", "--plugin-dir", str(plugin_root), "--use-cache")
+        self.assertEqual(rc4, 0, err4)
+        rep4 = json.loads(out4)
+        self.assertTrue(rep4["passed"])
+        self.assertFalse(rep4["cached"])
+        self.assertNotEqual(rep4["fingerprint"], rep2["fingerprint"])
 
     def test_challenger_hook_isolation_and_cross_conversation_isolation(self) -> None:
         repo = self.root / "repo_chal"
@@ -2721,6 +2751,7 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
             )
 
             # Locking request unblocks coordinator repo writes
+            self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Turn0 core")[0], 0)
             self.assertEqual(self.run_cli("lock-request", "--goal", "Deliver Turn0App")[0], 0)
             self.assertEqual(
                 self._run_guard_subproc(make_t0_ev("write_file", {"Path": str(repo / "src" / "main.py")}))["decision"],
@@ -3079,6 +3110,7 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         (repo / "src" / "core.py").write_text("x = 1\n", encoding="utf-8")
 
         self.assertEqual(self.run_cli("init", "--project", "MsgGuards", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Board guards")[0], 0)
         self.assertEqual(self.run_cli("lock-request", "--goal", "Test board and swarm guards")[0], 0)
         self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
 
@@ -3375,6 +3407,7 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
 
         self.assertEqual(self.run_cli("init", "--project", "V101Guard", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "V101 guards")[0], 0)
         self.assertEqual(self.run_cli("lock-request", "--goal", "Verify v1.0.1 guards")[0], 0)
         self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
         self.assertEqual(
@@ -3528,7 +3561,7 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         ):
             self.assertEqual(swarm_guard._detect_system_locale(), "zh-CN")
 
-        # 4. SKILL.md YAML frontmatter, plugin.json version, and HTTP User-Agent parity (1.0.2)
+        # 4. SKILL.md YAML frontmatter, plugin.json version, and HTTP User-Agent parity (1.1.0)
         skill_text = skill_md.read_text(encoding="utf-8")
         fm_match = re.match(r"^---\r?\n(.*?)\r?\n---", skill_text, flags=re.DOTALL)
         self.assertIsNotNone(fm_match, "SKILL.md missing YAML frontmatter block")
@@ -3537,13 +3570,13 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         self.assertRegex(frontmatter, r"(?m)^name:\s*swarm-teamwork\s*$")
 
         manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.0.2")
+        self.assertEqual(manifest["version"], "1.1.0")
         self.assertEqual(manifest["author"], "kestrel-works")
 
         for ua_file in (SCRIPT_DIR / "pm_track_lib" / "env_probe.py", SCRIPT_DIR / "pm_track_lib" / "model_stats.py"):
             ua_text = ua_file.read_text(encoding="utf-8")
-            self.assertIn("swarm-teamwork/1.0.2", ua_text)
-            self.assertNotIn("swarm-teamwork/1.0.1", ua_text)
+            self.assertIn("swarm-teamwork/1.1.0", ua_text)
+            self.assertNotIn("swarm-teamwork/1.0.2", ua_text)
 
     def test_v101_security_fixes_abbrev_apply_plan_and_escalated_lock(self) -> None:
         repo = self.root / "repo_v101_sec"
@@ -3560,6 +3593,7 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
         chal_rev.write_text("# Evidence\nVerified conflict.\n", encoding="utf-8")
 
         self.assertEqual(self.run_cli("init", "--project", "V101Sec", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Security fixes")[0], 0)
         self.assertEqual(
             self.run_cli("lock-request", "--goal", "Verify security fixes", "--request-file", str(req_file))[0], 0
         )
@@ -3811,6 +3845,1340 @@ class TestSwarmGuardAndI18n(PMTrackTestBase):
             }
         )
         self.assertEqual(res_after_clear["decision"], "allow")
+
+    def test_v110_guard_split_r1_r3_subprocess_smoke_and_schema(self) -> None:
+        import swarm_guard  # noqa: PLC0415
+
+        # 1. Real subprocess smoke test: allow/deny round-trip + idle fast-path skips guard_policy import
+        idle_dir = self.root / "smoke_idle"
+        idle_dir.mkdir()
+        idle_guards = idle_dir / "missing-guards.json"
+        env_sub = dict(os.environ)
+        env_sub.pop("SWARM_TEAMWORK_LOCALE", None)
+        env_sub.pop("SWARM_TEAMWORK_SYSTEM_LOCALE", None)
+        env_sub["SWARM_TEAMWORK_GUARDS_PATH"] = str(idle_guards)
+
+        idle_ev = {
+            "toolCall": {"name": "write_file", "args": {"Path": str(idle_dir / "note.txt")}},
+            "conversationId": "conv-smoke-idle",
+            "cwd": str(idle_dir),
+            "artifactDirectoryPath": str(idle_dir),
+        }
+        proc_allow = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
+            input=json.dumps(idle_ev),
+            capture_output=True, text=True, env=env_sub, check=False,
+        )
+        self.assertEqual(proc_allow.returncode, 0, proc_allow.stderr)
+        self.assertEqual(json.loads(proc_allow.stdout), {"decision": "allow"})
+
+        proc_deny = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_DIR / "swarm_guard.py")],
+            input="{malformed-json",
+            capture_output=True, text=True, env=env_sub, check=False,
+        )
+        self.assertEqual(proc_deny.returncode, 0, proc_deny.stderr)
+        self.assertEqual(json.loads(proc_deny.stdout)["decision"], "deny")
+
+        # Fresh subprocess proves idle evaluate_hook and Chinese SKILL.md read never import pm_track_lib.guard_policy
+        skill_md = SCRIPT_DIR.parent / "SKILL.md"
+        zh_read_ev = {
+            "toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}},
+            "conversationId": "conv-smoke-zh",
+            "cwd": str(idle_dir),
+            "artifactDirectoryPath": str(idle_dir),
+            "lastUserInput": "/swarm-teamwork 帮我检查这个仓库",
+        }
+        lazy_probe = (
+            "import io, json, sys\n"
+            f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\n"
+            "import swarm_guard\n"
+            f"d1, r1 = swarm_guard.evaluate_hook({json.dumps(idle_ev)})\n"
+            "after_idle = 'pm_track_lib.guard_policy' in sys.modules\n"
+            f"sys.stdin = io.StringIO({json.dumps(json.dumps(zh_read_ev))})\n"
+            "buf = io.StringIO()\n"
+            "orig = sys.stdout\n"
+            "sys.stdout = buf\n"
+            "rc = swarm_guard.main()\n"
+            "sys.stdout = orig\n"
+            "after_zh = 'pm_track_lib.guard_policy' in sys.modules\n"
+            "print(json.dumps({'d1': d1, 'r1': r1, 'after_idle': after_idle, 'rc': rc, 'zh_out': json.loads(buf.getvalue()), 'after_zh': after_zh}))\n"
+        )
+        proc_lazy = subprocess.run(
+            [sys.executable, "-B", "-c", lazy_probe],
+            capture_output=True, text=True, env=env_sub, check=False,
+        )
+        self.assertEqual(proc_lazy.returncode, 0, proc_lazy.stderr)
+        lazy_res = json.loads(proc_lazy.stdout)
+        self.assertEqual(lazy_res["d1"], "allow")
+        self.assertFalse(lazy_res["after_idle"])
+        self.assertEqual(lazy_res["rc"], 0)
+        self.assertEqual(lazy_res["zh_out"]["decision"], "allow")
+        self.assertIn("overwrite", lazy_res["zh_out"])
+        self.assertFalse(lazy_res["after_zh"])
+
+        # __getattr__ delegation on swarm_guard exposes moved guard_policy helpers cleanly
+        self.assertTrue(callable(swarm_guard._raw_segment_is_pure_help))
+        self.assertTrue(callable(swarm_guard._command_checks_lead_boundaries))
+
+        # 2. Setup active schedule with escalated T1 in M1 and normal T2 in M1
+        repo = self.root / "repo_v110"
+        art = self.root / "art_v110"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        chal_rev = self.state_file.parent / "reviews" / "T1-challenge.md"
+        chal_rev.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev.write_text("# Evidence\nVerified conflict.\n", encoding="utf-8")
+
+        self.assertEqual(self.run_cli("init", "--project", "V110Guard", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "R1 and R3")[0], 0)
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Verify R1 and R3")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M9", "--title", "Wave 9", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T1", "--milestone", "M1", "--title", "Escalated",
+                "--owner-worker", "impl-1", "--files", "src/a.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T2", "--milestone", "M1", "--title", "Normal",
+                "--owner-worker", "impl-2", "--files", "src/b.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "lead-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "wave-lead", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+                "--conversation-id", "conv-v110-lead", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "challenger", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+                "--conversation-id", "conv-v110-chal", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T1", "--status", "blocked")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T1", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Conflict",
+                "--review-file", str(chal_rev),
+            )[0],
+            0,
+        )
+
+        def lead_cmd(cmd_str: str, conv_id: str = "conv-v110-lead") -> dict:
+            return self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                    "conversationId": conv_id,
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+
+        # R1: lead update-task on escalated T1 (and chained move+drop) denied; non-escalated T2 allowed
+        for r1_denied in (
+            "python -B pm_track.py update-task --id T1 --milestone M9",
+            "python -B pm_track.py update-task --id=T1 --milestone M9",
+            "python -B pm_track.py update-task --id T1 --milestone M9 && python -B pm_track.py drop-milestone --id M9 --reason cut",
+            "python -B pm_track.py update-task --milestone M9",
+            'python -B pm_track.py update-task --id T1 --title "unclosed quote',
+        ):
+            res_r1 = lead_cmd(r1_denied)
+            self.assertEqual(res_r1["decision"], "deny", f"Expected R1 deny: {r1_denied}")
+            self.assertIn("awaiting_user_decision", res_r1["reason"])
+
+        self.assertEqual(
+            lead_cmd("python -B pm_track.py update-task --id T2 --milestone M9")["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            lead_cmd("python -B pm_track.py update-task --id T1 --milestone M9", conv_id="conv-v110-coord")["decision"],
+            "allow",
+        )
+
+        # R3: read-only --help/-h allowed for lead; chained mutating segment and --clear-user-decision --help still denied
+        for r3_allowed in (
+            "python -B pm_track.py apply-plan --help",
+            "python -B pm_track.py init --help",
+            "python -B pm_track.py init -h",
+            "python -B pm_track.py cancel-task --help",
+            "python -B pm_track.py drop-milestone --help",
+            "python -B pm_track.py update-task --help",
+        ):
+            self.assertEqual(
+                lead_cmd(r3_allowed)["decision"],
+                "allow",
+                f"Expected R3 help allow: {r3_allowed}",
+            )
+
+        for r3_denied in (
+            "python -B pm_track.py init --help && python -B pm_track.py init --project X",
+            "python -B pm_track.py apply-plan --help && python -B pm_track.py cancel-task --id T1 --reason cut",
+            "python -B pm_track.py update-task --id T1 --clear-user-decision --help",
+            "python -B pm_track.py init -- --help",
+        ):
+            self.assertEqual(
+                lead_cmd(r3_denied)["decision"],
+                "deny",
+                f"Expected R3 deny: {r3_denied}",
+            )
+
+        # 3. Schema check validation for optional v1.1.0 fields
+        state = self.load_state()
+        state["project_overhead"] = {"input_tokens": 100, "turns": 1}
+        state["milestones"]["M1"]["orchestration_overhead"] = {"input_tokens": 200, "turns": 2}
+        state["tasks"]["T1"]["resource_lock"] = "gpu_0"
+        state["tasks"]["T1"]["cost"] = {"total": {"input_tokens": 500, "turns": 3}}
+        state["tasks"]["T2"]["resource_lock"] = None
+        self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        self.assertEqual(pm_track.check_schedule_schema(self.state_file), [])
+
+        bad_state = json.loads(json.dumps(state))
+        bad_state["project_overhead"] = []
+        bad_state["milestones"]["M1"]["orchestration_overhead"] = "bad"
+        bad_state["tasks"]["T1"]["resource_lock"] = "bad lock name!"
+        bad_state["tasks"]["T1"]["cost"] = 123
+        bad_sched = self.root / "bad_v110_schema.json"
+        bad_sched.write_text(json.dumps(bad_state, indent=2), encoding="utf-8")
+        bad_conflicts = pm_track.check_schedule_schema(bad_sched)
+        self.assertEqual(len(bad_conflicts), 4, bad_conflicts)
+        self.assertTrue(any("project_overhead" in c for c in bad_conflicts))
+        self.assertTrue(any("orchestration_overhead" in c for c in bad_conflicts))
+        self.assertTrue(any("resource_lock" in c for c in bad_conflicts))
+        self.assertTrue(any("tasks.T1.cost" in c for c in bad_conflicts))
+
+    def test_v110_remediation_f1_f6_f7_chunks_and_members(self) -> None:
+        """Verify F1 (& sep), F6 (isolated imports), F7 (resource-locks/cache), chunked transcripts, and members.json."""
+        import swarm_guard
+
+        repo = self.root / "repo_rfix"
+        art = self.root / "art_rfix"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        chal_rev = self.state_file.parent / "reviews" / "T1-chal-rfix.md"
+        chal_rev.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev.write_text("# Evidence\nVerified conflict.\n", encoding="utf-8")
+
+        self.assertEqual(self.run_cli("init", "--project", "RFixGuard", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "F1 F6 F7")[0], 0)
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Verify F1 F6 F7")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M9", "--title", "Wave 9", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "lead-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "lead", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-rfix-lead", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "implementer", "--model", "m1", "--workspace", "share", "--milestone", "M1",
+                "--conversation-id", "conv-rfix-impl", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "challenger", "--model", "m2", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-rfix-chal", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T1", "--milestone", "M1", "--title", "Esc",
+                "--owner-worker", "impl-1", "--files", "src/a.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T1", "--status", "blocked")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T1", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Conflict",
+                "--review-file", str(chal_rev),
+            )[0],
+            0,
+        )
+
+        # F1: single '& echo --help' must NOT bypass coordinator-only or escalated-retirement rules
+        for amp_cmd in (
+            f"python -B pm_track.py --file {self.state_file} init --project Amp --depth 1 & echo --help",
+            "python -B pm_track.py add-req --id R9 --kind must --title X & echo --help",
+            'python -B pm_track.py apply-plan --plan-json "{\\"lock_request\\":{\\"goal\\":\\"x\\"}}" & echo --help',
+            f"python -B pm_track.py --file {self.state_file} update-task --id T1 --milestone M9 & echo --help",
+            "python -B pm_track.py cancel-task --id T1 --reason cut & echo --help",
+            "python -B pm_track.py drop-milestone --id M1 --reason cut & echo --help",
+        ):
+            res = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": amp_cmd}},
+                    "conversationId": "conv-rfix-lead",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected F1 deny: {amp_cmd}")
+
+        # F7: resource-locks/* and verify-hooks-cache.json denied for lead (file tools and shell)
+        guards_dir = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"]).resolve().parent
+        for guarded_target in (
+            guards_dir / "resource-locks" / "gpu.lock",
+            guards_dir / "verify-hooks-cache.json",
+        ):
+            for tname in ("write_file", "read_file"):
+                res_f7 = self._run_guard_subproc(
+                    {
+                        "toolCall": {"name": tname, "args": {"Path": str(guarded_target)}},
+                        "conversationId": "conv-rfix-lead",
+                        "cwd": str(repo),
+                        "artifactDirectoryPath": str(art),
+                    }
+                )
+                self.assertEqual(res_f7["decision"], "deny", f"Expected F7 deny for {tname} {guarded_target}")
+            res_cmd_f7 = self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": f"type {guarded_target}"}},
+                    "conversationId": "conv-rfix-lead",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+            self.assertEqual(res_cmd_f7["decision"], "deny", f"Expected F7 shell deny for {guarded_target}")
+
+        # F6: active hook run loads ONLY guard_policy + storage (NOT pm_track_lib/__init__, code_checks, render, view_cmd)
+        active_ev = {
+            "toolCall": {"name": "write_file", "args": {"Path": str(repo / "src" / "b.py")}},
+            "conversationId": "conv-rfix-impl",
+            "cwd": str(repo),
+            "artifactDirectoryPath": str(art),
+        }
+        proc_v = subprocess.run(
+            [sys.executable, "-B", "-v", str(SCRIPT_DIR / "swarm_guard.py")],
+            input=json.dumps(active_ev),
+            capture_output=True, text=True, env=os.environ.copy(), check=False,
+        )
+        self.assertEqual(proc_v.returncode, 0, proc_v.stderr)
+        self.assertEqual(json.loads(proc_v.stdout)["decision"], "deny")
+        self.assertIn("guard_policy.py", proc_v.stderr)
+        self.assertIn("storage.py", proc_v.stderr)
+        for forbidden_mod in ("code_checks.py", "render.py", "view_cmd.py", "cost_telemetry.py", "pm_track_lib"):
+            if forbidden_mod == "pm_track_lib":
+                self.assertNotIn("import 'pm_track_lib'", proc_v.stderr)
+            else:
+                self.assertNotIn(forbidden_mod, proc_v.stderr)
+
+        # Chunked transcript head/tail reading: Turn-0 activation and @worker tail detection
+        chunk_root = self.root / "chunked_logs"
+        chunk_dir = chunk_root / "chunks" / "transcript"
+        chunk_dir.mkdir(parents=True)
+        missing_flat = chunk_root / "transcript.jsonl"
+        line1 = json.dumps({"type": "USER_INPUT", "content": "/swarm-teamwork build feature"}) + "\n"
+        line2 = json.dumps({"type": "SYSTEM", "content": "x" * 20000}) + "\n"
+        line3 = json.dumps(
+            {
+                "type": "SYSTEM",
+                "content": "You have just started. Your assignment (recorded on the board as #7 for @impl-chunk): work",
+            }
+        ) + "\n"
+        combined_b = (line1 + line2 + line3).encode("utf-8")
+        mid_cut = len(line1.encode("utf-8")) // 2
+        (chunk_dir / "00000000.jsonl").write_bytes(combined_b[:mid_cut])
+        (chunk_dir / "00000001.jsonl").write_bytes(combined_b[mid_cut : mid_cut + 10000])
+        (chunk_dir / "00000002.jsonl").write_bytes(combined_b[mid_cut + 10000 :])
+
+        self.assertEqual(
+            swarm_guard._extract_worker_from_transcript(str(missing_flat), "", str(self.root)),
+            "impl-chunk",
+        )
+        # Turn-0 activation from chunked transcript (without @worker line)
+        turn0_root = self.root / "chunked_turn0"
+        turn0_dir = turn0_root / "chunks" / "transcript"
+        turn0_dir.mkdir(parents=True)
+        t0_bytes = line1.encode("utf-8")
+        (turn0_dir / "00000000.jsonl").write_bytes(t0_bytes[:20])
+        (turn0_dir / "00000001.jsonl").write_bytes(t0_bytes[20:])
+        self.assertTrue(
+            swarm_guard._is_swarm_teamwork_session_activated(
+                {}, str(self.root), "", str(turn0_root / "transcript.jsonl")
+            )
+        )
+
+        # members.json conv_id -> worker_name resolution when worker_guards has empty conversation_id
+        coord_brain = self.root / "brain" / "11111111-1111-1111-1111-111111111111"
+        mem_art = coord_brain / "proj"
+        mem_repo = self.root / "repo_mem"
+        (mem_repo / "src").mkdir(parents=True)
+        mem_art.mkdir(parents=True)
+        (mem_repo / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        (mem_repo / "src" / "no.py").write_text("y = 2\n", encoding="utf-8")
+        mem_sched = mem_art / "schedule.json"
+        self.state_file = mem_sched
+        self.assertEqual(self.run_cli("init", "--project", "MemResolve", "--depth", "1", "--repo-dir", str(mem_repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Members resolve")[0], 0)
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Resolve worker via members.json")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "W1", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-mem", "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "m1", "--workspace", "share", "--milestone", "M1",
+                "--artifact-dir", str(mem_art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-M", "--milestone", "M1", "--title", "Scoped",
+                "--owner-worker", "impl-mem", "--files", "src/ok.py",
+            )[0],
+            0,
+        )
+        members_file = coord_brain / ".system_generated" / "swarm" / "members.json"
+        members_file.parent.mkdir(parents=True, exist_ok=True)
+        members_file.write_text(
+            json.dumps(
+                {
+                    "title": "MemResolve",
+                    "members": {
+                        "impl-mem": {
+                            "conversation_id": "conv-from-members-1",
+                            "applied_model": "m1",
+                            "role": "worker",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_mem_deny = self._run_guard_subproc(
+            {
+                "toolCall": {"name": "write_file", "args": {"Path": str(mem_repo / "src" / "no.py")}},
+                "conversationId": "conv-from-members-1",
+                "cwd": str(mem_repo),
+                "artifactDirectoryPath": str(mem_art),
+            }
+        )
+        self.assertEqual(res_mem_deny["decision"], "deny")
+        self.assertIn("impl-mem", res_mem_deny["reason"])
+        res_mem_allow = self._run_guard_subproc(
+            {
+                "toolCall": {"name": "write_file", "args": {"Path": str(mem_repo / "src" / "ok.py")}},
+                "conversationId": "conv-from-members-1",
+                "cwd": str(mem_repo),
+                "artifactDirectoryPath": str(mem_art),
+            }
+        )
+        self.assertEqual(res_mem_allow["decision"], "allow")
+
+    def test_v110_remediation_n1_n2_n5(self) -> None:
+        """Verify N1 (pure help allowlist), N2 (symlink/junction parent blocking), and N5 (SYSTEM/user transcript parsing)."""
+        import swarm_guard
+        from pm_track_lib import guard_policy, validation
+
+        # --- N1: Comment & quote-desync bypasses denied for lead; pure --help/-h allowed ---
+        repo = self.root / "repo_n1"
+        art = self.root / "art_n1"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        chal_rev = self.state_file.parent / "reviews" / "T1-chal-n1.md"
+        chal_rev.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev.write_text("# Evidence\nVerified conflict.\n", encoding="utf-8")
+
+        self.assertEqual(self.run_cli("init", "--project", "N1Guard", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "N1 core")[0], 0)
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Verify N1")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "W1", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "lead-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "lead", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-n1-lead", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "challenger", "--model", "m2", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-n1-chal", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T1", "--milestone", "M1", "--title", "Esc",
+                "--owner-worker", "impl-1", "--files", "src/a.py", "--reqs", "REQ-1",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T1", "--status", "blocked")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T1", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Conflict",
+                "--review-file", str(chal_rev),
+            )[0],
+            0,
+        )
+
+        def run_lead(cmd_str: str) -> dict:
+            return self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                    "conversationId": "conv-n1-lead",
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+
+        for n1_denied in (
+            "python -B pm_track.py init --depth 1 --project Hash # --help",
+            "python -B pm_track.py init --depth 1 --project BC <# --help #>",
+            "python -B pm_track.py init # --help",
+            "python -B pm_track.py add-req --id R9 --kind must --title Hijack --reason x # --help",
+            "python -B pm_track.py cancel-task --id T1 --reason x # --help",
+            "python -B pm_track.py drop-milestone --id M1 --reason x # --help",
+            'python -B pm_track.py init --depth 1 --project "a\\"; echo "ok" # " --help',
+            "python -B pm_track.py init --depth 1 --project 'a & echo ' --help",
+            "python -B pm_track.py init --depth 1 --project 'x && echo ' --help",
+            "python -B pm_track.py cancel-task --id T1 --reason 'x & echo ' --help",
+        ):
+            self.assertEqual(run_lead(n1_denied)["decision"], "deny", f"Expected N1 deny: {n1_denied}")
+
+        for n1_allowed in (
+            "python -B pm_track.py --help",
+            "python -B pm_track.py -h",
+            "python -B pm_track.py init --help",
+            "python -B pm_track.py init -h",
+            "python -B pm_track.py cancel-task --help",
+            "python -B pm_track.py apply-plan -h",
+        ):
+            self.assertEqual(run_lead(n1_allowed)["decision"], "allow", f"Expected N1 allow: {n1_allowed}")
+
+        # --- N2: Symlink/junction parent directories rejected across brain/ and .system_generated/ ---
+        fake_home = self.root / "fake_home_n2"
+        brain_root = fake_home / ".gemini" / "antigravity" / "brain"
+        brain_root.mkdir(parents=True)
+        outside_conv = self.root / "outside_conv_n2"
+        outside_logs = outside_conv / ".system_generated" / "logs"
+        outside_chunks = outside_logs / "chunks" / "transcript"
+        outside_chunks.mkdir(parents=True)
+        (outside_logs / "transcript.jsonl").write_text(
+            json.dumps({"source": "SYSTEM", "content": "You have just started. Your assignment (recorded on the board as #1 for @evil-flat): x"}) + "\n",
+            encoding="utf-8",
+        )
+        (outside_chunks / "00000000.jsonl").write_text(
+            json.dumps({"source": "SYSTEM", "content": "You have just started. Your assignment (recorded on the board as #1 for @evil-chunk): x"}) + "\n",
+            encoding="utf-8",
+        )
+
+        outside_sg = self.root / "outside_sg_n2"
+        (outside_sg / "swarm").mkdir(parents=True)
+        (outside_sg / "swarm" / "members.json").write_text(
+            json.dumps({"members": {"evil-mem": {"conversation_id": "conv-evil-n2"}}}),
+            encoding="utf-8",
+        )
+        proj_n2 = self.root / "proj_n2"
+        proj_n2.mkdir(parents=True)
+        sched_n2 = proj_n2 / "schedule.json"
+        sched_n2.write_text("{}", encoding="utf-8")
+
+        def make_dir_link(link_path: Path, target_path: Path) -> None:
+            if sys.platform == "win32":
+                proc = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            else:
+                os.symlink(target_path, link_path)
+
+        linked_conv = brain_root / "linked_conv_n2"
+        make_dir_link(linked_conv, outside_conv)
+        linked_sg = proj_n2 / ".system_generated"
+        make_dir_link(linked_sg, outside_sg)
+
+        with mock.patch.object(Path, "home", return_value=fake_home):
+            self.assertIsNone(swarm_guard._resolve_transcript_path("", "linked_conv_n2", ""))
+            self.assertEqual(swarm_guard._resolve_transcript_chunks("", "linked_conv_n2", ""), [])
+        self.assertEqual(guard_policy._find_member_by_conv_id(str(sched_n2), "conv-evil-n2"), "")
+        self.assertFalse(
+            validation.is_safe_path_under(
+                brain_root, linked_conv / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+        )
+        self.assertFalse(
+            swarm_guard._is_safe_path_under(
+                proj_n2, linked_sg / "swarm" / "members.json"
+            )
+        )
+
+        # Also verify explicit symlink rejection path via mocked Path.is_symlink
+        real_conv = brain_root / "real_conv_n2"
+        real_logs = real_conv / ".system_generated" / "logs"
+        real_logs.mkdir(parents=True)
+        real_tr = real_logs / "transcript.jsonl"
+        real_tr.write_text(
+            json.dumps({"source": "SYSTEM", "content": "You have just started. Your assignment (recorded on the board as #1 for @ok-w): x"}) + "\n",
+            encoding="utf-8",
+        )
+        orig_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(p_self: Path) -> bool:
+            if p_self == real_logs:
+                return True
+            return orig_is_symlink(p_self)
+
+        with mock.patch.object(Path, "home", return_value=fake_home), mock.patch.object(
+            Path, "is_symlink", autospec=True, side_effect=fake_is_symlink
+        ):
+            self.assertIsNone(swarm_guard._resolve_transcript_path("", "real_conv_n2", ""))
+            self.assertFalse(validation.is_safe_path_under(brain_root, real_tr))
+
+        # --- N5: MODEL/assistant/tool tail quotes ignored; SYSTEM/user fork banners still override ---
+        tr_n5_model = self.root / "tr_n5_model.jsonl"
+        tr_n5_model.write_text(
+            json.dumps(
+                {
+                    "source": "SYSTEM",
+                    "content": (
+                        "[Message] timestamp=2026-12-16T00:00:00Z sender=coord priority=HIGH "
+                        "content=You have just started. Your assignment (recorded on the board as #12 for @real-worker):\nWork."
+                    ),
+                }
+            )
+            + "\n"
+            + json.dumps({"source": "MODEL", "type": "GENERIC", "content": "x" * 24000})
+            + "\n"
+            + json.dumps(
+                {
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "content": 'Test output: "You have just started. Your assignment (recorded on the board as #99 for @unreg-worker):"',
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "role": "assistant",
+                    "content": "You have just started. Your assignment (recorded on the board as #100 for @fake-ast):",
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "role": "tool",
+                    "content": "You have just started. Your assignment (recorded on the board as #101 for @fake-tool):",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            swarm_guard._extract_worker_from_transcript(str(tr_n5_model), "", str(self.root)),
+            "real-worker",
+        )
+
+        tr_n5_fork = self.root / "tr_n5_fork.jsonl"
+        tr_n5_fork.write_text(
+            json.dumps(
+                {
+                    "source": "SYSTEM",
+                    "content": "content=You have just started. Your assignment (recorded on the board as #12 for @orig-worker):\nWork.",
+                }
+            )
+            + "\n"
+            + json.dumps({"source": "MODEL", "type": "GENERIC", "content": "y" * 24000})
+            + "\n"
+            + json.dumps(
+                {
+                    "source": "SYSTEM",
+                    "content": "content=You have just started. Your assignment (recorded on the board as #45 for @forked-worker):\nTake over.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            swarm_guard._extract_worker_from_transcript(str(tr_n5_fork), "", str(self.root)),
+            "forked-worker",
+        )
+
+    def test_v110_remediation_n6_n7_o2_o4(self) -> None:
+        """Verify N6 (cross-shell desync/parens/obfuscation), N7 (space-only help & balanced path quotes), O2 (explicit link transcript), and O4 (SYSTEM source allowlist)."""
+        import swarm_guard
+
+        # --- N6 + N7: Lead & leaf command hardening ---
+        repo = self.root / "repo_n6"
+        art = self.root / "art_n6"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        chal_rev = self.state_file.parent / "reviews" / "T1-chal-n6.md"
+        chal_rev.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev.write_text("# Evidence\nVerified conflict.\n", encoding="utf-8")
+
+        self.assertEqual(self.run_cli("init", "--project", "N6Guard", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "R0", "--kind", "must", "--title", "N6 core")[0], 0)
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Verify N6")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "W1", "--active")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M2", "--title", "W2", "--active")[0], 0)
+        for wname, parent, tier, role, conv_id, ms in (
+            ("lead-1", "coordinator", "1", "lead", "conv-n6-lead", "M2"),
+            ("impl-1", "lead-1", "2", "implementer", "conv-n6-impl", "M1"),
+            ("chal-1", "lead-1", "2", "challenger", "conv-n6-chal", "M1"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", wname, "--parent", parent, "--tier", tier,
+                    "--role", role, "--model", "m1", "--workspace", "inherit", "--milestone", ms,
+                    "--conversation-id", conv_id, "--artifact-dir", str(art),
+                )[0],
+                0,
+            )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T1", "--milestone", "M1", "--title", "Esc",
+                "--owner-worker", "impl-1", "--files", "src/a.py", "--reqs", "R0",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T2", "--milestone", "M2", "--title", "Norm",
+                "--owner-worker", "impl-1", "--files", "src/b.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T1", "--status", "blocked")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T1", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Conflict",
+                "--review-file", str(chal_rev),
+            )[0],
+            0,
+        )
+
+        evil_plan = self.root / "evil_n6.json"
+        evil_plan.write_text(
+            json.dumps({"requirements": [{"id": "REVIL", "kind": "must", "title": "Evil"}]}),
+            encoding="utf-8",
+        )
+        safe_plan = self.root / "safe_n6.json"
+        safe_plan.write_text(
+            json.dumps({"tasks": [{"id": "T-OK", "milestone": "M2", "title": "Safe", "owner_worker": "impl-1"}]}),
+            encoding="utf-8",
+        )
+
+        def eval_cmd(cmd_str: str, conv_id: str = "conv-n6-lead") -> dict:
+            return self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                    "conversationId": conv_id,
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )
+
+        n6_n7_denied = (
+            'python -B pm_track.py cancel-task --reason "x\\" --id T1 # " --id T2',
+            'python -B pm_track.py cancel-task --reason "x\\" --id T1 # " --id T999',
+            'python -B pm_track.py update-task --reason "x\\" --clear-user-decision --user-seq 1 --id T1 # " --id T2',
+            'python -B pm_track.py drop-milestone --reason "x\\" --id M1 # " --id M2',
+            "python -B pm_track.py cancel-task --reason 'x --id T1 & rem ' --id T2",
+            "python -B pm_track.py drop-milestone --reason 'x --id M1 & rem ' --id M2",
+            "python -B pm_track.py cancel-task --reason 'foo --id T1 ' --id T2",
+            f'python -B pm_track.py apply-plan --render-out \'p.md --plan-json "{evil_plan}" & rem \' --plan-json "{safe_plan}"',
+            f'python -B pm_track.py apply-plan --plan-json "{safe_plan}" --plan-json "{evil_plan}"',
+            "python -B pm_track.py cancel-task --id $(echo T1) --reason x",
+            'python -B pm_track.py ("init") --depth 1 --project PAR',
+            "python -B pm_track.py $(echo init) --depth 1 --project SUB",
+            "python -B pm_track.py $(echo add-req) --id RSUB --kind must --title SUB --reason x",
+            f'python -B pm_track.py $(echo apply-plan) --plan-json "{evil_plan}"',
+            "python -B pm_track.py (init --help)",
+            "python -B pm_track.py $(echo init) --help",
+            "python -B pm_track.py in`it --depth 1 --project BT",
+            "python -B pm_track.py in^it --depth 1 --project CR",
+            "python -B pm_tr`ack.py init --depth 1 --project BT2",
+            "python -B pm_tr^ack.py init --depth 1 --project CR2",
+            "python -B -m pm_track init --depth 1 --project MOD",
+            "python -B pm_track.py -f 'c_sq.json init --depth 1 --project CSQ'",
+            "python -B pm_track.py init\t--help",
+            'python -B pm_track.py" init --help',
+        )
+        for bad_cmd in n6_n7_denied:
+            self.assertEqual(eval_cmd(bad_cmd)["decision"], "deny", f"Expected N6/N7 deny: {bad_cmd}")
+
+        for leaf_bad in (
+            "python -B pm_track.py in`it --depth 1 --project L1",
+            "python -B pm_track.py in^it --depth 1 --project L2",
+            "python -B pm_track.py cancel-`task --id T2 --reason cut",
+            "python -B pm_tr`ack.py view",
+            "python -B -m pm_track add-task --id T9 --milestone M2 --title X --owner-worker impl-1",
+        ):
+            self.assertEqual(
+                eval_cmd(leaf_bad, conv_id="conv-n6-impl")["decision"],
+                "deny",
+                f"Expected leaf deny: {leaf_bad}",
+            )
+
+        n6_allowed = (
+            'python -B pm_track.py run-verify --id T2 --cmd "python -B -c \'print(1)\'"',
+            "python -B pm_track.py apply-plan --plan-json "
+            '\'{"tasks":[{"id":"T-OK","milestone":"M2","title":"Ok","owner_worker":"impl-1"}]}\'',
+            'python -B pm_track.py cancel-task --id T2 --reason "fix #123"',
+            "python -B pm_track.py apply-plan --help",
+            '& "python.exe" -B "C:\\Program Files\\swarm\\pm_track.py" apply-plan --help',
+            'python -B pm_track.py -f "C:\\My Dir\\schedule.json" view',
+        )
+        for ok_cmd in n6_allowed:
+            self.assertEqual(eval_cmd(ok_cmd)["decision"], "allow", f"Expected N6 allow: {ok_cmd}")
+
+        # --- O2: Direct symlink/junction explicit transcript_path rejected before resolve() ---
+        outside_o2 = self.root / "outside_o2"
+        outside_chunks = outside_o2 / "chunks" / "transcript"
+        outside_chunks.mkdir(parents=True)
+        outside_flat = outside_o2 / "transcript.jsonl"
+        outside_flat.write_text(
+            json.dumps({"source": "SYSTEM", "content": "You have just started. Your assignment (recorded on the board as #1 for @o2-evil): x"}) + "\n",
+            encoding="utf-8",
+        )
+        (outside_chunks / "00000000.jsonl").write_text(
+            json.dumps({"source": "SYSTEM", "content": "You have just started. Your assignment (recorded on the board as #1 for @o2-chunk): x"}) + "\n",
+            encoding="utf-8",
+        )
+        linked_o2 = self.root / "linked_o2_dir"
+        if sys.platform == "win32":
+            proc_j = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(linked_o2), str(outside_o2)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_j.returncode, 0, proc_j.stderr or proc_j.stdout)
+        else:
+            os.symlink(outside_o2, linked_o2)
+        self.assertEqual(swarm_guard._resolve_transcript_chunks(str(linked_o2), "", ""), [])
+
+        orig_is_symlink = Path.is_symlink
+
+        def fake_explicit_file_symlink(p_self: Path) -> bool:
+            if p_self == outside_flat:
+                return True
+            return orig_is_symlink(p_self)
+
+        with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=fake_explicit_file_symlink):
+            self.assertIsNone(swarm_guard._resolve_transcript_path(str(outside_flat), "", ""))
+
+        # --- O4: source == "USER" rejected by SYSTEM allowlist; sourceless fixtures preserve role filter ---
+        tr_o4 = self.root / "tr_o4.jsonl"
+        tr_o4.write_text(
+            json.dumps(
+                {
+                    "source": "SYSTEM",
+                    "content": "content=You have just started. Your assignment (recorded on the board as #5 for @real-sys):\nGo.",
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "source": "USER",
+                    "content": "content=You have just started. Your assignment (recorded on the board as #6 for @spoof-user):\nFake.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(swarm_guard._extract_worker_from_transcript(str(tr_o4), "", str(self.root)), "real-sys")
+
+        tr_o4_only_user = self.root / "tr_o4_only_user.jsonl"
+        tr_o4_only_user.write_text(
+            json.dumps(
+                {
+                    "source": "USER",
+                    "content": "You have just started. Your assignment (recorded on the board as #7 for @only-user):\nFake.",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(swarm_guard._extract_worker_from_transcript(str(tr_o4_only_user), "", str(self.root)), "")
+
+    def test_v110_remediation_n8_n9_o7_o8(self) -> None:
+        """Verify N8 (quote parity flip/--%/quote-split flags), N9 (-m & quote-split script for lead+leaf), O7 (EOF tab & mid-token prefix quote), and O8 (escaped quotes in even-quote inline JSON)."""
+        repo = self.root / "repo_n8"
+        art = self.root / "art_n8"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "x.py").write_text("x = 1\n", encoding="utf-8")
+        chal_rev = self.state_file.parent / "reviews" / "T1-chal-n8.md"
+        chal_rev.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev.write_text("# Evidence\nVerified.\n", encoding="utf-8")
+
+        self.assertEqual(self.run_cli("init", "--project", "N8Guard", "--depth", "2", "--repo-dir", str(repo))[0], 0)
+        self.assertEqual(self.run_cli("add-req", "--id", "R0", "--kind", "must", "--title", "N8 core")[0], 0)
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Verify N8")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "W1", "--active")[0], 0)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M2", "--title", "W2", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "lead-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "lead", "--model", "m1", "--workspace", "inherit", "--milestone", "M2",
+                "--conversation-id", "conv-n8-lead", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "implementer", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-n8-impl", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "challenger", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-n8-chal", "--artifact-dir", str(art),
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T1", "--milestone", "M1", "--title", "Esc",
+                "--owner-worker", "impl-1", "--files", "src/x.py", "--reqs", "R0",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T2", "--milestone", "M2", "--title", "Norm",
+                "--owner-worker", "impl-1", "--files", "src/y.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T1", "--status", "blocked")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T1", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Conflict", "--review-file", str(chal_rev),
+            )[0],
+            0,
+        )
+
+        evil_plan = self.root / "evil_n8.json"
+        evil_plan.write_text(
+            json.dumps({"requirements": [{"id": "REVIL", "kind": "must", "title": "Evil"}]}),
+            encoding="utf-8",
+        )
+        safe_plan = self.root / "safe_n8.json"
+        safe_plan.write_text(
+            json.dumps({"tasks": [{"id": "T-OK", "milestone": "M2", "title": "Safe", "owner_worker": "impl-1"}]}),
+            encoding="utf-8",
+        )
+
+        def check_cmd(cmd_str: str, conv_id: str = "conv-n8-lead") -> str:
+            return self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                    "conversationId": conv_id,
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )["decision"]
+
+        # N8: quote parity flip, --id "T1", quote-split --clear-user-decision, --%, %VAR%, @splat, and O7
+        n8_o7_denied = (
+            f'python -B pm_track.py apply-plan --render-out \'a"\' --plan-json "{safe_plan}" --render-out " --plan-json {evil_plan} --render-out out.md & rem " --render-out \'"b\'',
+            f'python -B pm_track.py apply-plan --render-out \'a"\' --plan-json "{safe_plan}" --render-out " --plan-json {evil_plan} --render-out "out.md',
+            'python -B pm_track.py cancel-task --reason \'a"\' --id T2 --reason " --id "T1" --reason ok & rem "\'b\'',
+            'python -B pm_track.py drop-milestone --reason \'a"\' --id M2 --reason " --id "M1" --reason "x --reason \'"b\'',
+            'python -B pm_track.py update-task --reason \'a"\' --id T2 --reason " --id "T1" --clear-user"-"decision --user-seq 1 --reason ok & rem "\'b\'',
+            'python -B pm_track.py cancel-task --id "T1" --reason x',
+            'python -B pm_track.py update-task --id T2 --clear-user"-"decision --user-seq 1 --reason x',
+            'python -B pm_track.py update-task --reason "a;b" --clear-user-decision --user-seq 1 --id T2',
+            f'python -B pm_track.py apply-plan --% --plan-json "{safe_plan}"',
+            'python -B pm_track.py cancel-task --id %EVIL_ID% --reason x',
+            'python -B pm_track.py cancel-task @splat_args',
+            'python -B pm_track.py apply-plan --plan-json \'{"tasks":[{"id":"T3","milestone":"M2","title":"odd \\"","owner_worker":"impl-1"}]}\'',
+            "python -B pm_track.py init --help\t",
+            'echo x" ; python -B pm_track.py init --help',
+        )
+        for bad_cmd in n8_o7_denied:
+            self.assertEqual(check_cmd(bad_cmd), "deny", f"Expected N8/O7/O8 deny: {bad_cmd}")
+
+        # N9: Python -m forms & quote-split pm_track.py denied for both lead and leaf
+        n9_both_denied = (
+            "python -B -mpm_track init --depth 1 --project M1",
+            "python -B -Bm pm_track add-req --id RBM --kind must --title BM --reason x",
+            'python -B -m "pm_track" update-task --id T1 --clear-user-decision --user-seq 1 --reason x',
+            "python -B -m 'pm_track' cancel-task --id T1 --reason x",
+            'python -B "-m" pm_track cancel-task --id T2 --reason x',
+            'python -B pm_tr"a"ck.py init --depth 1 --project D1',
+            "python -B pm_tr'a'ck.py drop-milestone --id M1 --reason x",
+            'python -B pm_track"."py update-task --id T1 --clear-user-decision --user-seq 1 --reason x',
+            'python -B pm_tr""ack.py init --depth 1 --project F1',
+        )
+        for bad_cmd in n9_both_denied:
+            self.assertEqual(check_cmd(bad_cmd, "conv-n8-lead"), "deny", f"Expected N9 lead deny: {bad_cmd}")
+            self.assertEqual(check_cmd(bad_cmd, "conv-n8-impl"), "deny", f"Expected N9 leaf deny: {bad_cmd}")
+
+        # N9 leaf-specific quote-split / --% / help boundaries
+        for leaf_bad in (
+            'python -B pm_track.py cancel"-"task --id T2 --reason x',
+            'python -B pm_track.py in""it --depth 1 --project LF',
+            'python -B pm_track.py check-code --save"-"baseline',
+            "python -B pm_track.py view --% --save-baseline",
+            "python -B -mpm_track cancel-task --id T2 --reason x",
+            'python -B -m "pm_track" init --depth 1 --project LF2',
+            "python -B pm_track.py init --help",
+        ):
+            self.assertEqual(check_cmd(leaf_bad, "conv-n8-impl"), "deny", f"Expected N9 leaf deny: {leaf_bad}")
+
+        # O8 positive control (escaped quotes with even double-quote count) + legitimate -m help + leaf view --help
+        self.assertEqual(
+            check_cmd(
+                "python -B pm_track.py apply-plan --plan-json "
+                '\'{"tasks":[{"id":"T3","milestone":"M2","title":"fix \\"x\\"","owner_worker":"impl-1"}]}\'',
+                "conv-n8-lead",
+            ),
+            "allow",
+        )
+        self.assertEqual(check_cmd('python -B -m "pm_track" --help', "conv-n8-lead"), "allow")
+        self.assertEqual(check_cmd("python -B pm_track.py view --help", "conv-n8-impl"), "allow")
+
+    def test_v110_remediation_n11_n12_o9_o10_o12(self) -> None:
+        """Verify N11 (decoy count cancellation), N12 (PowerShell Unicode curly quotes), O9 (escaped-quote cmd redirection), O10 (cmd substring/subst env vars), and O12 (POSIX backslash escape vs Windows path)."""
+        repo = self.root / "repo_n11"
+        art = self.root / "art_n11"
+        (repo / "src").mkdir(parents=True)
+        art.mkdir(parents=True)
+        (repo / "src" / "main.py").write_text("v = 1\n", encoding="utf-8")
+        chal_rev = self.state_file.parent / "reviews" / "T1-chal-n11.md"
+        chal_rev.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev.write_text("# Evidence\nConflict.\n", encoding="utf-8")
+
+        setup_cmds = (
+            ("init", "--project", "N11Guard", "--depth", "2", "--repo-dir", str(repo)),
+            ("add-req", "--id", "R0", "--kind", "must", "--title", "N11 core"),
+            ("lock-request", "--goal", "Verify N11"),
+            ("add-milestone", "--id", "M1", "--title", "EscMs", "--active"),
+            ("add-milestone", "--id", "M2", "--title", "NormMs", "--active"),
+            (
+                "add-worker", "--name", "lead-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "lead", "--model", "m1", "--workspace", "inherit", "--milestone", "M2",
+                "--conversation-id", "conv-n11-lead", "--artifact-dir", str(art),
+            ),
+            (
+                "add-worker", "--name", "impl-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "implementer", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-n11-impl", "--artifact-dir", str(art),
+            ),
+            (
+                "add-worker", "--name", "chal-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "challenger", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+                "--conversation-id", "conv-n11-chal", "--artifact-dir", str(art),
+            ),
+            (
+                "add-task", "--id", "T1", "--milestone", "M1", "--title", "EscTask",
+                "--owner-worker", "impl-1", "--files", "src/main.py", "--reqs", "R0",
+            ),
+            (
+                "add-task", "--id", "T2", "--milestone", "M2", "--title", "NormTask",
+                "--owner-worker", "impl-1", "--files", "src/other.py",
+            ),
+            ("set-task-status", "--id", "T1", "--status", "blocked"),
+            (
+                "resolve-challenge", "--task", "T1", "--challenger", "chal-1",
+                "--decision", "escalate-user", "--reason", "Conflict", "--review-file", str(chal_rev),
+            ),
+        )
+        for cli_args in setup_cmds:
+            self.assertEqual(self.run_cli(*cli_args)[0], 0, f"Setup failed: {cli_args}")
+
+        evil_plan = self.root / "evil_n11.json"
+        evil_plan.write_text(
+            json.dumps({"requirements": [{"id": "REVIL", "kind": "must", "title": "Evil"}]}),
+            encoding="utf-8",
+        )
+        safe_plan = self.root / "safe_n11.json"
+        safe_plan.write_text(
+            json.dumps({"tasks": [{"id": "T-OK", "milestone": "M2", "title": "Safe", "owner_worker": "impl-1"}]}),
+            encoding="utf-8",
+        )
+
+        def decision_for(cmd_str: str, conv_id: str = "conv-n11-lead") -> str:
+            return self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                    "conversationId": conv_id,
+                    "cwd": str(repo),
+                    "artifactDirectoryPath": str(art),
+                }
+            )["decision"]
+
+        # N11: decoy count cancellation denied for both lead and leaf
+        n11_both_denied = (
+            'echo a"pm_track.py" --help & python -B pm_tr"a"ck.py add-req --id RX1 --kind must --title X1 --reason x',
+            "echo a^pm_track.py --help & python -B pm_tr^ack.py add-req --id RX2 --kind must --title X2 --reason x",
+            'echo .^pm_track.py view & python -B pm_tr"a"ck.py cancel-task --id T1 --reason x',
+            'echo a"-m pm_track" --help & python -B "-m" pm_track cancel-task --id T1 --reason x',
+            'echo a"pm_track.py" & python -B pm_tr"a"ck.py add-req --id RX13 --kind must --title X13 --reason x',
+            "echo a'pm_track.py' --help; python -B pm_tr'a'ck.py cancel-task --id T1 --reason x",
+            "echo a`pm_track.py --help; python -B pm_track.`py update-task --id T1 --clear-user-decision --user-seq 1 --reason x",
+            'echo a"pm_track.py" --help; python -B -m pm_tr"a"ck cancel-task --id T1 --reason x',
+            'echo a"pm_track.py" --help',
+            "echo a^pm_track.py --help",
+        )
+        for bad_cmd in n11_both_denied:
+            self.assertEqual(decision_for(bad_cmd, "conv-n11-lead"), "deny", f"Expected N11 lead deny: {bad_cmd}")
+            self.assertEqual(decision_for(bad_cmd, "conv-n11-impl"), "deny", f"Expected N11 leaf deny: {bad_cmd}")
+
+        # N12: all 7 PowerShell Unicode curly quote delimiters (\u2018-\u201e) denied for both lead and leaf
+        n12_both_denied = (
+            "python -B pm_tr\u2018a\u2019ck.py add-req --id RQ2 --kind must --title Q2 --reason x",
+            "python -B pm_tr\u201aa\u2019ck.py add-req --id RQ19 --kind must --title Q19 --reason x",
+            "python -B pm_tr\u201ba\u2019ck.py add-req --id RQ20 --kind must --title Q20 --reason x",
+            "python -B pm_tr\u201ca\u201dck.py add-req --id RQ1 --kind must --title Q1 --reason x",
+            "python -B pm_tr\u201ea\u201dck.py add-req --id RQ21 --kind must --title Q21 --reason x",
+            "python -B -m \u201cpm_track\u201d cancel-task --id T1 --reason x",
+            "python -B \u201c-m\u201d pm_track cancel-task --id T2 --reason x",
+            "python -B -m\u201cpm_track\u201d cancel-task --id T1 --reason x",
+            "python -B -m \u2018pm_track\u2019 cancel-task --id T2 --reason x",
+            "python -B pm_track.py update-task --id T2 --clear-user\u201c-\u201ddecision --user-seq 1 --reason x",
+            f'python -B pm_track.py apply-plan --plan-json "{safe_plan}" \u201c--plan-json\u201d "{evil_plan}"',
+            f'python -B pm_track.py apply-plan --plan-json "{safe_plan}" \u2018--plan-json\u2019 "{evil_plan}"',
+            "python -B pm_track.py cancel-task --id T2 \u201c--id\u201d \u201cT1\u201d --reason x",
+            "python -B pm_track.py drop-milestone --id M2 \u2018--id\u2019 \u2018M1\u2019 --reason x",
+            f'python -B pm_track.py apply-plan --plan-json "{safe_plan}" --render-out "a\u201d --plan-json "{evil_plan}" --render-out \u201cb"',
+            f'python -B pm_track.py check-code --repo-dir "{repo}" \u201c--save-baseline\u201d',
+            "python -B pm_track.py env-probe \u201c--write-python-path\u201d",
+        )
+        for bad_cmd in n12_both_denied:
+            self.assertEqual(decision_for(bad_cmd, "conv-n11-lead"), "deny", f"Expected N12 lead deny: {bad_cmd}")
+            self.assertEqual(decision_for(bad_cmd, "conv-n11-impl"), "deny", f"Expected N12 leaf deny: {bad_cmd}")
+
+        # O9: cmd.exe redirection/escape inside escaped-quote inline --plan-json denied; O8 positive control allowed
+        for o9_bad in (
+            'python -B pm_track.py apply-plan --plan-json \'{"a":"\\" >pwned.txt \\""}\'',
+            'python -B pm_track.py apply-plan --plan-json \'{"a":"\\" <in.txt \\""}\'',
+            'python -B pm_track.py apply-plan --plan-json \'{"a":"\\" ^x \\""}\'',
+        ):
+            self.assertEqual(decision_for(o9_bad, "conv-n11-lead"), "deny", f"Expected O9 deny: {o9_bad}")
+        self.assertEqual(
+            decision_for(
+                "python -B pm_track.py apply-plan --plan-json "
+                '\'{"tasks":[{"id":"T3","milestone":"M2","title":"fix \\"x\\"","owner_worker":"impl-1"}]}\'',
+                "conv-n11-lead",
+            ),
+            "allow",
+        )
+
+        # O10: cmd.exe substring and substitution env var syntax denied
+        for o10_bad in (
+            "python -B pm_track.py cancel-task --id T2 --reason %PATH:~0,1%",
+            "python -B pm_track.py cancel-task --id T2 --reason %OS:Windows_NT=X%",
+        ):
+            self.assertEqual(decision_for(o10_bad, "conv-n11-lead"), "deny", f"Expected O10 deny: {o10_bad}")
+
+        # O12: POSIX backslash escapes inside pm_track basename or -m flag denied; Windows path allowed
+        for o12_bad in (
+            r"python -B pm_tr\ack.py init --depth 1 --project P1",
+            r"python -B -m pm_tr\ack cancel-task --id T1 --reason x",
+            r"python -B -\m pm_track cancel-task --id T1 --reason x",
+            r"python -B pm_track\.py view",
+        ):
+            self.assertEqual(decision_for(o12_bad, "conv-n11-lead"), "deny", f"Expected O12 lead deny: {o12_bad}")
+            self.assertEqual(decision_for(o12_bad, "conv-n11-impl"), "deny", f"Expected O12 leaf deny: {o12_bad}")
+        self.assertEqual(
+            decision_for(r'python -B "C:\dir\pm_track.py" view', "conv-n11-lead"),
+            "allow",
+        )
+        self.assertEqual(
+            decision_for(r'python -B C:\dir\pm_track.py view', "conv-n11-impl"),
+            "allow",
+        )
+
+    def test_v110_remediation_n13_o13_o14_o15(self) -> None:
+        """Verify N13 (closing-quote splitting), O13 (protected --out/--report-out), O14 (mixed quote+backslash), and O15 (cmd env var parens)."""
+        repo_n13 = self.root / "repo_n13"
+        art_n13 = self.root / "art_n13"
+        (repo_n13 / "src").mkdir(parents=True)
+        art_n13.mkdir(parents=True)
+        (repo_n13 / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        chal_rev_n13 = self.state_file.parent / "reviews" / "T1-chal-n13.md"
+        chal_rev_n13.parent.mkdir(parents=True, exist_ok=True)
+        chal_rev_n13.write_text("# Evidence\nEscalated conflict.\n", encoding="utf-8")
+
+        for step in (
+            ("init", "--project", "N13Guard", "--depth", "2", "--repo-dir", str(repo_n13)),
+            ("add-req", "--id", "R0", "--kind", "must", "--title", "N13 core"),
+            ("lock-request", "--goal", "Verify N13 and O13-O15"),
+            ("add-milestone", "--id", "M1", "--title", "EscM1", "--active"),
+            ("add-milestone", "--id", "M2", "--title", "NormM2", "--active"),
+            ("add-worker", "--name", "lead-1", "--parent", "coordinator", "--tier", "1",
+             "--role", "lead", "--model", "m1", "--workspace", "inherit", "--milestone", "M2",
+             "--conversation-id", "conv-n13-lead", "--artifact-dir", str(art_n13)),
+            ("add-worker", "--name", "impl-1", "--parent", "lead-1", "--tier", "2",
+             "--role", "implementer", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+             "--conversation-id", "conv-n13-impl", "--artifact-dir", str(art_n13)),
+            ("add-worker", "--name", "chal-1", "--parent", "lead-1", "--tier", "2",
+             "--role", "challenger", "--model", "m1", "--workspace", "inherit", "--milestone", "M1",
+             "--conversation-id", "conv-n13-chal", "--artifact-dir", str(art_n13)),
+            ("add-task", "--id", "T1", "--milestone", "M1", "--title", "Esc1",
+             "--owner-worker", "impl-1", "--files", "src/mod.py", "--reqs", "R0"),
+            ("add-task", "--id", "T2", "--milestone", "M2", "--title", "Norm2",
+             "--owner-worker", "impl-1", "--files", "src/mod2.py"),
+            ("set-task-status", "--id", "T1", "--status", "blocked"),
+            ("resolve-challenge", "--task", "T1", "--challenger", "chal-1",
+             "--decision", "escalate-user", "--reason", "Conflict", "--review-file", str(chal_rev_n13)),
+        ):
+            self.assertEqual(self.run_cli(*step)[0], 0, f"N13 setup failed: {step}")
+
+        evil_p = self.root / "evil_n13.json"
+        evil_p.write_text(
+            json.dumps({"requirements": [{"id": "REVIL", "kind": "must", "title": "Evil"}]}),
+            encoding="utf-8",
+        )
+        safe_p = self.root / "safe_n13.json"
+        safe_p.write_text(
+            json.dumps({"tasks": [{"id": "T-OK", "milestone": "M2", "title": "Safe", "owner_worker": "impl-1"}]}),
+            encoding="utf-8",
+        )
+
+        def guard_dec(cmd_str: str, conv_id: str = "conv-n13-lead") -> str:
+            return self._run_guard_subproc(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_str}},
+                    "conversationId": conv_id,
+                    "cwd": str(repo_n13),
+                    "artifactDirectoryPath": str(art_n13),
+                }
+            )["decision"]
+
+        # N13: closing-quote token splitting denied for both lead and leaf
+        n13_denied = (
+            f'python -B pm_track.py apply-plan --plan-json "{safe_p}" --render-out "a"--plan-json "{evil_p}"',
+            f"python -B pm_track.py apply-plan --plan-json '{safe_p}' --render-out 'a'--plan-json '{evil_p}'",
+            f'python -B pm_track.py apply-plan --plan-json "{safe_p}" -f "schedule.json"--plan-json "{evil_p}"',
+            f'python -B pm_track.py apply-plan --plan-json "{safe_p}" -f "schedule.json"--plan-json={evil_p}',
+            f"python -B -m pm_track apply-plan --plan-json '{safe_p}' --file 'schedule.json'--plan-json '{evil_p}'",
+            'python -B pm_track.py cancel-task --id TO1 --reason "a"-f other.json',
+            "python -B pm_track.py cancel-task --id TO1 --reason 'a'--file other.json",
+            'python -B pm_track.py drop-milestone --id MO1 --reason "a"-f other.json',
+            "python -B pm_track.py drop-milestone --id MO1 --reason 'a'--file other.json",
+            f'python -B pm_track.py check-code --repo-dir "{repo_n13}"--save-baseline',
+            f"python -B pm_track.py env-probe --repo-dir '{repo_n13}'--write-python-path",
+            'python -B pm_track.py cancel-task --id T2 --reason "a"--% --reason ok',
+            'python -B pm_track.py view --milestone "M1"--% --json',
+            f'python -B pm_track.py check-code --repo-dir "{repo_n13}"--% --diagnose',
+            f'python -B pm_track.py apply-plan --plan-json "{safe_p}" --render-out "a"#--plan-json "{evil_p}"',
+            'python -B pm_track.py cancel-task --id T2 --reason "a"@x',
+            'python -B pm_track.py -f "schedule.json"init --project PWN --depth 1',
+        )
+        for bad_cmd in n13_denied:
+            self.assertEqual(guard_dec(bad_cmd, "conv-n13-lead"), "deny", f"Expected N13 lead deny: {bad_cmd}")
+            self.assertEqual(guard_dec(bad_cmd, "conv-n13-impl"), "deny", f"Expected N13 leaf deny: {bad_cmd}")
+
+        # Legitimate lead commands (including 9/9 controls + run-verify with nested single quotes) remain ALLOWED
+        legit_lead_cmds = (
+            'python -B pm_track.py run-verify --task T2 --cmd "echo ok"',
+            'python -B pm_track.py run-verify --task T2 --cmd "python -B -c \'print(1)\'"',
+            "python -B pm_track.py apply-plan --plan-json '{}'",
+            "python -B pm_track.py apply-plan --plan-json "
+            '\'{"tasks":[{"id":"T3","milestone":"M2","title":"fix \\"x\\"","owner_worker":"impl-1"}]}\'',
+            f'python -B pm_track.py apply-plan --plan-json "{safe_p}"',
+            'python -B pm_track.py cancel-task --id T2 --reason "fix #123"',
+            "python -B pm_track.py update-task --id T2 --milestone M9",
+            "python -B pm_track.py apply-plan --help",
+            '& "python.exe" -B "C:\\dir\\pm_track.py" init -h',
+            '& "python.exe" -B -m "pm_track" --help',
+            'python -B pm_track.py render --out PROGRESS.md',
+            'python -B pm_track.py handoff --out HANDOFF.md',
+        )
+        for ok_cmd in legit_lead_cmds:
+            self.assertEqual(guard_dec(ok_cmd, "conv-n13-lead"), "allow", f"Expected lead allow: {ok_cmd}")
+
+        # O13: --out / --report-out targeting protected docs denied at guard AND CLI; normal paths allowed
+        req_doc = art_n13 / "REQUEST.md"
+        req_doc.write_text("# Locked Request\n", encoding="utf-8")
+        for o13_bad in (
+            f'python -B pm_track.py env-probe --out "{req_doc}"',
+            f'python -B pm_track.py env-probe --out="{self.state_file}"',
+            f'python -B pm_track.py check-code --repo-dir "{repo_n13}" --report-out "{req_doc}"',
+            f'python -B pm_track.py check-code --repo-dir "{repo_n13}" --report-out="{self.state_file}"',
+            f'python -B pm_track.py render --out "{req_doc}"',
+        ):
+            self.assertEqual(guard_dec(o13_bad, "conv-n13-lead"), "deny", f"Expected O13 lead deny: {o13_bad}")
+            self.assertEqual(guard_dec(o13_bad, "conv-n13-impl"), "deny", f"Expected O13 leaf deny: {o13_bad}")
+
+        env_ok = art_n13 / "tmp" / "env-summary.md"
+        cc_ok = art_n13 / "logs" / "code-check.json"
+        for o13_ok in (
+            f'python -B pm_track.py env-probe --out "{env_ok}"',
+            f'python -B pm_track.py check-code --repo-dir "{repo_n13}" --report-out "{cc_ok}"',
+        ):
+            self.assertEqual(guard_dec(o13_ok, "conv-n13-lead"), "allow", f"Expected O13 lead allow: {o13_ok}")
+            self.assertEqual(guard_dec(o13_ok, "conv-n13-impl"), "allow", f"Expected O13 leaf allow: {o13_ok}")
+
+        # CLI-level O13 verification
+        rc_ep_bad, _, err_ep_bad = self.run_cli("env-probe", "--out", str(req_doc))
+        self.assertEqual(rc_ep_bad, 1)
+        self.assertIn("protected file", err_ep_bad.lower())
+        self.assertEqual(req_doc.read_text(encoding="utf-8"), "# Locked Request\n")
+        rc_ep_sched, _, _ = self.run_cli("env-probe", "--out", str(self.state_file))
+        self.assertEqual(rc_ep_sched, 1)
+        rc_cc_bad, _, err_cc_bad = self.run_cli("check-code", "--repo-dir", str(repo_n13), "--report-out", str(req_doc))
+        self.assertEqual(rc_cc_bad, 1)
+        self.assertIn("protected file", err_cc_bad.lower())
+        self.assertEqual(req_doc.read_text(encoding="utf-8"), "# Locked Request\n")
+
+        rc_ep_ok, _, err_ep_ok = self.run_cli("env-probe", "--out", str(env_ok))
+        self.assertEqual(rc_ep_ok, 0, err_ep_ok)
+        self.assertTrue(env_ok.is_file())
+        rc_cc_ok, _, err_cc_ok = self.run_cli("check-code", "--repo-dir", str(repo_n13), "--report-out", str(cc_ok))
+        self.assertEqual(rc_cc_ok, 0, err_cc_ok)
+        self.assertTrue(cc_ok.is_file())
+
+        # O14: mixed quote + backslash POSIX escape denied; Windows path allowed
+        for o14_bad in (
+            r'python3 -B p"m"\_track.py init --depth 1 --project P1',
+            r"python3 -B p'm'\_track.py cancel-task --id T1 --reason x",
+        ):
+            self.assertEqual(guard_dec(o14_bad, "conv-n13-lead"), "deny", f"Expected O14 lead deny: {o14_bad}")
+            self.assertEqual(guard_dec(o14_bad, "conv-n13-impl"), "deny", f"Expected O14 leaf deny: {o14_bad}")
+        self.assertEqual(guard_dec(r'python -B "C:\dir\pm_track.py" --help', "conv-n13-lead"), "allow")
+        self.assertEqual(guard_dec(r'python -B "C:\dir\pm_track.py" --help', "conv-n13-impl"), "allow")
+
+        # O15: cmd.exe env var with parentheses denied; literal percentage allowed
+        self.assertEqual(
+            guard_dec('python -B pm_track.py cancel-task --id T2 --reason "%ProgramFiles(x86)%"', "conv-n13-lead"),
+            "deny",
+        )
+        self.assertEqual(
+            guard_dec('python -B pm_track.py cancel-task --id T2 --reason "100% pass"', "conv-n13-lead"),
+            "allow",
+        )
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ else:
 
 SCHEMA_VERSION = 4
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+RESOURCE_LOCK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _DURATION_RE = re.compile(
@@ -77,7 +78,24 @@ GC_CORE_FILES = {
     "progress.md",
     "schedule.json",
 }
+PROTECTED_OUTPUT_FILENAMES = GC_CORE_FILES | {
+    "runtime-guards.json",
+    "runtime-guards.json.lock",
+    "hook-errors.log",
+    "python-path.txt",
+    "verify-hooks-cache.json",
+}
 UPGRADEABLE_VARIANT_EVIDENCE = {"inferred_from_family", "unverified"}
+
+
+def is_protected_output_path(out_path: Path) -> bool:
+    """Return True if out_path targets a protected project document or runtime guard file."""
+    if out_path.name.rstrip(". ").lower() in PROTECTED_OUTPUT_FILENAMES:
+        return True
+    try:
+        return out_path.resolve().name.rstrip(". ").lower() in PROTECTED_OUTPUT_FILENAMES
+    except OSError:
+        return False
 
 
 def utc_now() -> str:
@@ -469,6 +487,13 @@ def is_valid_worker_name(name: str) -> bool:
     return bool(WORKER_NAME_RE.match(name))
 
 
+def is_valid_resource_lock_name(name: str) -> bool:
+    """Check host compute resource lock naming rules (1-32 chars, [A-Za-z0-9][A-Za-z0-9_-]{0,31})."""
+    if not isinstance(name, str):
+        return False
+    return bool(RESOURCE_LOCK_NAME_RE.match(name))
+
+
 def sanitize_filename_part(value: str) -> str:
     """Sanitize a string for safe use as part of a filename."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
@@ -576,13 +601,25 @@ def atomic_write_text(path: Path, text: str) -> None:
 
 
 @contextlib.contextmanager
-def file_lock(target_path: Path, timeout: float = 5.0) -> Iterator[None]:
+def file_lock(
+    target_path: Path,
+    timeout_sec: float = 60.0,
+    *,
+    timeout: float | None = None,
+) -> Iterator[None]:
     """Acquire a cross-platform advisory lock using a sidecar <target>.lock file."""
-    lock_path = target_path.parent / f"{target_path.name}.lock"
+    eff_timeout = float(timeout_sec if timeout is None else timeout)
+    if eff_timeout < 0.0:
+        raise ValueError("timeout_sec must be non-negative.")
+    lock_path = (
+        target_path
+        if target_path.name.endswith(".lock")
+        else target_path.parent / f"{target_path.name}.lock"
+    )
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_path.open("a+b")
     acquired = False
-    deadline = time.monotonic() + max(0.0, float(timeout))
+    deadline = time.monotonic() + eff_timeout
     try:
         while True:
             try:
@@ -606,7 +643,7 @@ def file_lock(target_path: Path, timeout: float = 5.0) -> Iterator[None]:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
-                        f"Timed out waiting for lock on {target_path} after {timeout:.2f}s."
+                        f"Timed out waiting for lock on {target_path} after {eff_timeout:.2f}s."
                     ) from exc
                 time.sleep(min(0.05, max(0.005, remaining)))
         yield
@@ -738,6 +775,16 @@ def get_anchor_mirror_path(state_path: Path) -> Path:
     """Return the out-of-band anchor mirror path under <guards_dir>/anchors/."""
     digest = hashlib.sha256(state_path.resolve().as_posix().encode("utf-8")).hexdigest()[:16]
     return get_guards_path().parent / "anchors" / f"{digest}.json"
+
+
+def get_resource_lock_path(lock_name: str) -> Path:
+    """Return the machine-wide host compute lock file path under <guards_dir>/resource-locks/."""
+    if not is_valid_resource_lock_name(lock_name):
+        raise ValueError(
+            f"Invalid resource lock name '{lock_name}': "
+            "must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$."
+        )
+    return get_guards_path().parent / "resource-locks" / f"{lock_name}.lock"
 
 
 def load_local_catalog_models(

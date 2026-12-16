@@ -1087,6 +1087,9 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
             self.run_cli("add-milestone", "--id", "M0", "--title", "Sample", "--active", "--user-check")[0], 0
         )
         self.assertEqual(
+            self.run_cli("add-req", "--id", "REQ-P1", "--kind", "must", "--title", "Provisional core")[0], 0
+        )
+        self.assertEqual(
             self.run_cli("lock-request", "--goal", "Provisional goal v1", "--request-file", str(req_file))[0], 0
         )
         self.assertTrue(self.load_state()["request_anchor"]["provisional"])
@@ -1102,7 +1105,7 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
             self.assertEqual(
                 self.run_cli(
                     "add-task", "--id", f"TP-{idx}", "--milestone", "M0", "--title", f"Sample {idx}",
-                    "--owner-worker", f"impl-p{idx}", "--files", f"src/p{idx}.py",
+                    "--owner-worker", f"impl-p{idx}", "--files", f"src/p{idx}.py", "--reqs", "REQ-P1",
                 )[0],
                 0,
             )
@@ -1160,6 +1163,53 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
         self.assertTrue(st_p2["request_anchor"]["provisional"])
         self.assertFalse(st_p2["tasks"]["TP-2"]["awaiting_user_decision"])
         self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_v110_o11_resolve_challenge_rejects_awaiting_user_decision(self) -> None:
+        self.init_default(depth=1, wip_author=2, wip_review=2)
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-o11", "--parent", "coordinator", "--tier", "1",
+                "--role", "challenger", "--model", "model-chal", "--workspace", "inherit",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-O11", "--milestone", "M1", "--title", "Escalated task",
+                "--owner-worker", "impl-o11", "--files", "src/o11.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T-O11", "--status", "blocked")[0], 0)
+        rev_file = self.state_file.parent / "reviews" / "o11-challenge.md"
+        rev_file.parent.mkdir(parents=True, exist_ok=True)
+        rev_file.write_text("# Evidence\nVerified conflict.\n", encoding="utf-8")
+
+        rc_esc, _, err_esc = self.run_cli(
+            "resolve-challenge", "--task", "T-O11", "--challenger", "chal-o11",
+            "--decision", "escalate-user", "--reason", "Hard conflict", "--review-file", str(rev_file),
+        )
+        self.assertEqual(rc_esc, 0, err_esc)
+        before_bytes = self.state_file.read_bytes()
+
+        for extra_decision, extra_args in (
+            ("continue", []),
+            ("replan", []),
+            ("escalate-user", ["--review-file", str(rev_file)]),
+        ):
+            rc_dup, _, err_dup = self.run_cli(
+                "resolve-challenge", "--task", "T-O11", "--challenger", "chal-o11",
+                "--decision", extra_decision, "--reason", "Extra review", *extra_args,
+            )
+            self.assertEqual(rc_dup, 1, f"Expected reject for {extra_decision} while awaiting_user_decision=True")
+            self.assertIn("awaiting_user_decision", err_dup)
+            self.assertEqual(self.state_file.read_bytes(), before_bytes)
+
+        task_state = self.load_state()["tasks"]["T-O11"]
+        self.assertTrue(task_state["awaiting_user_decision"])
+        self.assertEqual(len(task_state["challenge_reviews"]), 1)
+        self.assertEqual(task_state["challenge_reviews"][0]["decision"], "escalate-user")
 
 
 if __name__ == "__main__":

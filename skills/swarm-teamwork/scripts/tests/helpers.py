@@ -119,6 +119,8 @@ class PMTrackTestBase(unittest.TestCase):
         self.log_dir = self.root / "logs"
         self.progress_file = self.root / "PROGRESS.md"
         self._prev_guards_path = os.environ.get("SWARM_TEAMWORK_GUARDS_PATH")
+        self._prev_locale = os.environ.pop("SWARM_TEAMWORK_LOCALE", None)
+        self._prev_system_locale = os.environ.pop("SWARM_TEAMWORK_SYSTEM_LOCALE", None)
         os.environ["SWARM_TEAMWORK_GUARDS_PATH"] = str(self.root / "runtime-guards.json")
 
     def tearDown(self) -> None:
@@ -126,6 +128,14 @@ class PMTrackTestBase(unittest.TestCase):
             os.environ.pop("SWARM_TEAMWORK_GUARDS_PATH", None)
         else:
             os.environ["SWARM_TEAMWORK_GUARDS_PATH"] = self._prev_guards_path
+        if self._prev_locale is None:
+            os.environ.pop("SWARM_TEAMWORK_LOCALE", None)
+        else:
+            os.environ["SWARM_TEAMWORK_LOCALE"] = self._prev_locale
+        if self._prev_system_locale is None:
+            os.environ.pop("SWARM_TEAMWORK_SYSTEM_LOCALE", None)
+        else:
+            os.environ["SWARM_TEAMWORK_SYSTEM_LOCALE"] = self._prev_system_locale
         self._tmp.cleanup()
 
     def run_cli(self, *args: str, file_after: bool = False) -> tuple[int, str, str]:

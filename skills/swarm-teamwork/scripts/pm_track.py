@@ -31,6 +31,7 @@ from pm_track_lib import (  # noqa: E402
     INACTIVE_TASK_STATUSES,
     MODEL_STAT_KEYS,
     RESERVED_WORKER_NAMES,
+    RESOURCE_LOCK_NAME_RE,
     SCHEMA_VERSION,
     SNAPSHOT_SKIP_DIRS,
     UPGRADEABLE_VARIANT_EVIDENCE,
@@ -118,6 +119,7 @@ from pm_track_lib import (  # noqa: E402
     format_md_code,
     get_anchor_mirror_path,
     get_guards_path,
+    get_resource_lock_path,
     get_task_snapshot_path,
     host_matches_blocked,
     infer_model_vendor,
@@ -129,6 +131,7 @@ from pm_track_lib import (  # noqa: E402
     is_strictly_within,
     is_task_inactive,
     is_unsafe_root_dir,
+    is_valid_resource_lock_name,
     is_valid_worker_name,
     list_linked_worktrees,
     load_local_catalog_models,
@@ -507,6 +510,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional comma-separated metric names required on passing verification for this task.",
     )
+    p_task.add_argument(
+        "--resource-lock",
+        default=None,
+        help="Optional host compute resource lock name (1-32 chars, [A-Za-z0-9][A-Za-z0-9_-]{0,31}).",
+    )
     p_task.set_defaults(handler=cmd_add_task)
 
     p_utask = sub.add_parser("update-task", parents=[file_parent], help="Update fields of an active non-done task.")
@@ -554,6 +562,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--required-metrics",
         default=None,
         help="Comma-separated required metric names (replaces existing list).",
+    )
+    p_utask.add_argument(
+        "--resource-lock",
+        default=None,
+        help="New host compute resource lock name (pass empty string to clear).",
     )
     p_utask.add_argument(
         "--clear-user-decision",
@@ -683,6 +696,17 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_PROBE_KINDS,
         default=None,
         help="Optional adversarial probe category (implies --adversarial).",
+    )
+    p_verify.add_argument(
+        "--resource-lock",
+        default=None,
+        help="Optional host compute resource lock name (overrides task default).",
+    )
+    p_verify.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=1800.0,
+        help="Timeout in seconds waiting for --resource-lock (default: 1800.0).",
     )
     p_verify.set_defaults(handler=cmd_run_verify)
 
@@ -950,6 +974,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--repo-dir", default=None, help="Optional git repository path.")
     p_ho.add_argument("--ssh-host", default=None, help="Optional SSH host for remote git state.")
     p_ho.add_argument("--catalog", default=None, help="Optional path to model-catalog.json.")
+    p_ho.add_argument(
+        "--artifact-dir",
+        default=None,
+        help="Optional artifact directory for handoff cost summary.",
+    )
     p_ho.set_defaults(handler=cmd_handoff)
 
     p_gc = sub.add_parser("gc", parents=[file_parent], help="Garbage-collect obsolete task and worker artifacts.")

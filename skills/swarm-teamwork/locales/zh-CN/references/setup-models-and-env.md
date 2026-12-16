@@ -1,12 +1,12 @@
-# 启动指南：模型与环境（v1.0.2）
+# 启动指南：模型与环境（v1.1.0）
 
 仅在 Block A 由 `coordinator` 或 `explorer` 阅读一次。先用工具核验事实，无法确认时写明 `"cannot be confirmed"`。
 
 ## 1. 模型选择（`coordinator`）
 
-- 调用 `swarm{action:"models", all:true}` 并运行 `pm_track.py sync-models --models-json <json-or-file> --catalog <catalog-path>`。
+- 调用 `swarm{action:"models", all:true}` 并运行 `pm_track.py sync-models --models-json <json-or-file> --catalog <catalog-path>`；`model-catalog.json` 记录本地有效完成成本与评审逃逸次数。
 - 按任务范围与评审风险匹配推理档位（`low`、`medium`、`high`，或在多次失败后使用 `xhigh`）。
-- 列出价格、上下文窗口、视觉支持、实时配额与能力来源，通过 `ask_question` 确认模型分配。
+- 整理价格、上下文窗口、视觉支持、实时配额与能力来源，留待 Checkpoint 1 一并确认模型与推理档位。
 
 ## 2. 环境探测（Block A `explorer`）
 

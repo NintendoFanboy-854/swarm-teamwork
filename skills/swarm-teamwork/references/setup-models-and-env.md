@@ -1,14 +1,14 @@
-# Startup Guide: Models and Environment (v1.0.2)
+# Models & Environment (v1.1.0)
 
-Read once in Block A (`coordinator`/`explorer`). Verify with tools first; write `"cannot be confirmed"` if unverified.
+Block A (`coordinator`/`explorer`). Verify via tools first; else `"cannot be confirmed"`.
 
-## 1. Model Selection (Coordinator)
+## 1. Models (Coordinator)
 
-- Run `swarm{action:"models", all:true}` and `pm_track.py sync-models --models-json <json-or-file> --catalog <catalog-path>`.
-- Match effort (`low`/`medium`/`high`, `xhigh` after repeated failures) to scope and risk.
-- Present pricing, context, vision, quotas, sources; confirm models via `ask_question`.
+- `swarm{action:"models", all:true}` + `pm_track.py sync-models --models-json <json|file> --catalog <path>`; `model-catalog.json` tracks effective cost, reviewer escapes.
+- Match effort (`low`/`medium`/`high`; `xhigh` on repeated fails) to scope/risk.
+- Prepare pricing, context, vision, live quotas, sources; confirm models/effort at Checkpoint 1.
 
-## 2. Environment Probe (Block A Explorer)
+## 2. Env Probe (Explorer)
 
-- Run `python -B <plugin_dir>/skills/swarm-teamwork/scripts/pm_track.py env-probe --repo-dir <dir> --out <artifact_dir>/tmp/env-summary.md` (`--check-pypi` only if installs needed).
-- Make zero edits, installs, or tracker mutations; post `[done]` to `@coordinator` and call `swarm_wait`.
+- `python -B <plugin_dir>/skills/swarm-teamwork/scripts/pm_track.py env-probe --repo-dir <dir> --out <artifact_dir>/tmp/env-summary.md` (`--check-pypi` if installing).
+- No edits, installs, or state mutations; post `[done]` to `@coordinator`, `swarm_wait`.

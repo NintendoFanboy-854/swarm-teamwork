@@ -2117,6 +2117,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         init_plan = {
             "init": {"project": "V101Schema", "depth": 1},
             "milestones": [{"id": "M1", "title": "Core", "active": True}],
+            "requirements": [{"id": "REQ-1", "kind": "must", "title": "Core schema"}],
             "workers": [
                 {
                     "name": "chal-1",
@@ -2134,6 +2135,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
                     "title": "Build core",
                     "owner_worker": "impl-1",
                     "files": ["src/core.py"],
+                    "reqs": ["REQ-1"],
                 }
             ],
             "lock_request": {"goal": "Initial v101 goal.", "request_file": str(req_file)},
@@ -2284,6 +2286,161 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         self.assertEqual(rc_fresh, 0, err_fresh)
         self.assertIn("impl-m2", self.load_state()["workers"])
         self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_v110_r1_update_task_blocked_while_awaiting_user_decision(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2", "--active")
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-r1", "--parent", "coordinator", "--tier", "1",
+                "--role", "challenger", "--model", "model-a", "--workspace", "inherit",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T1", "--milestone", "M1", "--title", "Core task",
+                "--owner-worker", "impl-1", "--files", "src/t1.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("set-task-status", "--id", "T1", "--status", "blocked")[0], 0)
+        rev_file = self.state_file.parent / "reviews" / "T1-chal.md"
+        rev_file.parent.mkdir(parents=True, exist_ok=True)
+        rev_file.write_text("# Evidence\nConflict verified.\n", encoding="utf-8")
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T1", "--challenger", "chal-r1",
+                "--decision", "escalate-user", "--reason", "Spec conflict",
+                "--review-file", "reviews/T1-chal.md",
+            )[0],
+            0,
+        )
+        self.assertIs(self.load_state()["tasks"]["T1"]["awaiting_user_decision"], True)
+
+        # R1: update-task without --clear-user-decision fails while awaiting_user_decision is True
+        rc_move, _, err_move = self.run_cli("update-task", "--id", "T1", "--milestone", "M2")
+        self.assertEqual(rc_move, 1)
+        self.assertIn("Cannot modify or move task 'T1' while awaiting_user_decision is True", err_move)
+        self.assertEqual(self.load_state()["tasks"]["T1"]["milestone"], "M1")
+
+        # Unlock via --clear-user-decision succeeds and allows subsequent updates
+        rc_unlock, _, err_unlock = self.run_cli(
+            "update-task", "--id", "T1", "--clear-user-decision",
+            "--user-seq", "7", "--reason", "User approved moving T1 to M2",
+            "--milestone", "M2",
+        )
+        self.assertEqual(rc_unlock, 0, err_unlock)
+        st_after = self.load_state()
+        self.assertIs(st_after["tasks"]["T1"]["awaiting_user_decision"], False)
+        self.assertEqual(st_after["tasks"]["T1"]["milestone"], "M2")
+
+        rc_edit, _, err_edit = self.run_cli("update-task", "--id", "T1", "--title", "Moved task")
+        self.assertEqual(rc_edit, 0, err_edit)
+        self.assertEqual(self.load_state()["tasks"]["T1"]["title"], "Moved task")
+
+    def test_v110_r4_provisional_apply_plan_amend_goal_and_resource_lock(self) -> None:
+        self.init_default(depth=1)
+        req_file = self.root / "REQUEST_R4.md"
+        req_file.write_text("# Request\nProvisional goal.\n", encoding="utf-8")
+        self.assertEqual(
+            self.run_cli("add-milestone", "--id", "M0", "--title", "Sample", "--active", "--user-check")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Provisional core")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-BASE", "--milestone", "M0", "--title", "Baseline slice",
+                "--owner-worker", "impl-0", "--files", "src/base.py", "--reqs", "REQ-1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("lock-request", "--goal", "Provisional goal v1", "--request-file", str(req_file))[0],
+            0,
+        )
+        self.assertTrue(self.load_state()["request_anchor"]["provisional"])
+
+        # R4: provisional apply-plan lock_request with amend_goal=True and unchanged goal fails cleanly
+        raw_before = self.state_file.read_bytes()
+        noop_amend_plan = {
+            "lock_request": {
+                "goal": "Provisional goal v1",
+                "amend_goal": True,
+                "reason": "Same goal should fail",
+                "request_file": str(req_file),
+            }
+        }
+        rc_r4, _, err_r4 = self.run_cli("apply-plan", "--plan-json", json.dumps(noop_amend_plan))
+        self.assertEqual(rc_r4, 1)
+        self.assertIn(
+            "lock_request.amend_goal requires a new goal that differs from the current core goal.",
+            err_r4,
+        )
+        self.assertEqual(self.state_file.read_bytes(), raw_before)
+
+        # Valid different goal succeeds
+        good_amend_plan = {
+            "lock_request": {
+                "goal": "Provisional goal v2",
+                "amend_goal": True,
+                "reason": "User updated provisional goal",
+                "request_file": str(req_file),
+            }
+        }
+        rc_r4_ok, _, err_r4_ok = self.run_cli("apply-plan", "--plan-json", json.dumps(good_amend_plan))
+        self.assertEqual(rc_r4_ok, 0, err_r4_ok)
+        self.assertEqual(self.load_state()["request_anchor"]["core_goal"], "Provisional goal v2")
+
+        # apply-plan task resource_lock validation: invalid rejected atomically, valid persisted
+        raw_before_rl = self.state_file.read_bytes()
+        for bad_lock in ("bad lock", "-dash", "x" * 33, 123):
+            bad_rl_plan = {
+                "tasks": [
+                    {
+                        "id": "T-BADRL",
+                        "milestone": "M0",
+                        "title": "Bad lock",
+                        "owner_worker": "impl-1",
+                        "files": ["src/bad.py"],
+                        "resource_lock": bad_lock,
+                    }
+                ]
+            }
+            rc_brl, _, err_brl = self.run_cli("apply-plan", "--plan-json", json.dumps(bad_rl_plan))
+            self.assertEqual(rc_brl, 1, f"Expected rejection for {bad_lock!r}")
+            self.assertIn("invalid resource_lock", err_brl)
+            self.assertEqual(self.state_file.read_bytes(), raw_before_rl)
+
+        good_rl_plan = {
+            "tasks": [
+                {
+                    "id": "T-RL1",
+                    "milestone": "M0",
+                    "title": "Compute task",
+                    "owner_worker": "impl-1",
+                    "files": ["src/compute.py"],
+                    "reqs": ["REQ-1"],
+                    "resource_lock": "gpu_0-compute",
+                }
+            ]
+        }
+        rc_grl, _, err_grl = self.run_cli("apply-plan", "--plan-json", json.dumps(good_rl_plan))
+        self.assertEqual(rc_grl, 0, err_grl)
+        self.assertEqual(self.load_state()["tasks"]["T-RL1"]["resource_lock"], "gpu_0-compute")
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+        # Tampered invalid resource_lock on disk is caught by validate
+        tampered = self.load_state()
+        tampered["tasks"]["T-RL1"]["resource_lock"] = "bad lock!"
+        self.state_file.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+        rc_val_bad, _, err_val_bad = self.run_cli("validate")
+        self.assertEqual(rc_val_bad, 1)
+        self.assertIn("[resource-lock]", err_val_bad)
 
 
 if __name__ == "__main__":

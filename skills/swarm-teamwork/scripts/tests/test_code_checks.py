@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -874,11 +873,9 @@ class TestCodeChecks(PMTrackTestBase):
             _ = args
             self.assertEqual(cmd[:3], ["ssh", "-o", "BatchMode=yes"])
             intercepted_hosts.append(cmd[3])
-            tokens = shlex.split(cmd[4], posix=True)
-            self.assertEqual(tokens[:3], ["python3", "-B", "-c"])
-            remote_script = tokens[3]
+            self.assertEqual(cmd[4:], ["python3", "-B", "-"])
             return real_subproc_run(
-                [sys.executable, "-B", "-c", remote_script],
+                [sys.executable, "-B", "-"],
                 input=kwargs.get("input"),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -968,78 +965,138 @@ class TestCodeChecks(PMTrackTestBase):
         self.assertIs(report["remote_mode"], False)
         self.assertIs(report["remote_diagnose_skipped"], False)
 
-    def test_v102_remote_ssh_host_honest_diagnostics_reporting(self) -> None:
+    def test_v110_remote_ssh_host_full_diagnose_stdin_and_nondict_guard(self) -> None:
+        repo = self.root / "remote_diag_repo"
+        (repo / "src" / "pkg").mkdir(parents=True)
+        (repo / "src" / "orphan_mod").mkdir(parents=True)
+        (repo / "cpp").mkdir(parents=True)
+
+        (repo / "src" / "pkg" / "dup_a.py").write_text(
+            "def calc_a(vals, k):\n"
+            "    acc = 0\n"
+            "    for v in vals:\n"
+            "        acc += v * k\n"
+            "    return acc\n\n"
+            "def unused_remote_helper():\n"
+            "    return 99\n",
+            encoding="utf-8",
+        )
+        (repo / "src" / "pkg" / "dup_b.py").write_text(
+            "def calc_b(items, factor):\n"
+            "    total = 0\n"
+            "    for it in items:\n"
+            "        total += it * factor\n"
+            "    return total\n",
+            encoding="utf-8",
+        )
+        cpp_fn = (
+            "int combine(int x, int y) {\n"
+            "  int s = x + y;\n"
+            "  return s * 2;\n"
+            "}\n"
+        )
+        (repo / "cpp" / "c1.cpp").write_text(cpp_fn, encoding="utf-8")
+        (repo / "cpp" / "c2.cpp").write_text(cpp_fn, encoding="utf-8")
+        (repo / "src" / "orphan_mod" / "runner.py").write_text(
+            "def main():\n    return 0\n", encoding="utf-8"
+        )
+
         self.assertEqual(
             self.run_cli(
                 "init", "--project", "RemoteApp", "--depth", "1",
-                "--repo-dir", "/srv/remote_repo", "--ssh-host", "gpu-box",
+                "--repo-dir", str(repo), "--ssh-host", "gpu-box",
             )[0],
             0,
         )
-        remote_payload = json.dumps(
-            {
-                "passed": True,
-                "violations": [],
-                "measured_lines": {"src/main.py": 42, "tests/test_main.py": 18},
-                "repo_mass": {
-                    "source_files": 1,
-                    "source_lines": 42,
-                    "test_files": 1,
-                    "test_lines": 18,
-                    "estimated_tokens": 300,
-                },
-            }
-        ).encode("utf-8")
 
-        def fake_ssh_ok(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            _ = (args, kwargs)
-            return subprocess.CompletedProcess(
-                args=["ssh"], returncode=0, stdout=remote_payload, stderr=b""
+        real_subproc_run = subprocess.run
+
+        def fake_ssh_stream(
+            cmd: list[str], *args: object, **kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            _ = args
+            self.assertEqual(cmd[:3], ["ssh", "-o", "BatchMode=yes"])
+            self.assertEqual(cmd[3], "gpu-box")
+            self.assertEqual(cmd[4:], ["python3", "-B", "-"])
+            return real_subproc_run(
+                [sys.executable, "-B", "-"],
+                input=kwargs.get("input"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
             )
 
-        rep_plain = self.root / "remote_plain.json"
         rep_diag = self.root / "remote_diag.json"
         with (
             mock.patch("pm_track_lib.code_checks.shutil.which", return_value="/usr/bin/ssh"),
-            mock.patch("pm_track_lib.code_checks.subprocess.run", side_effect=fake_ssh_ok),
+            mock.patch("pm_track_lib.code_checks.subprocess.run", side_effect=fake_ssh_stream),
         ):
-            rc1, out1, err1 = self.run_cli(
-                "check-code", "--ssh-host", "gpu-box", "--repo-dir", "/srv/remote_repo",
-                "--report-out", str(rep_plain),
-            )
-            rc2, out2, err2 = self.run_cli(
-                "check-code", "--ssh-host", "gpu-box", "--repo-dir", "/srv/remote_repo",
+            rc_diag, out_diag, err_diag = self.run_cli(
+                "check-code", "--ssh-host", "gpu-box", "--repo-dir", str(repo),
                 "--diagnose", "--report-out", str(rep_diag),
             )
 
-        self.assertEqual(rc1, 0, err1)
-        self.assertEqual(rc2, 0, err2)
-        expected_diag_line = (
-            "Diagnostics: skipped over --ssh-host "
-            "(remote check covers lines, layers, conflict markers, and stray files only)"
-        )
-        for out_txt in (out1, out2):
-            self.assertIn(expected_diag_line, out_txt)
-            self.assertNotIn("duplicate_blocks=0", out_txt)
-            self.assertNotIn("unreferenced_symbols=0", out_txt)
+        self.assertEqual(rc_diag, 0, err_diag)
+        self.assertIn("Diagnostics: duplicate_blocks=2, unreferenced_symbols=", out_diag)
+        self.assertIn("Top largest files:", out_diag)
+        self.assertNotIn("skipped over --ssh-host", out_diag)
 
-        r1 = json.loads(rep_plain.read_text(encoding="utf-8"))
-        self.assertIs(r1["remote_mode"], True)
-        self.assertIs(r1["remote_diagnose_skipped"], False)
-        self.assertIsNone(r1["diagnose"])
-
-        r2 = json.loads(rep_diag.read_text(encoding="utf-8"))
-        self.assertIs(r2["remote_mode"], True)
-        self.assertIs(r2["remote_diagnose_skipped"], True)
-        self.assertIsNone(r2["diagnose"])
+        r_diag = json.loads(rep_diag.read_text(encoding="utf-8"))
+        self.assertTrue(r_diag["passed"])
+        self.assertIs(r_diag["remote_mode"], True)
+        self.assertIs(r_diag["remote_diagnose_skipped"], False)
+        self.assertEqual(len(r_diag["duplicate_blocks"]), 2)
+        self.assertIn("unused_remote_helper", {u["symbol"] for u in r_diag["unreferenced_symbols"]})
+        self.assertIsInstance(r_diag["diagnose"], dict)
+        self.assertIn("src/orphan_mod", r_diag["diagnose"]["untested_source_dirs"])
 
         st = self.load_state()
         last_mass = st["code_rules"]["last_repo_mass"]
         self.assertIs(last_mass["remote_mode"], True)
-        self.assertIs(last_mass["remote_diagnose_skipped"], True)
-        self.assertEqual(last_mass["duplicate_blocks_count"], 0)
-        self.assertEqual(last_mass["unreferenced_symbols_count"], 0)
+        self.assertIs(last_mass["remote_diagnose_skipped"], False)
+        self.assertEqual(last_mass["duplicate_blocks_count"], 2)
+        self.assertGreaterEqual(last_mass["unreferenced_symbols_count"], 1)
         self.assertEqual(self.run_cli("check-schema")[0], 0)
+
+        # Direct real subprocess execution of code_scanner.py via stdin with argv JSON config
+        scanner_src = (SCRIPT_DIR / "pm_track_lib" / "code_scanner.py").read_bytes()
+        cfg_arg = json.dumps({"repo_dir": str(repo), "diagnose": True, "skip_git": True})
+        proc_direct = subprocess.run(
+            [sys.executable, "-B", "-", cfg_arg],
+            input=scanner_src,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        self.assertEqual(proc_direct.returncode, 0, proc_direct.stderr.decode("utf-8", errors="replace"))
+        direct_res = json.loads(proc_direct.stdout.decode("utf-8"))
+        self.assertTrue(direct_res["passed"])
+        self.assertEqual(len(direct_res["duplicate_blocks"]), 2)
+        self.assertIn("unused_remote_helper", {u["symbol"] for u in direct_res["unreferenced_symbols"]})
+        self.assertIsInstance(direct_res["diagnose"], dict)
+
+        # Non-dict remote JSON payloads fail cleanly without raising AttributeError
+        for bad_stdout in (b"[]", b"42", b'"hello"'):
+            def fake_ssh_nondict(
+                *args: object, _out: bytes = bad_stdout, **kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                _ = (args, kwargs)
+                return subprocess.CompletedProcess(
+                    args=["ssh"], returncode=0, stdout=_out, stderr=b""
+                )
+
+            with (
+                mock.patch("pm_track_lib.code_checks.shutil.which", return_value="/usr/bin/ssh"),
+                mock.patch("pm_track_lib.code_checks.subprocess.run", side_effect=fake_ssh_nondict),
+            ):
+                res_bad = pm_track.analyze_code_structure(
+                    "/srv/remote_repo", ssh_host="gpu-box", diagnose=True
+                )
+            self.assertFalse(res_bad["passed"])
+            self.assertTrue(res_bad["violations"])
+            self.assertIn("expected object", res_bad["violations"][0])
+            self.assertIs(res_bad["remote_mode"], True)
+            self.assertIs(res_bad["remote_diagnose_skipped"], False)
 
 
 if __name__ == "__main__":

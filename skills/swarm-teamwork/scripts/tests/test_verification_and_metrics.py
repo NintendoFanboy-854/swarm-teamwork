@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -1688,6 +1689,223 @@ class TestVerificationAndMetrics(PMTrackTestBase):
         self.assertTrue(any(r.get("reviewer_isolated") is True for r in post_gc_reviews))
         rc_cc, _, err_cc = self.run_cli("validate", "--check-completion")
         self.assertEqual(rc_cc, 0, err_cc)
+
+    def test_v110_resource_lock_mutual_exclusion_timeout_inheritance_and_validation(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Compute", "--active")
+
+        # Invalid lock names rejected across add-task, update-task, run-verify, and helpers
+        for bad_lock in ("bad lock", "-leading", "_under", "bad/slash", "bad!char", "a" * 33):
+            self.assertFalse(pm_track.is_valid_resource_lock_name(bad_lock))
+            with self.assertRaises(ValueError):
+                pm_track.get_resource_lock_path(bad_lock)
+            rc_at, _, err_at = self.run_cli(
+                "add-task", "--id", "T-BAD", "--milestone", "M1", "--title", "Bad lock",
+                "--owner-worker", "impl-bad", "--files", "src/bad.py", f"--resource-lock={bad_lock}",
+            )
+            self.assertEqual(rc_at, 1)
+            self.assertIn("--resource-lock", err_at)
+
+        with self.assertRaises(ValueError):
+            with pm_track.file_lock(self.root / "neg.lock", timeout_sec=-0.1):
+                pass
+
+        # Create tasks: T-01 with default resource_lock=compute, T-02 without, T-03 for update/clear
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Sim A",
+                "--owner-worker", "impl-1", "--files", "src/a.py", "--resource-lock", "compute",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Sim B",
+                "--owner-worker", "impl-2", "--files", "src/b.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-03", "--milestone", "M1", "--title", "Sim C",
+                "--owner-worker", "impl-3", "--files", "src/c.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(self.load_state()["tasks"]["T-01"]["resource_lock"], "compute")
+        self.assertIsNone(self.load_state()["tasks"]["T-02"]["resource_lock"])
+
+        # update-task sets and clears resource_lock, rejecting invalid names
+        self.assertEqual(
+            self.run_cli("update-task", "--id", "T-03", "--resource-lock", "gpu_0-node")[0], 0
+        )
+        self.assertEqual(self.load_state()["tasks"]["T-03"]["resource_lock"], "gpu_0-node")
+        self.assertEqual(
+            self.run_cli("update-task", "--id", "T-03", "--resource-lock", "bad name")[0], 1
+        )
+        self.assertEqual(
+            self.run_cli("update-task", "--id", "T-03", "--resource-lock", "")[0], 0
+        )
+        self.assertIsNone(self.load_state()["tasks"]["T-03"]["resource_lock"])
+
+        # Negative --lock-timeout and invalid CLI --resource-lock rejected on run-verify
+        fast_cmd = f'"{sys.executable}" -B -c "print(\'Ran 1 test\\nOK\')"'
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-02", "--cmd", fast_cmd,
+                "--log-dir", str(self.log_dir), "--lock-timeout", "-1",
+            )[0],
+            1,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-02", "--cmd", fast_cmd,
+                "--log-dir", str(self.log_dir), "--resource-lock", "bad lock!",
+            )[0],
+            1,
+        )
+
+        # Task-level default resource_lock inheritance on T-01 (no CLI --resource-lock)
+        rc_inh, out_inh, err_inh = self.run_cli(
+            "run-verify", "--task", "T-01", "--cmd", fast_cmd,
+            "--log-dir", str(self.log_dir), "--label", "inherit",
+        )
+        self.assertEqual(rc_inh, 0, err_inh)
+        inh_rec = json.loads(out_inh)
+        self.assertEqual(inh_rec["resource_lock"], "compute")
+        self.assertGreaterEqual(inh_rec["lock_wait_sec"], 0.0)
+
+        # Concurrent mutual exclusion via two worker threads invoking run-verify --resource-lock compute
+        timeline_file = self.root / "lock_timeline.txt"
+        t1_started_marker = self.root / "t1_started.flag"
+        cmd_t1 = (
+            f'"{sys.executable}" -B -c '
+            f'"import pathlib, time; '
+            f'pathlib.Path({str(timeline_file)!r}).open(\'a\', encoding=\'utf-8\').write(\'T1-start\\n\'); '
+            f'pathlib.Path({str(t1_started_marker)!r}).write_text(\'1\', encoding=\'utf-8\'); '
+            f'time.sleep(1.5); '
+            f'pathlib.Path({str(timeline_file)!r}).open(\'a\', encoding=\'utf-8\').write(\'T1-end\\n\'); '
+            f'print(\'Ran 1 test\\nOK\')"'
+        )
+        cmd_t2 = (
+            f'"{sys.executable}" -B -c '
+            f'"import pathlib; '
+            f'pathlib.Path({str(timeline_file)!r}).open(\'a\', encoding=\'utf-8\').write(\'T2-start\\n\'); '
+            f'pathlib.Path({str(timeline_file)!r}).open(\'a\', encoding=\'utf-8\').write(\'T2-end\\n\'); '
+            f'print(\'Ran 1 test\\nOK\')"'
+        )
+        results: dict[str, subprocess.CompletedProcess[str]] = {}
+        env = dict(os.environ)
+
+        def run_worker(key: str, task_id: str, cmd_str: str, extra_args: list[str]) -> None:
+            results[key] = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPTS_DIR / "pm_track.py"),
+                    "-f", str(self.state_file),
+                    "run-verify", "--task", task_id, "--cmd", cmd_str,
+                    "--log-dir", str(self.log_dir), "--label", key, *extra_args,
+                ],
+                capture_output=True, text=True, env=env, check=False,
+            )
+
+        th1 = threading.Thread(target=run_worker, args=("w1", "T-01", cmd_t1, ["--resource-lock", "compute"]))
+        th2 = threading.Thread(target=run_worker, args=("w2", "T-02", cmd_t2, ["--resource-lock", "compute"]))
+        th1.start()
+        deadline = time.monotonic() + 5.0
+        while not t1_started_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(t1_started_marker.exists(), "Worker 1 did not start holding lock in time")
+        th2.start()
+        th1.join(timeout=15.0)
+        th2.join(timeout=15.0)
+
+        self.assertEqual(results["w1"].returncode, 0, results["w1"].stderr)
+        self.assertEqual(results["w2"].returncode, 0, results["w2"].stderr)
+        rec1 = json.loads(results["w1"].stdout)
+        rec2 = json.loads(results["w2"].stdout)
+        self.assertEqual(rec1["resource_lock"], "compute")
+        self.assertEqual(rec2["resource_lock"], "compute")
+        self.assertGreater(rec2["lock_wait_sec"], 0.0)
+        events = [ln.strip() for ln in timeline_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(events, ["T1-start", "T1-end", "T2-start", "T2-end"])
+
+        # Lock is cleanly released after both workers finish and immediately re-acquirable
+        lock_path = pm_track.get_resource_lock_path("compute")
+        with pm_track.file_lock(lock_path, timeout_sec=0.1):
+            # While lock is held, --lock-timeout 0.2 fails cleanly with exit 1
+            proc_to = subprocess.run(
+                [
+                    sys.executable, "-B", str(SCRIPTS_DIR / "pm_track.py"),
+                    "-f", str(self.state_file),
+                    "run-verify", "--task", "T-02", "--cmd", fast_cmd,
+                    "--log-dir", str(self.log_dir), "--label", "timeout-test",
+                    "--resource-lock", "compute", "--lock-timeout", "0.2",
+                ],
+                capture_output=True, text=True, env=env, check=False,
+            )
+        self.assertEqual(proc_to.returncode, 1)
+        self.assertIn("Timed out after 0.2s waiting for resource lock 'compute'", proc_to.stderr)
+
+    def test_v110_strict_required_metrics_bounds_enforcement(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Metrics Strict", "--active")
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Measure latency",
+                "--owner-worker", "impl-1", "--files", "src/perf.py",
+                "--required-metrics", "latency_ms",
+            )[0],
+            0,
+        )
+
+        # Non-done task with unregistered required_metrics passes validate with a warning (not error)
+        rc_val_w, _, err_val_w = self.run_cli("validate")
+        self.assertEqual(rc_val_w, 0, err_val_w)
+        self.assertIn("WARNING:", err_val_w)
+        self.assertIn("latency_ms", err_val_w)
+
+        # Passing run-verify with --metrics latency_ms=120 succeeds (no baseline),
+        # but complete-task rejects because latency_ms has no registered set-metric bound
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'Ran 2 tests\\nOK\')"'
+        rc_rv1, out_rv1, err_rv1 = self.run_cli(
+            "run-verify", "--task", "T-01", "--cmd", pass_cmd,
+            "--log-dir", str(self.log_dir), "--metrics", "latency_ms=120",
+        )
+        self.assertEqual(rc_rv1, 0, err_rv1)
+        self.assertTrue(json.loads(out_rv1)["metric_check_passed"])
+
+        rc_ct_unb, _, err_ct_unb = self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1")
+        self.assertEqual(rc_ct_unb, 1)
+        self.assertIn("lack registered min/max bounds", err_ct_unb)
+        self.assertIn("latency_ms", err_ct_unb)
+
+        # Register bound <= 150, then tighten to <= 100 after the earlier 120 measurement
+        self.assertEqual(
+            self.run_cli("set-metric", "--name", "latency_ms", "--max", "150", "--unit", "ms")[0], 0
+        )
+        rc_val_clean, _, err_val_clean = self.run_cli("validate")
+        self.assertEqual(rc_val_clean, 0, err_val_clean)
+        self.assertNotIn("latency_ms", err_val_clean)
+
+        self.assertEqual(
+            self.run_cli("set-metric", "--name", "latency_ms", "--max", "100", "--unit", "ms")[0], 0
+        )
+        rc_ct_tight, _, err_ct_tight = self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1")
+        self.assertEqual(rc_ct_tight, 1)
+        self.assertIn("failed registered bounds", err_ct_tight)
+        self.assertIn("latency_ms", err_ct_tight)
+
+        # Fresh verification meeting tightened bound (85 <= 100) allows completion
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-01", "--cmd", pass_cmd,
+                "--log-dir", str(self.log_dir), "--metrics", "latency_ms=85",
+            )[0],
+            0,
+        )
+        rc_ct_ok, _, err_ct_ok = self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1")
+        self.assertEqual(rc_ct_ok, 0, err_ct_ok)
+        self.assertEqual(self.run_cli("validate")[0], 0)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import shutil
 import sys
 from typing import Any
 
+from .cost_telemetry import refresh_schedule_cost_snapshots
 from .storage import (
     _remove_worker_isolated_sessions, append_replan_log, atomic_write_text, err_exit as _err,
     file_lock, infer_model_vendor, is_cooldown_active, is_strictly_within, is_task_inactive,
@@ -442,6 +443,7 @@ def cmd_kill_worker(args: argparse.Namespace, state_path: Path) -> int:
         worker["status"] = "killed"
         worker["killed_at"] = utc_now()
         _remove_worker_isolated_sessions(data, args.name, worker)
+        refresh_schedule_cost_snapshots(data, state_path=state_path)
         save_schedule(state_path, data)
         sync_runtime_guards(state_path, data)
     if active_children:

@@ -1,4 +1,4 @@
-# 实现角色指南（v1.0.2）
+# 实现角色指南（v1.1.0）
 
 适用于 `implementer`、`fixer` 或 `test-author`。遵守任务简报、运行期读写边界，挂载 [technical-writing-guide.md](./technical-writing-guide.md) 时一并遵守。
 
