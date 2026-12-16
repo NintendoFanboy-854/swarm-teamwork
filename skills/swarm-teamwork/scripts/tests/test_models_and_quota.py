@@ -194,7 +194,7 @@ class TestModelsAndQuota(PMTrackTestBase):
         # 3. Safe catalog merge without clobbering existing fields or inventing fake entries
         catalog_path = self.root / "model-catalog.json"
         initial_catalog = {
-            "schema_version": 3,
+            "schema_version": 4,
             "models": {
                 "model-alpha": v3_catalog_entry("Alpha Coding", strengths=["Fast refactors"]),
                 "model-beta": v3_catalog_entry("Beta Reasoning"),
@@ -405,10 +405,10 @@ class TestModelsAndQuota(PMTrackTestBase):
         self.complete_task("T-01", reviewer="crit-a1")
         self.complete_task("T-02", reviewer="crit-a2")
 
-        # Schema v3 catalog with prior project local_stats on model-verified + various variant_evidence states
+        # Schema v4 catalog with prior project local_stats on model-verified + various variant_evidence states
         catalog_path = self.root / "catalog.json"
         catalog_data = {
-            "schema_version": 3,
+            "schema_version": 4,
             "models": {
                 "model-verified": v3_catalog_entry(
                     "Verified Model",
@@ -619,7 +619,7 @@ class TestModelsAndQuota(PMTrackTestBase):
         catalog_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {"model-v2": v3_catalog_entry("V2", variant_evidence="unverified")},
                 },
                 indent=2,
@@ -796,7 +796,7 @@ class TestModelsAndQuota(PMTrackTestBase):
         catalog_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {
                         "locked-model": {
                             "vendor": "openai",
@@ -925,7 +925,7 @@ class TestModelsAndQuota(PMTrackTestBase):
         catalog_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {
                         "no-vision-weak": {
                             "vendor": "openai",
@@ -1107,7 +1107,7 @@ class TestModelsAndQuota(PMTrackTestBase):
         self.assertEqual(ms_entry["reused_task_rejections"], 1)
 
         # Render physical PROGRESS.md with observable worker reuse columns
-        self.run_cli("set-metric", "--name", "fps", "--op", "min", "--target", "60", "--unit", "fps")
+        self.run_cli("set-metric", "--name", "fps", "--min", "60", "--unit", "fps")
         self.run_cli(
             "add-issue", "--id", "DE-1", "--kind", "dead_end",
             "--title", "Avoid bad cache", "--owner", "impl-1", "--scope", "cache",
@@ -1256,6 +1256,74 @@ class TestModelsAndQuota(PMTrackTestBase):
         rc_q20, _, err_q20 = self.run_cli("set-task-status", "--id", "T-4B", "--status", "in_progress")
         self.assertEqual(rc_q20, 0)
         self.assertIn("16% < 4 slots * 5% = 20%", err_q20)
+
+    def test_v100_catalog_schema_v4_enforcement_and_switch_model_guards_sync(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Catalog", "--active")
+
+        for bad_ver in (1, 2, 3, True):
+            bad_cat = self.root / f"bad_cat_{bad_ver}.json"
+            bad_cat.write_text(
+                json.dumps(
+                    {
+                        "schema_version": bad_ver,
+                        "models": {"gpt-5.4": v3_catalog_entry("GPT 5.4", vendor="openai")},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(pm_track_lib.load_local_catalog_models(bad_cat, strict=False), {})
+            with self.assertRaises(ValueError) as ctx:
+                pm_track_lib.load_local_catalog_models(bad_cat, strict=True)
+            self.assertIn("expected 4", str(ctx.exception))
+
+            rc_chk, _, err_chk = self.run_cli("check-schema", "--no-schedule", "--catalog", str(bad_cat))
+            self.assertEqual(rc_chk, 1)
+            self.assertIn("expected 4", err_chk)
+
+            rc_ms, _, err_ms = self.run_cli("model-stats", "--catalog", str(bad_cat))
+            self.assertEqual(rc_ms, 1)
+            self.assertIn("schema_version 4", err_ms)
+
+            rc_sm, _, err_sm = self.run_cli(
+                "sync-models", "--models-json", json.dumps(["gpt-5.4"]),
+                "--catalog", str(bad_cat), "--offline",
+            )
+            self.assertEqual(rc_sm, 1)
+            self.assertIn("schema_version 4", err_sm)
+
+        # Fresh offline sync-models writes schema_version 4 catalog passing check-schema
+        v4_cat = self.root / "fresh_v4_catalog.json"
+        rc_ok, _, err_ok = self.run_cli(
+            "sync-models", "--models-json", json.dumps(["gpt-5.4", "gemini-3.1-pro-high"]),
+            "--catalog", str(v4_cat), "--offline",
+        )
+        self.assertEqual(rc_ok, 0, err_ok)
+        v4_parsed = json.loads(v4_cat.read_text(encoding="utf-8"))
+        self.assertEqual(v4_parsed["schema_version"], 4)
+        rc_chk_ok, _, err_chk_ok = self.run_cli("check-schema", "--no-schedule", "--catalog", str(v4_cat))
+        self.assertEqual(rc_chk_ok, 0, err_chk_ok)
+
+        # switch-model syncs updated worker model directly into runtime-guards.json
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-sw", "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "claude-sonnet-4-6", "--workspace", "share",
+            )[0],
+            0,
+        )
+        guards_file = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"])
+        state_key = self.state_file.resolve().as_posix()
+        g_before = json.loads(guards_file.read_text(encoding="utf-8"))
+        self.assertEqual(g_before["schedules"][state_key]["worker_guards"]["impl-sw"]["model"], "claude-sonnet-4-6")
+
+        rc_sw, _, err_sw = self.run_cli(
+            "switch-model", "--name", "impl-sw", "--model", "gemini-3.1-pro-high", "--reason", "quota"
+        )
+        self.assertEqual(rc_sw, 0, err_sw)
+        g_after = json.loads(guards_file.read_text(encoding="utf-8"))
+        self.assertEqual(g_after["schedules"][state_key]["worker_guards"]["impl-sw"]["model"], "gemini-3.1-pro-high")
 
 
 if __name__ == "__main__":

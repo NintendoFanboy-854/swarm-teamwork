@@ -111,6 +111,7 @@ def _build_task_view(data: dict[str, Any], task_id: str) -> dict[str, Any]:
         "review_lenses": list(task.get("review_lenses") or []),
         "required_metrics": list(task.get("required_metrics") or []),
         "require_adversarial": bool(task.get("require_adversarial", False)),
+        "require_cold_review": bool(task.get("require_cold_review", False)),
         "needs_arch_challenge": bool(task.get("needs_arch_challenge", False)),
         "rejection_rounds": int(task.get("rejection_rounds", 0)),
         "commit": task.get("commit"),
@@ -215,10 +216,8 @@ def _collect_metrics_summary(data: dict[str, Any]) -> list[dict[str, Any]]:
         out.append(
             {
                 "name": m_name,
-                "op": base.get("op"),
-                "target": base.get("target"),
-                "min_target": base.get("min_target"),
-                "max_target": base.get("max_target"),
+                "min": base.get("min"),
+                "max": base.get("max"),
                 "unit": str(base.get("unit") or ""),
                 "latest_value": latest_val,
                 "status": status,
@@ -420,14 +419,18 @@ def _format_scope_text(payload: dict[str, Any]) -> str:
         lines.append("")
         lines.append("Metrics:")
         for m in payload["metrics"]:
-            if m["min_target"] is not None and m["max_target"] is not None:
-                tgt = f"[{float(m['min_target']):g}, {float(m['max_target']):g}]"
+            min_v, max_v = m.get("min"), m.get("max")
+            if min_v is not None and max_v is not None:
+                tgt = f"[{float(min_v):g}, {float(max_v):g}]"
+            elif min_v is not None:
+                tgt = f">= {float(min_v):g}"
+            elif max_v is not None:
+                tgt = f"<= {float(max_v):g}"
             else:
-                sym = ">=" if m["op"] == "min" else "<="
-                tgt = f"{sym} {float(m['target']):g}"
+                tgt = "-"
             val_str = f"{m['latest_value']:g}" if m["latest_value"] is not None else "-"
             unit_part = f" {m['unit']}" if m["unit"] else ""
-            lines.append(f"  - {m['name']}: {val_str}{unit_part} (target {tgt}{unit_part}) [{m['status']}]")
+            lines.append(f"  - {m['name']}: {val_str}{unit_part} (bounds {tgt}{unit_part}) [{m['status']}]")
 
     return "\n".join(lines)
 
@@ -437,6 +440,9 @@ def cmd_view(args: argparse.Namespace, state_path: Path) -> int:
     task_id = str(getattr(args, "task", None) or "").strip() or None
     milestone_id = str(getattr(args, "milestone", None) or "").strip() or None
     as_json = bool(getattr(args, "json", False))
+
+    if task_id and milestone_id:
+        return err_exit("--task and --milestone cannot be used together.")
 
     with file_lock(state_path):
         data = load_schedule(state_path)

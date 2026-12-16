@@ -556,6 +556,12 @@ def _build_review_entry(
         w = workers.get(wname) if wname else None
         if isinstance(w, dict) and w.get("model") and str(w["model"]).strip():
             entry[key] = str(w["model"]).strip()
+    rev_w = workers.get(reviewer) if reviewer else None
+    if isinstance(rev_w, dict) and (
+        rev_w.get("isolated_review") is True
+        or str(rev_w.get("role") or "").strip().lower() == "isolated-reviewer"
+    ):
+        entry["reviewer_isolated"] = True
     return entry
 
 

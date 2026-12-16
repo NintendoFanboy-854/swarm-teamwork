@@ -24,7 +24,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import pm_track  # noqa: E402
 import pm_track_lib  # noqa: E402
-from tests.helpers import PMTrackTestBase, init_git_repo  # noqa: E402
+from tests.helpers import PMTrackTestBase, init_git_repo, v3_catalog_entry  # noqa: E402
 
 
 class TestGCRenderAndView(PMTrackTestBase):
@@ -1147,7 +1147,7 @@ class TestGCRenderAndView(PMTrackTestBase):
         self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
         self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2", "--active")
         self.assertEqual(
-            self.run_cli("set-metric", "--name", "fps", "--op", "min", "--target", "60", "--unit", "fps")[0],
+            self.run_cli("set-metric", "--name", "fps", "--min", "60", "--unit", "fps")[0],
             0,
         )
 
@@ -1433,7 +1433,7 @@ class TestGCRenderAndView(PMTrackTestBase):
         self.assertEqual(self.run_cli("lock-request", "--goal", "Verify all linked tasks")[0], 0)
         self.assertEqual(
             self.run_cli(
-                "set-metric", "--name", "latency_band", "--min-target", "10", "--max-target", "20", "--unit", "ms"
+                "set-metric", "--name", "latency_band", "--min", "10", "--max", "20", "--unit", "ms"
             )[0],
             0,
         )
@@ -1468,7 +1468,7 @@ class TestGCRenderAndView(PMTrackTestBase):
         self.assertEqual(rc1, 0, err1)
         md1 = self.progress_file.read_text(encoding="utf-8")
         self.assertIn("| `REQ-1` | `must` | `active` | `T-01, T-02` | no | Dual-task feature |", md1)
-        self.assertIn("| `latency_band` | `range` | `[10, 20]` | ms | 15 | `PASS` |", md1)
+        self.assertIn("| `latency_band` | `[10, 20]` | ms | 15 | `PASS` |", md1)
         self.assertNotIn("\x21", md1)
         self.assertNotIn("\u2014", md1)
 
@@ -1479,6 +1479,156 @@ class TestGCRenderAndView(PMTrackTestBase):
         md2 = self.progress_file.read_text(encoding="utf-8")
         self.assertIn("| `REQ-1` | `must` | `active` | `T-01, T-02` | yes | Dual-task feature |", md2)
         self.assertIn("| MUST Requirements Verified | `1/1` |", md2)
+
+    def test_close_milestone_close_wave_rollback_and_atomic_wave_close(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2", "--active")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Core engine")
+        self.run_cli("lock-request", "--goal", "Deliver wave-closed project.")
+
+        for wname, role, model, ms in (
+            ("impl-m1", "implementer", "model-alpha", "M1"),
+            ("ver-m1", "verifier", "model-beta", "M1"),
+            ("impl-m2", "implementer", "model-alpha", "M2"),
+        ):
+            self.assertEqual(
+                self.run_cli(
+                    "add-worker", "--name", wname, "--parent", "coordinator", "--tier", "1",
+                    "--role", role, "--model", model, "--workspace", "share", "--milestone", ms,
+                )[0],
+                0,
+            )
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Wave 1 core",
+            "--owner-worker", "impl-m1", "--files", "src/core.py", "--reqs", "REQ-1",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-02", "--milestone", "M2", "--title", "Wave 2 cli",
+            "--owner-worker", "impl-m2", "--files", "src/cli.py", "--reqs", "REQ-1",
+        )
+        self.run_cli(
+            "add-issue", "--id", "I-BLK", "--kind", "issue", "--blocking",
+            "--title", "Open blocker", "--owner", "coordinator", "--milestone", "M1",
+        )
+
+        art = self.root / "wave_art"
+        (art / "logs").mkdir(parents=True)
+        (art / "reviews").mkdir(parents=True)
+        (art / "reviews" / "T-01-r1.md").write_text("Review pass\n", encoding="utf-8")
+        (art / "M1_summary.md").write_text("# M1 Summary\n", encoding="utf-8")
+
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'Ran 3 tests\\nOK\')"'
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-01", "--cmd", pass_cmd,
+                "--log-dir", str(art / "logs"), "--label", "unit",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "complete-task", "--id", "T-01", "--reviewer", "ver-m1",
+                "--review-file", "reviews/T-01-r1.md", "--seq", "5",
+            )[0],
+            0,
+        )
+
+        cat_path = self.root / "v4_catalog.json"
+        cat_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 4,
+                    "models": {
+                        "model-alpha": v3_catalog_entry("Model Alpha", vendor="openai"),
+                        "model-beta": v3_catalog_entry("Model Beta", vendor="anthropic"),
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Precondition failure (open blocking issue + active workers) aborts with zero disk mutation
+        sched_before_1 = self.state_file.read_bytes()
+        cat_before_1 = cat_path.read_bytes()
+        rc_f1, _, err_f1 = self.run_cli(
+            "close-milestone", "--id", "M1", "--close-wave",
+            "--artifact-dir", str(art), "--catalog", str(cat_path), "--seq", "10",
+        )
+        self.assertEqual(rc_f1, 1)
+        self.assertIn("open blocking issue", err_f1)
+        self.assertIn("impl-m1", err_f1)
+        self.assertEqual(self.state_file.read_bytes(), sched_before_1)
+        self.assertEqual(cat_path.read_bytes(), cat_before_1)
+        self.assertFalse((art / "archive").exists())
+        self.assertFalse((art / "HANDOFF.md").exists())
+        self.assertFalse((art / "PROGRESS.md").exists())
+
+        # 2. Close blocking issue, keep active worker -> still aborts with zero disk mutation
+        self.assertEqual(
+            self.run_cli("close-issue", "--id", "I-BLK", "--resolution", "Resolved")[0], 0
+        )
+        sched_before_2 = self.state_file.read_bytes()
+        rc_f2, _, err_f2 = self.run_cli(
+            "close-milestone", "--id", "M1", "--close-wave",
+            "--artifact-dir", str(art), "--catalog", str(cat_path), "--seq", "10",
+        )
+        self.assertEqual(rc_f2, 1)
+        self.assertIn("active worker", err_f2)
+        self.assertEqual(self.state_file.read_bytes(), sched_before_2)
+        self.assertFalse((art / "archive").exists())
+
+        # 3. Kill M1 workers -> full atomic wave close succeeds end-to-end
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-m1")[0], 0)
+        self.assertEqual(self.run_cli("kill-worker", "--name", "ver-m1")[0], 0)
+        rc_ok, out_ok, err_ok = self.run_cli(
+            "close-milestone", "--id", "M1", "--close-wave",
+            "--artifact-dir", str(art), "--catalog", str(cat_path), "--seq", "10",
+        )
+        self.assertEqual(rc_ok, 0, err_ok)
+        res = json.loads(out_ok)
+        self.assertEqual(res["closed"], "M1")
+        self.assertEqual(res["seq"], 10)
+        self.assertTrue(res["state_compacted"])
+        self.assertGreaterEqual(res["archived_count"], 2)
+        self.assertIn("model-alpha", res["catalog_updated"])
+        self.assertEqual(res["errors"], [])
+
+        # Verify milestone closed, archive created, catalog stats merged, HANDOFF/PROGRESS written, validate passes
+        st_after = self.load_state()
+        self.assertEqual(st_after["milestones"]["M1"]["status"], "closed")
+        self.assertFalse(st_after["milestones"]["M1"]["active"])
+        self.assertNotIn("impl-m1", st_after["workers"])
+        self.assertIn("impl-m1", st_after["archived_workers"])
+        self.assertTrue((art / "archive" / "M1" / "state-archive.json").is_file())
+        self.assertTrue((art / "archive" / "M1" / "M1_summary.md").is_file())
+        self.assertTrue((art / "archive" / "M1" / "reviews" / "T-01-r1.md").is_file())
+        self.assertTrue((art / "HANDOFF.md").is_file())
+        self.assertTrue((art / "PROGRESS.md").is_file())
+        self.assertIn("Deliver wave-closed project.", (art / "HANDOFF.md").read_text(encoding="utf-8"))
+        self.assertIn("## 1. Project Overview", (art / "PROGRESS.md").read_text(encoding="utf-8"))
+
+        cat_after = json.loads(cat_path.read_text(encoding="utf-8"))
+        self.assertEqual(cat_after["schema_version"], 4)
+        self.assertIn("local_stats", cat_after["models"]["model-alpha"])
+        self.assertEqual(
+            cat_after["models"]["model-alpha"]["local_stats"]["tasks_done"], 1
+        )
+        rc_val, _, err_val = self.run_cli("validate")
+        self.assertEqual(rc_val, 0, err_val)
+
+    def test_view_rejects_task_and_milestone_together(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Build",
+            "--owner-worker", "impl-1", "--files", "src/a.py",
+        )
+        for extra in ((), ("--json",)):
+            rc, _, err = self.run_cli("view", "--task", "T-01", "--milestone", "M1", *extra)
+            self.assertEqual(rc, 1)
+            self.assertIn("cannot be used together", err)
 
 
 if __name__ == "__main__":

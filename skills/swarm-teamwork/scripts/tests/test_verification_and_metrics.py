@@ -256,7 +256,7 @@ class TestVerificationAndMetrics(PMTrackTestBase):
         self.assertEqual(c_ok, 0, err_ok)
         self.assertEqual(self.run_cli("validate")[0], 0)
 
-        # 4. Schema v3 requires after_review_count strictly (no timestamp fallback)
+        # 4. Schema v4 requires after_review_count strictly (no timestamp fallback)
         data = self.load_state()
         data["tasks"]["T-01"]["verifications"] = [
             {
@@ -854,11 +854,11 @@ class TestVerificationAndMetrics(PMTrackTestBase):
         self.init_default(depth=1)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Perf and Fixes", "--active")
         self.assertEqual(
-            self.run_cli("set-metric", "--name", "fps", "--op", "min", "--target", "60", "--unit", "fps")[0],
+            self.run_cli("set-metric", "--name", "fps", "--min", "60", "--unit", "fps")[0],
             0,
         )
         self.assertEqual(
-            self.run_cli("set-metric", "--name", "mem_mb", "--op", "max", "--target", "512", "--unit", "MB")[0],
+            self.run_cli("set-metric", "--name", "mem_mb", "--max", "512", "--unit", "MB")[0],
             0,
         )
         self.run_cli(
@@ -1133,7 +1133,7 @@ class TestVerificationAndMetrics(PMTrackTestBase):
         weak_cat.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {
                         "weak-coder": {
                             "vendor": "openai",
@@ -1351,25 +1351,32 @@ class TestVerificationAndMetrics(PMTrackTestBase):
         self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Conserve flux")
         self.run_cli("lock-request", "--goal", "Verify flux conservation range.")
 
-        # Reject invalid metric bound combinations
+        # Reject invalid metric bound combinations and obsolete flags
         self.assertEqual(
-            self.run_cli("set-metric", "--name", "bad", "--min-target", "2.0", "--max-target", "1.0")[0],
+            self.run_cli("set-metric", "--name", "bad", "--min", "2.0", "--max", "1.0")[0],
             1,
         )
         self.assertEqual(
-            self.run_cli("set-metric", "--name", "bad", "--op", "min", "--min-target", "0.5")[0],
+            self.run_cli("set-metric", "--name", "bad")[0],
             1,
         )
+        for bad_args in (
+            ("set-metric", "--name", "bad", "--op", "min", "--target", "0.5"),
+            ("set-metric", "--name", "bad", "--min-target", "0.5"),
+            ("set-metric", "--name", "bad", "--max-target", "1.5"),
+        ):
+            self.assertNotEqual(self.run_cli(*bad_args)[0], 0)
 
-        # Register range metric q_min in [0.99, 1.01]
+        # Register canonical range metric q_min in [0.99, 1.01]
         rc_sm, _, err_sm = self.run_cli(
-            "set-metric", "--name", "q_min", "--min-target", "0.99", "--max-target", "1.01",
+            "set-metric", "--name", "q_min", "--min", "0.99", "--max", "1.01",
         )
         self.assertEqual(rc_sm, 0, err_sm)
         q_metric = self.load_state()["metrics"]["q_min"]
-        self.assertEqual(q_metric["op"], "range")
-        self.assertAlmostEqual(q_metric["min_target"], 0.99)
-        self.assertAlmostEqual(q_metric["max_target"], 1.01)
+        self.assertEqual(set(q_metric.keys()), {"name", "min", "max", "unit", "updated_at"})
+        self.assertAlmostEqual(q_metric["min"], 0.99)
+        self.assertAlmostEqual(q_metric["max"], 1.01)
+        self.assertEqual(q_metric["unit"], "")
 
         self.assertEqual(
             self.run_cli(
@@ -1412,7 +1419,7 @@ class TestVerificationAndMetrics(PMTrackTestBase):
 
         # Benchmark mode validate --check-completion fails on unmeasured registered baseline
         self.assertEqual(
-            self.run_cli("set-metric", "--name", "l2_err", "--max-target", "0.001")[0], 0
+            self.run_cli("set-metric", "--name", "l2_err", "--max", "0.001")[0], 0
         )
         rc_cc_fail, _, err_cc_fail = self.run_cli("validate", "--check-completion")
         self.assertEqual(rc_cc_fail, 1)
@@ -1474,6 +1481,213 @@ class TestVerificationAndMetrics(PMTrackTestBase):
             self.assertEqual(rc, 0, f"Unexpected failure for {sample_out!r}: {err}")
             rec = json.loads(out)
             self.assertFalse(rec.get("vacuous_probe_rejected", False))
+
+    def test_canonical_metrics_min_max_schema_and_apply_plan_validation(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Metrics", "--active")
+
+        # Valid canonical one-sided and two-sided metrics pass check-schema
+        self.assertEqual(
+            self.run_cli("set-metric", "--name", "min_only", "--min", "10", "--unit", "ops/s")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("set-metric", "--name", "max_only", "--max", "250", "--unit", "ms")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("set-metric", "--name", "band", "--min", "0.5", "--max", "0.5", "--unit", "ratio")[0], 0
+        )
+        metrics_map = self.load_state()["metrics"]
+        self.assertEqual(
+            set(metrics_map["min_only"].keys()), {"name", "min", "max", "unit", "updated_at"}
+        )
+        self.assertEqual(metrics_map["min_only"]["min"], 10.0)
+        self.assertIsNone(metrics_map["min_only"]["max"])
+        self.assertIsNone(metrics_map["max_only"]["min"])
+        self.assertEqual(metrics_map["max_only"]["max"], 250.0)
+        self.assertEqual(metrics_map["band"]["min"], 0.5)
+        self.assertEqual(metrics_map["band"]["max"], 0.5)
+        self.assertEqual(self.run_cli("check-schema")[0], 0)
+
+        # check-schema rejects obsolete op/target/min_target/max_target, empty bounds, and min > max
+        good_raw = self.state_file.read_text(encoding="utf-8")
+        bad_sched = json.loads(good_raw)
+        bad_sched["metrics"]["legacy_op"] = {
+            "name": "legacy_op",
+            "op": "min",
+            "target": 60,
+            "min": 60,
+            "max": None,
+            "unit": "fps",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        bad_sched["metrics"]["legacy_range"] = {
+            "name": "legacy_range",
+            "min_target": 1.0,
+            "max_target": 2.0,
+            "min": 1.0,
+            "max": 2.0,
+            "unit": "",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        bad_sched["metrics"]["unbound"] = {
+            "name": "unbound",
+            "min": None,
+            "max": None,
+            "unit": "",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        bad_sched["metrics"]["inverted"] = {
+            "name": "inverted",
+            "min": 5.0,
+            "max": 2.0,
+            "unit": "",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        self.state_file.write_text(json.dumps(bad_sched, indent=2), encoding="utf-8")
+        rc_sch, _, err_sch = self.run_cli("check-schema")
+        self.assertEqual(rc_sch, 1)
+        for tok in (
+            "metrics.legacy_op.op: obsolete key",
+            "metrics.legacy_op.target: obsolete key",
+            "metrics.legacy_range.min_target: obsolete key",
+            "metrics.legacy_range.max_target: obsolete key",
+            "metrics.unbound must specify at least one non-null 'min' or 'max' bound",
+            "metrics.inverted.min (5.0) must be <= max (2.0)",
+        ):
+            self.assertIn(tok, err_sch)
+        self.state_file.write_text(good_raw, encoding="utf-8")
+
+        # apply-plan rejects obsolete keys, missing bounds, and min > max; accepts canonical bounds
+        for bad_metric, expected_tok in (
+            ({"name": "m1", "op": "min", "target": 10}, "obsolete key(s): op, target"),
+            ({"name": "m2", "min_target": 1, "max_target": 2}, "obsolete key(s): min_target, max_target"),
+            ({"name": "m3", "unit": "ms"}, "at least one of 'min' or 'max'"),
+            ({"name": "m4", "min": 10, "max": 5}, "'min' cannot exceed 'max'"),
+        ):
+            rc_bp, _, err_bp = self.run_cli(
+                "apply-plan", "--plan-json", json.dumps({"metrics": [bad_metric]})
+            )
+            self.assertEqual(rc_bp, 1)
+            self.assertIn(expected_tok, err_bp)
+
+        rc_ap, _, err_ap = self.run_cli(
+            "apply-plan",
+            "--plan-json",
+            json.dumps({"metrics": [{"name": "throughput", "min": 100, "max": 500, "unit": "ops/s"}]}),
+        )
+        self.assertEqual(rc_ap, 0, err_ap)
+        tp = self.load_state()["metrics"]["throughput"]
+        self.assertEqual(set(tp.keys()), {"name", "min", "max", "unit", "updated_at"})
+        self.assertEqual(tp["min"], 100.0)
+        self.assertEqual(tp["max"], 500.0)
+        self.assertEqual(self.run_cli("check-schema")[0], 0)
+
+    def test_require_cold_review_lifecycle_and_post_gc_persistence(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Paper Delivery", "--active")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Publish cold-reviewed guide")
+        self.run_cli("lock-request", "--goal", "Deliver cold-reviewed standalone document.")
+
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "model-a", "--workspace", "share", "--milestone", "M1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "ver-plain", "--parent", "coordinator", "--tier", "1",
+                "--role", "verifier", "--model", "model-b", "--workspace", "inherit", "--milestone", "M1",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Standalone technical report",
+                "--owner-worker", "impl-1", "--files", "docs/report.md", "--reqs", "REQ-1",
+                "--require-cold-review",
+            )[0],
+            0,
+        )
+        self.assertTrue(self.load_state()["tasks"]["T-01"]["require_cold_review"])
+
+        # Passing verification alone + plain non-isolated verifier PASS review is rejected
+        pass_cmd = f'"{sys.executable}" -B -c "print(\'Ran 2 tests\\nOK\')"'
+        art_dir = self.root / "cold_art"
+        (art_dir / "logs").mkdir(parents=True)
+        (art_dir / "reviews").mkdir(parents=True)
+        self.assertEqual(
+            self.run_cli(
+                "run-verify", "--task", "T-01", "--cmd", pass_cmd,
+                "--log-dir", str(art_dir / "logs"), "--label", "doccheck",
+            )[0],
+            0,
+        )
+        rc_ct_plain, _, err_ct_plain = self.run_cli(
+            "complete-task", "--id", "T-01", "--reviewer", "ver-plain"
+        )
+        self.assertEqual(rc_ct_plain, 1)
+        self.assertIn("prepare-isolated-review", err_ct_plain)
+        self.assertIn("reviewer_isolated", err_ct_plain)
+
+        # Even if a plain verifier PASS review is recorded directly, done is still rejected
+        self.assertEqual(
+            self.run_cli(
+                "record-review", "--task", "T-01", "--reviewer", "ver-plain", "--result", "pass",
+                "--review-file", "reviews/T-01-plain.md",
+            )[0],
+            0,
+        )
+        (art_dir / "reviews" / "T-01-plain.md").write_text("Plain review.\n", encoding="utf-8")
+        self.assertNotIn("reviewer_isolated", self.load_state()["tasks"]["T-01"]["reviews"][-1])
+        rc_done_plain, _, err_done_plain = self.run_cli(
+            "set-task-status", "--id", "T-01", "--status", "done"
+        )
+        self.assertEqual(rc_done_plain, 1)
+        self.assertIn("reviewer_isolated", err_done_plain)
+
+        # Stage isolated deliverables and register isolated-reviewer worker
+        deliverable = self.root / "report.md"
+        deliverable.write_text("# Standalone Report\nSelf-contained content.\n", encoding="utf-8")
+        rc_prep, _, err_prep = self.run_cli(
+            "prepare-isolated-review", "--task", "T-01", "--artifact-dir", str(art_dir),
+            "--sources", str(deliverable), "--worker", "iso-rev",
+        )
+        self.assertEqual(rc_prep, 0, err_prep)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "iso-rev", "--parent", "coordinator", "--tier", "1",
+                "--role", "isolated-reviewer", "--model", "model-c", "--workspace", "inherit",
+                "--milestone", "M1", "--isolated-review",
+            )[0],
+            0,
+        )
+
+        # Complete task with isolated-reviewer PASS -> records reviewer_isolated=True and succeeds
+        (art_dir / "reviews" / "T-01-cold.md").write_text("Cold review PASS.\n", encoding="utf-8")
+        rc_ct_iso, out_ct_iso, err_ct_iso = self.run_cli(
+            "complete-task", "--id", "T-01", "--reviewer", "iso-rev",
+            "--review-file", "reviews/T-01-cold.md", "--seq", "10",
+        )
+        self.assertEqual(rc_ct_iso, 0, err_ct_iso)
+        self.assertEqual(json.loads(out_ct_iso)["status"], "done")
+        t1_reviews = self.load_state()["tasks"]["T-01"]["reviews"]
+        self.assertTrue(t1_reviews[-1].get("reviewer_isolated") is True)
+
+        # Close milestone and run gc --archive-closed-milestones; validate --check-completion stays valid
+        for wn in ("impl-1", "ver-plain", "iso-rev"):
+            self.assertEqual(self.run_cli("kill-worker", "--name", wn)[0], 0)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1", "--seq", "12")[0], 0)
+        rc_gc, out_gc, err_gc = self.run_cli(
+            "gc", "--artifact-dir", str(art_dir), "--archive-closed-milestones", "--seq", "14"
+        )
+        self.assertEqual(rc_gc, 0, err_gc)
+        self.assertTrue(json.loads(out_gc)["state_compacted"])
+        post_gc_reviews = self.load_state()["tasks"]["T-01"]["reviews"]
+        self.assertTrue(any(r.get("reviewer_isolated") is True for r in post_gc_reviews))
+        rc_cc, _, err_cc = self.run_cli("validate", "--check-completion")
+        self.assertEqual(rc_cc, 0, err_cc)
 
 
 if __name__ == "__main__":

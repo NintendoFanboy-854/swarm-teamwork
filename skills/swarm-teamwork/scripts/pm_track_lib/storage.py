@@ -25,7 +25,7 @@ else:
     import fcntl  # type: ignore[import-not-found]
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -52,7 +52,6 @@ VALID_REQ_STATUSES = ("active", "dropped")
 VALID_SOURCE_TIERS = (1, 2, 3)
 VALID_TASK_KINDS = ("feature", "bugfix", "refactor", "spike", "test", "benchmark")
 VALID_PROBE_KINDS = ("stress", "boundary", "property", "concurrency", "numerical", "fault")
-VALID_METRIC_OPS = ("min", "max")
 VALID_DIMENSION_TIERS = ("strong", "standard", "weak", "unknown")
 VALID_MILESTONE_STATUSES = ("planned", "active", "closed", "dropped")
 CLOSED_MILESTONE_STATUSES = {"closed"}
@@ -362,7 +361,7 @@ def host_matches_blocked(host: str, blocked_domains: list[str]) -> str | None:
 def resolve_model_dimensions(
     model_id: str, catalog_models: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Read structured model capability dimensions and vision flag from v3 catalog metadata."""
+    """Read structured model capability dimensions and vision flag from v4 catalog metadata."""
     result: dict[str, Any] = {
         "planning_and_precision": "unknown",
         "agentic_coding": "unknown",
@@ -651,7 +650,7 @@ _OBSOLETE_CATALOG_ENTRY_KEYS = (
 
 
 def load_schedule(path: Path) -> dict[str, Any]:
-    """Load and validate schema_version 3 schedule.json from disk."""
+    """Load and validate schema_version 4 schedule.json from disk."""
     if not path.exists():
         raise FileNotFoundError(f"State file not found: {path}")
     with path.open("r", encoding="utf-8") as handle:
@@ -687,7 +686,8 @@ def load_schedule(path: Path) -> dict[str, Any]:
         "core_goal": "",
         "request_file": None,
         "request_sha256": None,
-        "baseline_must": {},
+        "baseline_must": [],
+        "goal_history": [],
         "locked_at": None,
         "updated_at": None,
     }
@@ -743,7 +743,7 @@ def get_anchor_mirror_path(state_path: Path) -> Path:
 def load_local_catalog_models(
     catalog_path: Path | None = None, strict: bool = False
 ) -> dict[str, Any]:
-    """Read local v3 model-catalog.json models dict, rejecting older catalogs when strict."""
+    """Read local v4 model-catalog.json models dict, rejecting older catalogs when strict."""
     target = catalog_path if catalog_path is not None else (get_guards_path().parent / "model-catalog.json")
     try:
         if not target.exists() or not target.is_file():
@@ -938,17 +938,25 @@ def _build_worker_guards(state_path: Path, data: dict[str, Any]) -> dict[str, di
                         seen_denied.add(cleaned_wp)
                         merged_denied.append(cleaned_wp)
         wkey = str(wname)
+        merged_tasks: set[str] = set(tasks_by_worker.get(wkey, set()))
+        raw_assigned = worker.get("assigned_tasks")
+        if isinstance(raw_assigned, list):
+            for raw_tid in raw_assigned:
+                if isinstance(raw_tid, str) and raw_tid.strip():
+                    merged_tasks.add(raw_tid.strip())
         worker_guards[wkey] = {
             "worker_name": wkey,
             "conversation_id": str(worker.get("conversation_id") or "").strip(),
             "role": str(worker.get("role") or "").strip(),
             "tier": int(worker.get("tier", 1)),
+            "parent": str(worker.get("parent") or "").strip(),
+            "model": str(worker.get("model") or "").strip(),
             "workspace": str(worker.get("workspace") or "").strip(),
             "repo_dir": repo_dir,
             "artifact_dir": art_dir,
             "vcs": vcs,
             "frozen_paths": list(frozen_paths),
-            "assigned_tasks": sorted(tasks_by_worker.get(wkey, set())),
+            "assigned_tasks": sorted(merged_tasks),
             "allowed_write_scopes": sorted(scopes_by_worker.get(wkey, set())),
             "allowed_read_paths": [str(p) for p in raw_reads if isinstance(p, str) and p.strip()]
             if isinstance(raw_reads, list)
@@ -960,6 +968,34 @@ def _build_worker_guards(state_path: Path, data: dict[str, Any]) -> dict[str, di
             "isolated_review": bool(worker.get("isolated_review", False)),
         }
     return worker_guards
+
+
+def _collect_active_task_owner_state(
+    data: dict[str, Any],
+) -> tuple[dict[str, str], list[str]]:
+    """Collect active non-done task_owners mapping and sorted in_progress_owners list."""
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
+    milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+    dropped_ms = {
+        mid for mid, ms in milestones.items() if isinstance(ms, dict) and is_milestone_dropped(ms)
+    }
+    task_owners: dict[str, str] = {}
+    in_progress_set: set[str] = set()
+    for tid in sorted(tasks):
+        task = tasks[tid]
+        if not isinstance(task, dict):
+            continue
+        if task.get("status") == "done" or is_task_inactive(task):
+            continue
+        if task.get("milestone") in dropped_ms:
+            continue
+        owner = str(task.get("owner_worker") or "").strip()
+        if not owner:
+            continue
+        task_owners[str(tid)] = owner
+        if task.get("status") == "in_progress":
+            in_progress_set.add(owner)
+    return task_owners, sorted(in_progress_set)
 
 
 def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
@@ -976,7 +1012,7 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
                 if (
                     isinstance(loaded, dict)
                     and not isinstance(loaded_ver, bool)
-                    and loaded_ver in (2, SCHEMA_VERSION)
+                    and loaded_ver == SCHEMA_VERSION
                     and isinstance(loaded.get("schedules"), dict)
                 ):
                     guards_data = {
@@ -1005,22 +1041,35 @@ def sync_runtime_guards(state_path: Path, data: dict[str, Any]) -> None:
         raw_isolated = data.get("isolated_sessions")
         isolated_sessions = dict(raw_isolated) if isinstance(raw_isolated, dict) else {}
         worker_guards = _build_worker_guards(state_path, data)
-
-        if (
+        milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+        all_milestones_terminal = bool(milestones) and all(
+            isinstance(ms, dict) and (is_milestone_closed(ms) or is_milestone_dropped(ms))
+            for ms in milestones.values()
+        )
+        all_runtime_empty = (
             not vendor_cooldowns
             and not paused_until
             and not isolated_sessions
             and not worker_guards
-        ):
+        )
+
+        if not state_path.exists() or (all_milestones_terminal and all_runtime_empty):
             schedules.pop(state_key, None)
         else:
             vcs, frozen_paths, denied_paths = _extract_project_vcs_and_paths(data)
+            task_owners, in_progress_owners = _collect_active_task_owner_state(data)
+            anchor = data.get("request_anchor")
+            request_locked = bool(anchor.get("locked", False)) if isinstance(anchor, dict) else False
             schedule_entry: dict[str, Any] = {
+                "initialized": True,
+                "request_locked": request_locked,
                 "updated_at": utc_now(),
                 "repo_dir": str(data.get("repo_dir") or "").strip(),
                 "vcs": vcs,
                 "frozen_paths": frozen_paths,
                 "denied_paths": denied_paths,
+                "task_owners": task_owners,
+                "in_progress_owners": in_progress_owners,
                 "vendor_cooldowns": vendor_cooldowns,
                 "paused_until": paused_until,
                 "paused_reason": paused_reason,

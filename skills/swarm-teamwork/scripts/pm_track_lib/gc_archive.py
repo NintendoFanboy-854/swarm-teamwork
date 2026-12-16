@@ -311,14 +311,19 @@ def _select_kept_indices(
     if is_done and revs:
         keep_r.add(len(revs) - 1)
         req_lenses = [str(x).strip() for x in (task.get("review_lenses") or []) if str(x).strip()]
-        if req_lenses:
-            latest_by_lens: dict[str, int] = {}
-            for idx, r in enumerate(revs):
-                if _is_valid_pass_review(r, owner):
+        latest_by_lens: dict[str, int] = {}
+        latest_isolated_idx: int | None = None
+        for idx, r in enumerate(revs):
+            if _is_valid_pass_review(r, owner):
+                if req_lenses:
                     lens_val = str(r.get("lens") or "general").strip() or "general"
                     if lens_val in req_lenses:
                         latest_by_lens[lens_val] = idx
-            keep_r.update(latest_by_lens.values())
+                if r.get("reviewer_isolated") is True:
+                    latest_isolated_idx = idx
+        keep_r.update(latest_by_lens.values())
+        if latest_isolated_idx is not None:
+            keep_r.add(latest_isolated_idx)
 
     return keep_v, keep_r
 
@@ -378,13 +383,19 @@ def _compact_closed_state(
                 if isinstance(v, dict) and not str(v.get("owner_model") or "").strip() and resolved_model:
                     v["owner_model"] = resolved_model
             for r in task.get("reviews", []):
-                if isinstance(r, dict) and not str(r.get("reviewer_model") or "").strip():
+                if isinstance(r, dict):
                     rev_name = str(r.get("reviewer") or "").strip()
                     rev_w = workers.get(rev_name) if rev_name else None
                     if isinstance(rev_w, dict):
-                        rev_model = str(rev_w.get("model") or "").strip()
-                        if rev_model:
-                            r["reviewer_model"] = rev_model
+                        if not str(r.get("reviewer_model") or "").strip():
+                            rev_model = str(rev_w.get("model") or "").strip()
+                            if rev_model:
+                                r["reviewer_model"] = rev_model
+                        if r.get("reviewer_isolated") is None and (
+                            rev_w.get("isolated_review") is True
+                            or str(rev_w.get("role") or "").strip().lower() == "isolated-reviewer"
+                        ):
+                            r["reviewer_isolated"] = True
 
         sorted_inactive = sorted(inactive_ms)
         fallback_mid = sorted_inactive[-1]
@@ -1262,22 +1273,20 @@ def _read_git_head(repo_dir: str | Path, ssh_host: str | None = None) -> str | N
     return proc.stdout.decode("utf-8", errors="replace").strip() or None
 
 
-def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
-    """Generate a plain Markdown handoff snapshot for session recovery."""
-    with file_lock(state_path):
-        data = load_schedule(state_path)
-
+def render_handoff_markdown(
+    data: dict[str, Any],
+    state_path: Path,
+    *,
+    repo_dir: str | None = None,
+    ssh_host: str | None = None,
+) -> str:
+    """Render a plain Markdown handoff snapshot from schedule data."""
     eff_ssh = (
-        str(getattr(args, "ssh_host", None) or "").strip()
-        or str(data.get("ssh_host") or "").strip()
+        str(ssh_host or "").strip() or str(data.get("ssh_host") or "").strip()
     ) or None
     eff_repo = (
-        str(getattr(args, "repo_dir", None) or "").strip()
-        or str(data.get("repo_dir") or "").strip()
+        str(repo_dir or "").strip() or str(data.get("repo_dir") or "").strip()
     ) or None
-    cat_arg = getattr(args, "catalog", None)
-    if cat_arg:
-        load_local_catalog_models(Path(cat_arg), strict=True)
 
     vcs_mode = str(data.get("vcs") or "git").strip().lower()
     head_sha = _read_git_head(eff_repo, ssh_host=eff_ssh) if (eff_repo and vcs_mode == "git") else None
@@ -1490,8 +1499,25 @@ def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
     lines.append(first_cmd)
     lines.append("```")
     lines.append("")
+    return "\n".join(lines)
 
+
+def cmd_handoff(args: argparse.Namespace, state_path: Path) -> int:
+    """Generate a plain Markdown handoff snapshot for session recovery."""
+    with file_lock(state_path):
+        data = load_schedule(state_path)
+
+    cat_arg = getattr(args, "catalog", None)
+    if cat_arg:
+        load_local_catalog_models(Path(cat_arg), strict=True)
+
+    markdown = render_handoff_markdown(
+        data,
+        state_path,
+        repo_dir=getattr(args, "repo_dir", None),
+        ssh_host=getattr(args, "ssh_host", None),
+    )
     out_path = Path(getattr(args, "out", "HANDOFF.md") or "HANDOFF.md")
-    atomic_write_text(out_path, "\n".join(lines))
+    atomic_write_text(out_path, markdown)
     print(f"Wrote handoff snapshot to {out_path}.")
     return 0

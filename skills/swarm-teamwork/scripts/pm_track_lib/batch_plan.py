@@ -1,4 +1,4 @@
-"""Single-transaction batch plan application (apply-plan) for pm_track."""
+"""Single-transaction batch plan application (apply-plan) and composite wave close."""
 
 from __future__ import annotations
 
@@ -6,9 +6,13 @@ import argparse
 import copy
 import json
 from pathlib import Path
+import shutil
 import sys
 from typing import Any
 
+from .briefs import write_task_or_worker_brief
+from .gc_archive import _plan_and_apply_gc, list_linked_worktrees, render_handoff_markdown
+from .model_stats import _merge_catalog_model_stats, compute_model_stats
 from .requirements import (
     _resolve_existing_file,
     default_request_anchor,
@@ -18,13 +22,13 @@ from .requirements import (
     validate_req_and_source_links,
     write_anchor_mirror,
 )
+from .schema_check import check_catalog_schema
 from .storage import (
     CLOSED_MILESTONE_STATUSES,
     DROPPED_MILESTONE_STATUSES,
     SCHEMA_VERSION,
     VALID_INTEGRITY_MODES,
     VALID_ISSUE_KINDS,
-    VALID_METRIC_OPS,
     VALID_MILESTONE_STATUSES,
     VALID_REQ_KINDS,
     VALID_SOURCE_TIERS,
@@ -34,26 +38,32 @@ from .storage import (
     append_replan_log,
     atomic_write_text,
     compute_file_sha256,
+    emit_jit_hints,
     err_exit as _err,
     extract_url_host,
     file_lock,
+    get_guards_path,
     get_progress_renderer,
     host_matches_blocked,
     is_milestone_closed,
     is_milestone_dropped,
     is_safe_repo_relpath,
+    is_task_inactive,
+    is_unsafe_root_dir,
     is_valid_worker_name,
     load_local_catalog_models,
     load_schedule,
     normalize_path,
     parse_csv_list,
     record_seq_snapshot,
+    run_git_cmd,
     sanitize_filename_part,
     save_schedule,
     sync_runtime_guards,
     utc_now,
 )
-from .validation import validate_schedule
+from .task_commands import _find_milestone_active_workers
+from .validation import is_monitor_worker, validate_schedule
 from .worker_commands import (
     _bundled_isolated_review_guides,
     _check_active_vendor_cooldown,
@@ -195,6 +205,8 @@ def _build_init_schedule(
         "workers": {},
         "issues": {},
         "metrics": {},
+        "archived_workers": [],
+        "archived_reviewers": [],
         "completion_history": [],
         "replan_log": [],
         "vendor_cooldowns": {},
@@ -418,6 +430,17 @@ def _apply_workers(
             "added_at": now,
             "killed_at": None,
         }
+        assigned_tasks: list[str] = []
+        seen_assigned: set[str] = set()
+        for t_field in ("task", "tasks", "assigned_tasks"):
+            if item.get(t_field) is not None:
+                for tid_val in _parse_str_list(item.get(t_field), f"workers[{idx}].{t_field}", errors):
+                    if tid_val not in seen_assigned:
+                        seen_assigned.add(tid_val)
+                        assigned_tasks.append(tid_val)
+        if assigned_tasks:
+            entry["assigned_tasks"] = assigned_tasks
+
         raw_art = _str(item.get("artifact_dir"))
         art_resolved_str = ""
         if raw_art:
@@ -500,10 +523,11 @@ def _apply_tasks(
     plan: dict[str, Any],
     now: str,
     errors: list[str],
-) -> int:
+) -> tuple[int, list[tuple[str, str | None, bool]]]:
     tasks = data.setdefault("tasks", {})
     milestones = data.get("milestones", {})
     added = 0
+    brief_specs: list[tuple[str, str | None, bool]] = []
     for idx, item in _iter_section(plan, "tasks", errors):
         tid = _str(item.get("id"))
         mid = _str(item.get("milestone"))
@@ -583,6 +607,7 @@ def _apply_tasks(
             "needs_arch_challenge": False,
             "challenge_reviews": [],
             "require_adversarial": bool(item.get("require_adversarial", False)),
+            "require_cold_review": bool(item.get("require_cold_review", False)),
             "commit": None,
             "verifications": [],
             "reviews": [],
@@ -590,8 +615,11 @@ def _apply_tasks(
             "created_at": now,
             "updated_at": now,
         }
+        brief_notes = _str(item.get("brief_notes")) or None
+        ext_deliv = bool(item.get("external_deliverable", False))
+        brief_specs.append((tid, brief_notes, ext_deliv))
         added += 1
-    return added
+    return added, brief_specs
 
 
 def _apply_metrics_and_issues(
@@ -605,80 +633,35 @@ def _apply_metrics_and_issues(
     metrics_added = 0
     for idx, item in _iter_section(plan, "metrics", errors):
         name = _str(item.get("name"))
-        raw_op = item.get("op")
-        op = _str(raw_op).lower() if raw_op is not None else ""
-        target = item.get("target")
-        min_t = item.get("min_target")
-        max_t = item.get("max_target")
-        unit = _str(item.get("unit"))
-        has_bounds = (min_t is not None) or (max_t is not None)
-        has_legacy = (raw_op is not None) or (target is not None)
         if not name or name in seen_metrics:
             errors.append(f"metrics[{idx}] requires a unique non-empty name.")
             continue
-        if has_bounds and has_legacy:
+        obsolete_hits = [k for k in ("op", "target", "min_target", "max_target") if k in item]
+        if obsolete_hits:
             errors.append(
-                f"metrics[{idx}] ('{name}') cannot combine min_target/max_target with op/target."
+                f"metrics[{idx}] ('{name}') contains obsolete key(s): {', '.join(obsolete_hits)} "
+                "(use canonical 'min' and/or 'max')."
             )
             continue
-        if has_bounds:
-            bad_min = min_t is not None and (
-                isinstance(min_t, bool) or not isinstance(min_t, (int, float))
-            )
-            bad_max = max_t is not None and (
-                isinstance(max_t, bool) or not isinstance(max_t, (int, float))
-            )
-            if bad_min or bad_max:
-                errors.append(f"metrics[{idx}] ('{name}') min_target and max_target must be numeric.")
-                continue
-            if min_t is not None and max_t is not None and float(min_t) > float(max_t):
-                errors.append(
-                    f"metrics[{idx}] ('{name}') min_target cannot exceed max_target."
-                )
-                continue
-            seen_metrics.add(name)
-            if min_t is not None and max_t is not None:
-                min_val, max_val = float(min_t), float(max_t)
-                metrics[name] = {
-                    "name": name,
-                    "op": "range",
-                    "min_target": min_val,
-                    "max_target": max_val,
-                    "target": min_val,
-                    "unit": unit,
-                    "updated_at": now,
-                }
-            elif min_t is not None:
-                min_val = float(min_t)
-                metrics[name] = {
-                    "name": name,
-                    "op": "min",
-                    "target": min_val,
-                    "min_target": min_val,
-                    "unit": unit,
-                    "updated_at": now,
-                }
-            else:
-                max_val = float(max_t)
-                metrics[name] = {
-                    "name": name,
-                    "op": "max",
-                    "target": max_val,
-                    "max_target": max_val,
-                    "unit": unit,
-                    "updated_at": now,
-                }
-            metrics_added += 1
+        min_v = item.get("min")
+        max_v = item.get("max")
+        unit = _str(item.get("unit"))
+        if min_v is None and max_v is None:
+            errors.append(f"metrics[{idx}] ('{name}') requires at least one of 'min' or 'max'.")
             continue
-        invalid_target = isinstance(target, bool) or not isinstance(target, (int, float))
-        if op not in VALID_METRIC_OPS or invalid_target:
-            errors.append(f"metrics[{idx}] requires valid op and numeric target, or min_target/max_target.")
+        bad_min = min_v is not None and (isinstance(min_v, bool) or not isinstance(min_v, (int, float)))
+        bad_max = max_v is not None and (isinstance(max_v, bool) or not isinstance(max_v, (int, float)))
+        if bad_min or bad_max:
+            errors.append(f"metrics[{idx}] ('{name}') 'min' and 'max' must be numeric.")
+            continue
+        if min_v is not None and max_v is not None and float(min_v) > float(max_v):
+            errors.append(f"metrics[{idx}] ('{name}') 'min' cannot exceed 'max'.")
             continue
         seen_metrics.add(name)
         metrics[name] = {
             "name": name,
-            "op": op,
-            "target": float(target),
+            "min": float(min_v) if min_v is not None else None,
+            "max": float(max_v) if max_v is not None else None,
             "unit": unit,
             "updated_at": now,
         }
@@ -769,7 +752,7 @@ def _apply_lock_request(
             "core_goal": goal,
             "request_file": req_file_posix,
             "request_sha256": req_sha,
-            "baseline_must": {} if provisional else snapshot_active_must_baseline(data),
+            "baseline_must": [] if provisional else snapshot_active_must_baseline(data),
             "goal_history": [],
             "locked_at": now,
             "updated_at": now,
@@ -829,14 +812,19 @@ def _apply_lock_request(
         if not isinstance(hist, list):
             hist = []
             anchor["goal_history"] = hist
-        hist.append(
-            {
-                "previous_goal": existing_goal,
-                "new_goal": goal,
-                "reason": reason,
-                "timestamp": now,
-            }
-        )
+        hist_entry: dict[str, Any] = {
+            "previous_goal": existing_goal,
+            "new_goal": goal,
+            "reason": reason,
+            "timestamp": now,
+        }
+        raw_useq = cfg.get("user_seq")
+        if raw_useq is not None:
+            if not _is_int(raw_useq) or int(raw_useq) < 0:
+                errors.append("lock_request.user_seq must be a non-negative integer.")
+                return False
+            hist_entry["user_seq"] = int(raw_useq)
+        hist.append(hist_entry)
         anchor["core_goal"] = goal
         anchor["request_file"] = req_file_posix
         anchor["request_sha256"] = req_sha
@@ -918,7 +906,15 @@ def cmd_apply_plan(args: argparse.Namespace, state_path: Path) -> int:
         counts["milestones"] = ms_cnt
         counts["requirements"] = req_cnt
         counts["workers"] = _apply_workers(data, plan, catalog, now, errors)
-        counts["tasks"] = _apply_tasks(data, plan, now, errors)
+        task_cnt, task_brief_specs = _apply_tasks(data, plan, now, errors)
+        counts["tasks"] = task_cnt
+        all_task_ids = set(data.get("tasks", {}).keys())
+        for wname, w_rec in sorted(data.get("workers", {}).items()):
+            if not isinstance(w_rec, dict):
+                continue
+            for atid in w_rec.get("assigned_tasks") or []:
+                if atid not in all_task_ids:
+                    errors.append(f"Worker '{wname}' references unknown assigned task '{atid}'.")
         met_cnt, iss_cnt = _apply_metrics_and_issues(data, plan, now, errors)
         counts["metrics"] = met_cnt
         counts["issues"] = iss_cnt
@@ -974,16 +970,271 @@ def cmd_apply_plan(args: argparse.Namespace, state_path: Path) -> int:
         if rendered_md is not None and render_out_raw:
             atomic_write_text(Path(_str(render_out_raw)), rendered_md)
 
-    anchor = data.get("request_anchor", {})
-    print(
-        json.dumps(
-            {
-                "applied": True,
-                "counts": counts,
-                "locked": bool(anchor.get("locked", False)),
-                "provisional": bool(anchor.get("provisional", False)),
-            },
-            indent=2,
-        )
+    written_briefs: list[dict[str, Any]] = []
+    write_briefs_flag = bool(getattr(args, "write_briefs", False)) or bool(
+        plan.get("write_briefs", False)
     )
+    if write_briefs_flag and task_brief_specs:
+        for tid, brief_notes, ext_deliv in task_brief_specs:
+            written_briefs.append(
+                write_task_or_worker_brief(
+                    data,
+                    state_path,
+                    task_id=tid,
+                    notes=brief_notes,
+                    external_deliverable=ext_deliv,
+                )
+            )
+
+    anchor = data.get("request_anchor", {})
+    payload: dict[str, Any] = {
+        "applied": True,
+        "counts": counts,
+        "locked": bool(anchor.get("locked", False)),
+        "provisional": bool(anchor.get("provisional", False)),
+    }
+    if write_briefs_flag:
+        payload["written_briefs"] = written_briefs
+    print(json.dumps(payload, indent=2))
     return 0
+
+
+def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
+    """Atomically close a milestone and execute GC, model-stats merge, handoff, render, and validate."""
+    if args.seq is not None and args.seq < 0:
+        return _err("--seq must be non-negative.")
+
+    raw_art = _str(getattr(args, "artifact_dir", None))
+    artifact_dir = Path(raw_art) if raw_art else state_path.resolve().parent
+    if not artifact_dir.exists() or not artifact_dir.is_dir():
+        return _err(f"Artifact directory does not exist or is not a directory: {artifact_dir}")
+    if is_unsafe_root_dir(artifact_dir):
+        return _err(
+            f"Refusing to run close-wave on filesystem or drive root: {artifact_dir.resolve()}"
+        )
+
+    cat_arg = _str(getattr(args, "catalog", None))
+    catalog_path = Path(cat_arg) if cat_arg else (get_guards_path().parent / "model-catalog.json")
+    check_completion = bool(getattr(args, "check_completion", False))
+    catalog_models: dict[str, Any] = {}
+    if catalog_path.exists() and catalog_path.is_file():
+        cat_conflicts = check_catalog_schema(catalog_path)
+        if cat_conflicts:
+            return _err(
+                f"Catalog '{catalog_path}' is not valid schema_version {SCHEMA_VERSION}: "
+                f"{cat_conflicts[0]}"
+            )
+        catalog_models = load_local_catalog_models(catalog_path, strict=True)
+
+    warnings: list[str] = []
+    failures: list[str] = []
+    stale_seq_warning = False
+
+    with file_lock(state_path):
+        data = load_schedule(state_path)
+        current_seq = int(data.get("last_milestone_seq", 0))
+        if args.seq is not None and args.seq < current_seq:
+            return _err(
+                f"--seq {args.seq} cannot be less than current last_milestone_seq ({current_seq})."
+            )
+        milestones = data.get("milestones", {})
+        if args.id not in milestones:
+            return _err(f"Milestone '{args.id}' not found.")
+        if is_milestone_dropped(milestones[args.id]):
+            return _err(f"Cannot close milestone '{args.id}' because it is already dropped.")
+        if (
+            milestones[args.id].get("needs_user_check") is True
+            and not milestones[args.id].get("intent_confirmed")
+        ):
+            return _err(
+                f"Cannot close milestone '{args.id}' before user intent is confirmed. "
+                f"Run 'confirm-intent --milestone {args.id} --note <text>' first."
+            )
+
+        blockers = [
+            f"open blocking issue '{iid}'"
+            for iid, item in sorted(data.get("issues", {}).items())
+            if item.get("milestone") == args.id
+            and item.get("status") == "open"
+            and bool(item.get("blocking"))
+        ]
+        blockers.extend(
+            f"incomplete task '{tid}' ({t.get('status')})"
+            for tid, t in sorted(data.get("tasks", {}).items())
+            if t.get("milestone") == args.id
+            and t.get("status") != "done"
+            and not is_task_inactive(t)
+        )
+        blockers.extend(
+            f"active worker '{wname}'" for wname in _find_milestone_active_workers(data, args.id)
+        )
+        active_monitors = sorted(
+            wname
+            for wname, w in data.get("workers", {}).items()
+            if isinstance(w, dict)
+            and w.get("status") == "active"
+            and is_monitor_worker(wname, w)
+            and (w.get("milestone") is None or w.get("milestone") == args.id)
+        )
+        for mname in active_monitors:
+            if f"active worker '{mname}'" not in blockers:
+                blockers.append(f"active monitor worker '{mname}' (kill and re-spawn per wave)")
+
+        if blockers and not args.force:
+            return _err(
+                f"Cannot close milestone '{args.id}': {', '.join(blockers)}. "
+                "Resolve them first or pass --force."
+            )
+
+        candidate = copy.deepcopy(data)
+        candidate["milestones"][args.id]["active"] = False
+        candidate["milestones"][args.id]["status"] = "closed"
+        candidate["milestones"][args.id]["closed_at"] = utc_now()
+        if args.seq is not None:
+            record_seq_snapshot(candidate, args.seq)
+        elif int(candidate.get("last_milestone_seq", 0)) == 0:
+            stale_seq_warning = True
+
+        pre_errors = validate_schedule(
+            candidate, check_completion=check_completion, state_path=state_path
+        )
+        if pre_errors:
+            print(
+                f"Error: close-wave aborted before mutating disk ({len(pre_errors)} validation error(s)):",
+                file=sys.stderr,
+            )
+            for err in pre_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+
+        try:
+            get_progress_renderer()(candidate, catalog_models)
+        except ValueError as exc:
+            return _err(f"close-wave aborted before mutating disk: {exc}")
+
+        data = candidate
+        save_schedule(state_path, data)
+        sync_runtime_guards(state_path, data)
+
+        gc_ns = argparse.Namespace(
+            dry_run=False,
+            archive_closed_milestones=True,
+            seq=None,
+        )
+        (
+            removed_out,
+            archived_out,
+            docs_compacted,
+            state_compacted_out,
+            gc_warnings,
+            gc_failures,
+        ) = _plan_and_apply_gc(data, artifact_dir, state_path, gc_ns)
+        warnings.extend(gc_warnings)
+        failures.extend(gc_failures)
+        sync_runtime_guards(state_path, data)
+
+        default_ssh = _str(data.get("ssh_host")) or None
+        default_repo = _str(data.get("repo_dir")) or None
+        vcs_mode = _str(data.get("vcs") or "git").lower()
+
+    if stale_seq_warning:
+        warnings.append(
+            f"last_milestone_seq is still 0 after closing milestone '{args.id}'; "
+            "pass --seq <N> to keep completion history current."
+        )
+
+    eff_ssh = _str(getattr(args, "ssh_host", None)) or default_ssh
+    eff_repo = _str(getattr(args, "repo_dir", None)) or default_repo
+    linked_worktrees: list[str] = []
+    if eff_repo and vcs_mode == "git":
+        if eff_ssh:
+            if shutil.which("ssh") is not None:
+                run_git_cmd(eff_repo, ["worktree", "prune"], ssh_host=eff_ssh)
+        else:
+            repo_path = Path(eff_repo)
+            if repo_path.exists() and repo_path.is_dir() and shutil.which("git") is not None:
+                run_git_cmd(repo_path, ["worktree", "prune"])
+        linked_worktrees = list_linked_worktrees(eff_repo, ssh_host=eff_ssh)
+        if linked_worktrees:
+            repo_display = (
+                eff_repo.replace("\\", "/") if eff_ssh else Path(eff_repo).as_posix()
+            )
+            warnings.append(
+                f"Found {len(linked_worktrees)} leftover linked git worktree(s) in "
+                f"{repo_display}: {', '.join(linked_worktrees)}."
+            )
+
+    catalog_updated: list[str] = []
+    if catalog_path.exists() and catalog_path.is_file():
+        stats, _ = compute_model_stats(data)
+        project_key = str(data.get("project") or state_path.stem).strip() or "default"
+        schedule_posix = state_path.resolve().as_posix()
+        with file_lock(catalog_path):
+            cat_conflicts = check_catalog_schema(catalog_path)
+            if cat_conflicts:
+                failures.append(
+                    f"Catalog '{catalog_path}' schema check failed: {cat_conflicts[0]}"
+                )
+            else:
+                catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+                catalog["schema_version"] = SCHEMA_VERSION
+                now = utc_now()
+                cat_models = catalog["models"]
+                for model_id, summary in stats.items():
+                    if model_id in cat_models and isinstance(cat_models[model_id], dict):
+                        _merge_catalog_model_stats(
+                            cat_models[model_id],
+                            project_key,
+                            summary,
+                            now,
+                            schedule_path=schedule_posix,
+                        )
+                        catalog_updated.append(model_id)
+                atomic_write_text(
+                    catalog_path, json.dumps(catalog, indent=2, sort_keys=False) + "\n"
+                )
+                catalog_models = cat_models
+
+    handoff_path = artifact_dir / "HANDOFF.md"
+    progress_path = artifact_dir / "PROGRESS.md"
+    handoff_md = render_handoff_markdown(
+        data, state_path, repo_dir=eff_repo, ssh_host=eff_ssh
+    )
+    atomic_write_text(handoff_path, handoff_md)
+
+    progress_md = get_progress_renderer()(data, catalog_models)
+    atomic_write_text(progress_path, progress_md)
+
+    post_warnings: list[str] = []
+    post_errors = validate_schedule(
+        data,
+        check_completion=check_completion,
+        state_path=state_path,
+        warnings=post_warnings,
+    )
+    warnings.extend(post_warnings)
+    failures.extend(post_errors)
+
+    for warn_msg in dict.fromkeys(warnings):
+        print(f"WARNING: {warn_msg}", file=sys.stderr)
+    for err_msg in failures:
+        print(f"Error: {err_msg}", file=sys.stderr)
+
+    summary_payload = {
+        "closed": args.id,
+        "seq": args.seq,
+        "removed": removed_out,
+        "archived": archived_out,
+        "archived_count": len(archived_out),
+        "docs_compacted": docs_compacted,
+        "state_compacted": state_compacted_out,
+        "linked_worktrees": linked_worktrees,
+        "catalog_updated": catalog_updated,
+        "handoff_out": handoff_path.resolve().as_posix(),
+        "progress_out": progress_path.resolve().as_posix(),
+        "warnings": list(dict.fromkeys(warnings)),
+        "errors": failures,
+    }
+    print(json.dumps(summary_payload, indent=2))
+    emit_jit_hints(data, context="close-wave", stream=sys.stderr)
+    return 1 if failures else 0

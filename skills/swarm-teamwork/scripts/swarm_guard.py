@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse hook for isolated review, leaf role rules, cooldowns, and pause windows.
 
-Uses Python 3.10+ standard library only and fails open on malformed input.
+Uses Python 3.10+ standard library only and fails closed on malformed non-empty input
+or unexpected internal errors.
 """
 
 from __future__ import annotations
@@ -25,6 +26,9 @@ _ISOLATED_DENIED_TOOLS = {
 _LEAF_DENIED_TOOLS = {
     "invoke_subagent", "define_subagent", "manage_subagents", "run_workflow",
 }
+_CRITIC_DENIED_TOOLS = _LEAF_DENIED_TOOLS | {
+    "run_command", "grep_search", "find_by_name", "view_code_item", "view_file_outline",
+}
 _UNREGISTERED_DENIED_TOOLS = {
     "run_command", "run_workflow",
     "invoke_subagent", "define_subagent", "manage_subagents",
@@ -37,7 +41,10 @@ _READ_PATH_TOOLS = {"read_file", "view_file", "list_dir"}
 _CHALLENGER_READ_TOOLS = _READ_PATH_TOOLS | {
     "view_file_outline", "view_code_item", "grep_search", "find_by_name",
 }
-_CHALLENGER_BLOCKED_FILENAMES = {"plan.md", "decisions.md", "progress.md"}
+_CHALLENGER_BLOCKED_FILENAMES = {
+    "plan.md", "decisions.md", "progress.md", "handoff.md", "schedule.json",
+}
+_NON_LEAF_DIRECT_WRITE_BLOCKED = {"schedule.json", "progress.md", "handoff.md"}
 _WRITE_PATH_TOOLS = {
     "write_file", "edit_file", "write_to_file",
     "replace_file_content", "multi_replace_file_content",
@@ -46,12 +53,20 @@ _LEAF_AUTHOR_ROLES = {"implementer", "fixer", "test-author"}
 _LEAF_VERIFIER_ROLES = {
     "verifier", "critic", "challenger", "sec-auditor", "final-auditor",
 }
+_SCOPED_VERIFIER_ROLES = {"verifier", "sec-auditor", "challenger"}
+_LEAF_POST_ROLES = _LEAF_AUTHOR_ROLES | _LEAF_VERIFIER_ROLES | {"explorer", "isolated-reviewer"}
+_REVIEW_ROUTING_ROLES = {"verifier", "challenger", "isolated-reviewer", "sec-auditor"}
+_LEAF_AND_SPECIAL_ROLES = (
+    _LEAF_AUTHOR_ROLES | _LEAF_VERIFIER_ROLES | {"explorer", "monitor", "isolated-reviewer"}
+)
 _LEAF_BLOCKED_SWARM_ACTIONS = {"add", "kill", "model", "title"}
 _PROTECTED_DOC_FILENAMES = {
     "schedule.json", "progress.md", "contracts.md", "codebase_map.md",
     "decisions.md", "plan.md", "request.md", "handoff.md", "runtime-guards.json",
 }
 _AUTHOR_FORBIDDEN_ARTIFACT_SUBDIRS = ("reviews", "briefs", "archive", "isolated")
+_REPO_ARTIFACT_LEAK_DIRS = {"briefs", "reviews", "patches", "isolated"}
+_VERIFIER_SCOPED_SUBDIRS = {"briefs", "patches", "reviews", "logs"}
 _COORDINATOR_ONLY_REQ_TOKENS = {
     "lock-request", "add-req", "update-req", "confirm-intent",
 }
@@ -61,22 +76,36 @@ _MUTATING_PM_TRACK_TOKENS = {
     "set-task-status", "run-verify", "record-review", "resolve-challenge",
     "complete-task", "add-worker", "switch-model", "kill-worker",
     "vendor-cooldown", "check-quota", "prepare-isolated-review", "add-issue",
-    "close-issue", "set-metric", "gc", "model-stats",
+    "close-issue", "set-metric", "gc", "render", "handoff", "model-stats",
     "sync-models", "lock-request", "add-req", "update-req",
-    "confirm-intent", "add-source", "--save-baseline",
+    "confirm-intent", "add-source", "write-brief", "--write-python-path",
+    "--save-baseline",
 }
+_SWARM_SCHEDULE_SIGNATURE_KEYS = frozenset({"milestones", "tasks", "request_anchor", "workers"})
 _CHALLENGER_CMD_DOC_RE = re.compile(
-    r"(?<![a-z0-9_-])(?:plan|decisions|progress)\.md(?![a-z0-9_-])", re.IGNORECASE
+    r"(?<![a-z0-9_-])(?:(?:plan|decisions|progress|handoff)\.md|schedule\.json)(?![a-z0-9_-])",
+    re.IGNORECASE,
 )
 _CHALLENGER_CMD_ARCHIVE_RE = re.compile(
     r"(?:^|[\s\"'`/\\])archive(?:/|\\|$|[\s\"'`])", re.IGNORECASE
 )
 _TRANSCRIPT_WORKER_RE = re.compile(
-    r"recorded on the board as #\d+ for @([a-z0-9][a-z0-9_-]{0,23})\)?:"
+    r"You have just started\.\s+(?:Your assignment \(|Assignment )recorded on the board as #\d+ for @([a-z0-9][a-z0-9_-]{0,23})\)?:"
 )
+_BRAIN_UUID_RE = re.compile(r"brain/([0-9a-f-]{36})", re.IGNORECASE)
 _PM_TRACK_CMD_RE = re.compile(r"(?<![A-Za-z0-9_-])pm_track\.py\b", re.IGNORECASE)
 _SHELL_SEP_RE = re.compile(r"&&|\|\||[;|\r\n]")
 _TOKEN_SPLIT_RE = re.compile(r"[\s()]+")
+_FENCED_BLOCK_RE = re.compile(r"(?P<fence>`{3,}|~{3,}).*?(?P=fence)", re.DOTALL)
+_SKILL_ACTIVATION_RE = re.compile(
+    r'<SKILL>\s*The user requested you read and use the "swarm-teamwork" skill\.',
+    re.IGNORECASE,
+)
+_LEADING_SLASH_ACTIVATION_RE = re.compile(r"^\s*/swarm-teamwork(?:\s|$)", re.IGNORECASE)
+_AT_ALL_RE = re.compile(r"(?<![A-Za-z0-9_.-])@all(?![A-Za-z0-9_-])", re.IGNORECASE)
+_BOARD_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,23})\b", re.IGNORECASE
+)
 _LOCALE_STRIP_RE = re.compile(
     r"```.*?```|`[^`\r\n]+`|<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>|https?://\S+|[A-Za-z]:[\\/][^\s\"'<>`]+"
     r"|(?<![A-Za-z0-9_])/(?:[\w.-]+/)+[\w.-]*|</?USER_REQUEST>|/swarm-teamwork|\[skip-interview\]",
@@ -102,11 +131,12 @@ def _emit(
 
 def _get_guards_path_fast() -> Path:
     """Return runtime-guards.json path using only os and pathlib."""
-    for env_key in ("SWARM_TEAMWORK_GUARDS_PATH", "SWARM_TEAMWORK_GUARDS_FILE"):
-        override = os.environ.get(env_key, "").strip()
-        if override:
-            return Path(override)
-    return Path.home() / ".gemini" / "config" / "swarm-teamwork" / "runtime-guards.json"
+    override = os.environ.get("SWARM_TEAMWORK_GUARDS_PATH", "").strip()
+    return (
+        Path(override)
+        if override
+        else (Path.home() / ".gemini" / "config" / "swarm-teamwork" / "runtime-guards.json")
+    )
 
 
 def _load_pm_track_storage() -> Any:
@@ -117,6 +147,15 @@ def _load_pm_track_storage() -> Any:
     from pm_track_lib import storage  # noqa: PLC0415
 
     return storage
+
+
+def _sanitize_token(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip()).strip("_")
+
+
+def _norm_path_for_search(raw: str) -> str:
+    norm = raw.replace("\\", "/")
+    return norm.lower() if sys.platform == "win32" else norm
 
 
 def _has_local_schedule_file(cwd: str, artifact_dir: str) -> bool:
@@ -131,6 +170,53 @@ def _has_local_schedule_file(cwd: str, artifact_dir: str) -> bool:
         except OSError:
             continue
     return False
+
+
+def _find_incompatible_local_schedule(
+    cwd: str,
+    artifact_dir: str,
+    *,
+    session_activated: bool = False,
+    has_matching_guard: bool = False,
+) -> tuple[str, Any] | None:
+    """Return (schedule_path, found_version_or_error) if a swarm-teamwork schedule.json is not schema_version 4."""
+    seen: set[str] = set()
+    scoped_active = session_activated or has_matching_guard
+    for base, is_art_dir in ((artifact_dir, True), (cwd, False)):
+        cleaned = str(base or "").strip()
+        if not cleaned:
+            continue
+        try:
+            sched = (Path(cleaned) / "schedule.json").resolve()
+            key = sched.as_posix()
+            if key in seen or not sched.is_file():
+                continue
+            seen.add(key)
+            raw_text = sched.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            if scoped_active and is_art_dir:
+                return key, "invalid JSON"
+            continue
+        if not isinstance(parsed, dict):
+            if scoped_active and is_art_dir:
+                return key, type(parsed).__name__
+            continue
+        has_sig = any(k in parsed for k in _SWARM_SCHEDULE_SIGNATURE_KEYS)
+        has_ver = "schema_version" in parsed
+        if is_art_dir:
+            if not scoped_active and not (has_ver or has_sig):
+                continue
+        else:
+            if not (has_ver and has_sig):
+                continue
+        ver = parsed.get("schema_version")
+        if isinstance(ver, bool) or ver != 4:
+            return key, ver
+    return None
 
 
 def _resolve_candidate_path(raw_path: str, cwd: str) -> Path | None:
@@ -159,6 +245,22 @@ def _is_resolved_within_roots(candidate: Path, roots: list[Any], cwd: str) -> bo
 def _is_path_within_allowed(raw_path: str, allowed_roots: list[Any], cwd: str) -> bool:
     candidate = _resolve_candidate_path(raw_path, cwd)
     return candidate is not None and _is_resolved_within_roots(candidate, allowed_roots, cwd)
+
+
+def _is_write_outside_art_and_guards(tool_input: dict[str, Any], cwd: str, artifact_dir: str) -> bool:
+    """Return True if a write target resolves outside artifact_dir and guards_dir."""
+    target_path = _extract_tool_path(tool_input)
+    candidate = _resolve_candidate_path(target_path, cwd)
+    if candidate is None:
+        return True
+    allowed_roots: list[Any] = []
+    if artifact_dir:
+        allowed_roots.append(artifact_dir)
+    try:
+        allowed_roots.append(str(_get_guards_path_fast().resolve().parent))
+    except OSError:
+        pass
+    return not _is_resolved_within_roots(candidate, allowed_roots, cwd)
 
 
 def _paths_related(p1: Path | None, p2: Path | None) -> bool:
@@ -191,22 +293,31 @@ def _entry_priority(sched_key: str, entry: dict[str, Any], cwd: str, artifact_di
 
 
 def _entry_matches_context(
-    sched_key: str, entry: dict[str, Any], cwd: str, artifact_dir: str, conv_id: str, t_worker: str
+    sched_key: str,
+    entry: dict[str, Any],
+    cwd: str,
+    artifact_dir: str,
+    conv_id: str,
+    matched_sched_key: str,
+    worker_name: str = "",
 ) -> bool:
     """Return True if a runtime-guards entry applies to the current conversation or path context."""
-    if not cwd and not artifact_dir:
+    if matched_sched_key and sched_key == matched_sched_key:
         return True
     sessions, wguards = entry.get("isolated_sessions"), entry.get("worker_guards")
     if conv_id and (
         (isinstance(sessions, dict) and conv_id in sessions)
-        or (isinstance(wguards, dict) and any(isinstance(w, dict) and str(w.get("conversation_id") or "").strip() == conv_id for w in wguards.values()))
+        or (
+            isinstance(wguards, dict)
+            and any(
+                isinstance(w, dict) and str(w.get("conversation_id") or "").strip() == conv_id
+                for w in wguards.values()
+            )
+        )
     ):
         return True
-    if t_worker and (
-        (isinstance(wguards, dict) and t_worker in wguards)
-        or (isinstance(sessions, dict) and any(isinstance(s, dict) and str(s.get("worker") or "").strip() == t_worker for s in sessions.values()))
-    ):
-        return True
+    if not cwd and not artifact_dir:
+        return not worker_name
     try:
         sched_dir = Path(sched_key).resolve().parent
     except OSError:
@@ -228,7 +339,7 @@ def _entry_matches_context(
 
 
 def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[tuple[str, dict[str, Any]]]:
-    """Load schema_version 2 or 3 runtime-guards.json (schedule_key, entry) pairs whose schedule exists."""
+    """Load schema_version 4 runtime-guards.json (schedule_key, entry) pairs whose schedule exists."""
     guards_path = _get_guards_path_fast()
     try:
         if not guards_path.is_file() or guards_path.stat().st_size <= 2:
@@ -238,7 +349,7 @@ def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[tup
         return []
     ver = raw.get("schema_version") if isinstance(raw, dict) else None
     schedules = raw.get("schedules") if isinstance(raw, dict) else None
-    if isinstance(ver, bool) or ver not in (2, 3) or not isinstance(schedules, dict) or not schedules:
+    if isinstance(ver, bool) or ver != 4 or not isinstance(schedules, dict) or not schedules:
         return []
     scored: list[tuple[tuple[int, str], str, dict[str, Any]]] = []
     for sched_key, entry in schedules.items():
@@ -256,7 +367,7 @@ def _load_valid_guard_entries(cwd: str = "", artifact_dir: str = "") -> list[tup
 
 
 def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
-    """Load local schema_version 3 schedule.json files under cwd or artifact_dir if present."""
+    """Load local schema_version 4 schedule.json files under cwd or artifact_dir if present."""
     loaded: list[dict[str, Any]] = []
     seen: set[str] = set()
     for base in (cwd, artifact_dir):
@@ -271,7 +382,7 @@ def _load_local_schedules(cwd: str, artifact_dir: str) -> list[dict[str, Any]]:
             seen.add(key)
             parsed = json.loads(sched.read_text(encoding="utf-8"))
             ver = parsed.get("schema_version") if isinstance(parsed, dict) else None
-            if isinstance(parsed, dict) and not isinstance(ver, bool) and ver == 3:
+            if isinstance(parsed, dict) and not isinstance(ver, bool) and ver == 4:
                 loaded.append(parsed)
         except (OSError, json.JSONDecodeError):
             continue
@@ -298,8 +409,7 @@ def _extract_command_line(tool_input: dict[str, Any]) -> str:
     return ""
 
 
-def _read_transcript_head_tail(transcript_path: str, conv_id: str, cwd: str) -> str:
-    """Read head (16 KB) and tail (32 KB) of transcript.jsonl if available."""
+def _resolve_transcript_path(transcript_path: str, conv_id: str, cwd: str) -> Path | None:
     resolved = _resolve_candidate_path(transcript_path, cwd) if transcript_path else None
     try:
         if (resolved is None or not resolved.is_file()) and conv_id:
@@ -316,7 +426,30 @@ def _read_transcript_head_tail(transcript_path: str, conv_id: str, cwd: str) -> 
             if fallback.is_file():
                 resolved = fallback
         if resolved is None or not resolved.is_file():
-            return ""
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _read_transcript_head(transcript_path: str, conv_id: str, cwd: str, max_bytes: int = 16384) -> str:
+    """Read head (default 16 KB) of transcript.jsonl if available."""
+    resolved = _resolve_transcript_path(transcript_path, conv_id, cwd)
+    if resolved is None:
+        return ""
+    try:
+        with resolved.open("rb") as handle:
+            return handle.read(max_bytes).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _read_transcript_head_tail(transcript_path: str, conv_id: str, cwd: str) -> str:
+    """Read head (16 KB) and tail (32 KB) of transcript.jsonl if available."""
+    resolved = _resolve_transcript_path(transcript_path, conv_id, cwd)
+    if resolved is None:
+        return ""
+    try:
         size = resolved.stat().st_size
         with resolved.open("rb") as handle:
             head_bytes = handle.read(16384)
@@ -339,6 +472,103 @@ def _extract_worker_from_transcript(transcript_path: str, conv_id: str, cwd: str
         return ""
     matches = list(_TRANSCRIPT_WORKER_RE.finditer(text))
     return matches[-1].group(1) if matches else ""
+
+
+def _extract_record_text_parts(rec: dict[str, Any]) -> list[str]:
+    parts: list[str] = []
+    for key in ("content", "text", "message", "prompt", "userInput", "input", "parts"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+        elif isinstance(val, dict):
+            sub = val.get("text") or val.get("content")
+            if isinstance(sub, str) and sub.strip():
+                parts.append(sub)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    sub = item.get("text") or item.get("content")
+                    if isinstance(sub, str) and sub.strip():
+                        parts.append(sub)
+    return parts
+
+
+def _extract_record_text(rec: dict[str, Any]) -> str:
+    return "\n".join(_extract_record_text_parts(rec))
+
+
+def _text_has_activation_signal(raw_text: str, check_leading: bool = False) -> bool:
+    """Check stripped text for swarm-teamwork SKILL tag or leading /swarm-teamwork command."""
+    if not raw_text:
+        return False
+    cleaned = _FENCED_BLOCK_RE.sub(" ", raw_text)
+    if _SKILL_ACTIVATION_RE.search(cleaned):
+        return True
+    if check_leading and _LEADING_SLASH_ACTIVATION_RE.match(cleaned):
+        return True
+    for req_match in _USER_REQ_BLOCK_RE.finditer(cleaned):
+        if _LEADING_SLASH_ACTIVATION_RE.match(req_match.group(1)):
+            return True
+    return False
+
+
+def _is_swarm_teamwork_session_activated(
+    payload: dict[str, Any], cwd: str, conv_id: str, transcript_path: str
+) -> bool:
+    """Return True if the coordinator session activated the /swarm-teamwork skill."""
+    if _extract_worker_from_transcript(transcript_path, conv_id, cwd):
+        return False
+    last_user = str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
+    if _text_has_activation_signal(last_user, check_leading=True):
+        return True
+    head_text = _read_transcript_head(transcript_path, conv_id, cwd, max_bytes=16384)
+    if not head_text:
+        return False
+    non_json_lines: list[str] = []
+    for line in head_text.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        if line_s.startswith("{"):
+            try:
+                rec = json.loads(line_s)
+            except json.JSONDecodeError:
+                approx = (
+                    line_s.replace('\\"', '"')
+                    .replace("\\n", "\n")
+                    .replace("\\r", "\r")
+                    .replace("\\t", "\t")
+                )
+                if _text_has_activation_signal(approx, check_leading=False):
+                    return True
+                if re.search(r'"type"\s*:\s*"USER_INPUT"', approx, re.IGNORECASE):
+                    m_val = re.search(
+                        r'"(?:content|text|message|prompt|userInput|input)"\s*:\s*"([^"]*)"',
+                        approx,
+                    )
+                    if m_val and _text_has_activation_signal(m_val.group(1), check_leading=True):
+                        return True
+                continue
+            if not isinstance(rec, dict):
+                continue
+            is_user = str(rec.get("type") or "").upper() == "USER_INPUT"
+            for part in _extract_record_text_parts(rec):
+                if _text_has_activation_signal(part, check_leading=is_user):
+                    return True
+        else:
+            non_json_lines.append(line)
+    if non_json_lines and _text_has_activation_signal("\n".join(non_json_lines), check_leading=False):
+        return True
+    return False
+
+
+def _is_schedule_request_unlocked(entry: dict[str, Any]) -> bool:
+    if entry.get("request_locked") is False:
+        return True
+    anchor = entry.get("request_anchor")
+    return isinstance(anchor, dict) and anchor.get("locked") is False
 
 
 def _detect_text_locale(raw_text: str) -> str:
@@ -366,27 +596,6 @@ def _detect_text_locale(raw_text: str) -> str:
     if ascii_letters >= 12:
         return "en"
     return ""
-
-
-def _extract_record_text(rec: dict[str, Any]) -> str:
-    parts: list[str] = []
-    for key in ("content", "text", "message", "prompt", "userInput", "input", "parts"):
-        val = rec.get(key)
-        if isinstance(val, str) and val.strip():
-            parts.append(val)
-        elif isinstance(val, dict):
-            sub = val.get("text") or val.get("content")
-            if isinstance(sub, str) and sub.strip():
-                parts.append(sub)
-        elif isinstance(val, list):
-            for item in val:
-                if isinstance(item, str) and item.strip():
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    sub = item.get("text") or item.get("content")
-                    if isinstance(sub, str) and sub.strip():
-                        parts.append(sub)
-    return "\n".join(parts)
 
 
 def _detect_payload_locale(payload: dict[str, Any], cwd: str) -> str:
@@ -468,23 +677,32 @@ def _resolve_localized_skill_overwrite(payload: dict[str, Any]) -> dict[str, Any
     locale = _detect_payload_locale(payload, cwd)
     if not locale or locale == "en":
         return None
-    cand = skill_root / "locales" / locale / mapped_rel
-    if not cand.is_file():
+    try:
+        locales_root = (skill_root / "locales").resolve()
+        cand = (skill_root / "locales" / locale / mapped_rel).resolve()
+    except OSError:
+        return None
+    if not cand.is_relative_to(locales_root) or not cand.is_file():
         return None
     formatted_path = str(cand) if "\\" in raw_path else cand.as_posix()
     return {arg_key: formatted_path}
 
 
 def _resolve_worker_context(
-    conv_id: str, transcript_path: str, cwd: str, guard_entries: list[dict[str, Any]]
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
-    """Resolve (isolated_session, worker_guard, worker_name) from conversation or transcript."""
+    conv_id: str,
+    transcript_path: str,
+    cwd: str,
+    artifact_dir: str,
+    valid_pairs: list[tuple[str, dict[str, Any]]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str, str]:
+    """Resolve (isolated_session, worker_guard, worker_name, matched_sched_key)."""
     isolated_session: dict[str, Any] | None = None
     worker_guard: dict[str, Any] | None = None
     worker_name = ""
+    matched_sched_key = ""
 
     if conv_id:
-        for entry in guard_entries:
+        for skey, entry in valid_pairs:
             sessions = entry.get("isolated_sessions")
             if isinstance(sessions, dict) and isinstance(sessions.get(conv_id), dict):
                 isolated_session = sessions[conv_id]
@@ -497,32 +715,110 @@ def _resolve_worker_context(
                         worker_name = str(wdata.get("worker_name") or wname).strip()
                         break
                 if worker_guard is None and worker_name and isinstance(wguards.get(worker_name), dict):
-                    worker_guard = wguards[worker_name]
+                    cand_wg = wguards[worker_name]
+                    cand_cid = str(cand_wg.get("conversation_id") or "").strip()
+                    if not cand_cid or cand_cid == conv_id:
+                        worker_guard = cand_wg
             if isolated_session is not None or worker_guard is not None:
+                matched_sched_key = skey
                 break
 
     if isolated_session is None and worker_guard is None and (transcript_path or conv_id):
         t_worker = _extract_worker_from_transcript(transcript_path, conv_id, cwd)
         if t_worker:
             worker_name = t_worker
-            for entry in guard_entries:
+            head_text = _read_transcript_head(transcript_path, conv_id, cwd, max_bytes=16384)
+            head_slash = head_text.replace("\\", "/")
+            head_cmp = _norm_path_for_search(head_text)
+            head_low = head_slash.lower()
+            conv_low = conv_id.lower()
+            transcript_uuids = {
+                u.lower() for u in _BRAIN_UUID_RE.findall(head_slash) if u.lower() != conv_low
+            }
+            art_p = _resolve_candidate_path(artifact_dir, cwd) if artifact_dir else None
+            cwd_p = _resolve_candidate_path(cwd, "") if cwd else None
+
+            best_rank: tuple[int, str] | None = None
+            best_match: tuple[dict[str, Any] | None, dict[str, Any] | None, str] | None = None
+
+            for skey, entry in valid_pairs:
+                cand_wg: dict[str, Any] | None = None
+                cand_iso: dict[str, Any] | None = None
                 wguards = entry.get("worker_guards")
                 if isinstance(wguards, dict) and isinstance(wguards.get(t_worker), dict):
-                    worker_guard = wguards[t_worker]
+                    wg_item = wguards[t_worker]
+                    wg_cid = str(wg_item.get("conversation_id") or "").strip()
+                    if not wg_cid or wg_cid == conv_id:
+                        cand_wg = wg_item
                 sessions = entry.get("isolated_sessions")
                 if isinstance(sessions, dict):
-                    for sdata in sessions.values():
+                    for sid, sdata in sessions.items():
                         if isinstance(sdata, dict) and str(sdata.get("worker") or "").strip() == t_worker:
-                            isolated_session = sdata
+                            sid_s = str(sid or "").strip()
+                            if sid_s and sid_s != conv_id:
+                                continue
+                            cand_iso = sdata
                             break
-                if isolated_session is not None or worker_guard is not None:
-                    break
+                if cand_wg is None and cand_iso is None:
+                    continue
+
+                try:
+                    sched_dir = Path(skey).resolve().parent
+                except OSError:
+                    sched_dir = None
+                wg_art_raw = str(cand_wg.get("artifact_dir") or "").strip() if isinstance(cand_wg, dict) else ""
+                wg_art_p = _resolve_candidate_path(wg_art_raw, "") if wg_art_raw else None
+
+                entry_uuids: set[str] = set()
+                if sched_dir is not None:
+                    entry_uuids.update(u.lower() for u in _BRAIN_UUID_RE.findall(sched_dir.as_posix()))
+                if wg_art_p is not None:
+                    entry_uuids.update(u.lower() for u in _BRAIN_UUID_RE.findall(wg_art_p.as_posix()))
+                if wg_art_raw:
+                    entry_uuids.update(u.lower() for u in _BRAIN_UUID_RE.findall(wg_art_raw.replace("\\", "/")))
+
+                score = 0
+                head_hits_sched = False
+                if head_text:
+                    if sched_dir is not None and _norm_path_for_search(sched_dir.as_posix()) in head_cmp:
+                        head_hits_sched = True
+                    elif wg_art_raw and _norm_path_for_search(wg_art_raw) in head_cmp:
+                        head_hits_sched = True
+                    elif wg_art_p is not None and _norm_path_for_search(wg_art_p.as_posix()) in head_cmp:
+                        head_hits_sched = True
+                    elif any(f"brain/{eu}" in head_low for eu in entry_uuids):
+                        head_hits_sched = True
+                if head_hits_sched:
+                    score += 8
+                if art_p is not None and (
+                    _paths_related(art_p, sched_dir) or _paths_related(art_p, wg_art_p)
+                ):
+                    score += 2
+                if cwd_p is not None and (
+                    _paths_related(cwd_p, sched_dir)
+                    or _is_resolved_within_roots(cwd_p, _collect_entry_repos(entry), "")
+                ):
+                    score += 1
+
+                if score == 0:
+                    if art_p is not None or cwd_p is not None:
+                        continue
+                    if transcript_uuids and bool(transcript_uuids - entry_uuids):
+                        continue
+
+                rank = (score, str(entry.get("updated_at") or ""))
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best_match = (cand_iso, cand_wg, skey)
+
+            if best_match is not None:
+                isolated_session, worker_guard, matched_sched_key = best_match
 
     if worker_guard is not None and not worker_name:
         worker_name = str(worker_guard.get("worker_name") or "").strip()
     if isolated_session is not None and not worker_name:
         worker_name = str(isolated_session.get("worker") or "").strip()
-    return isolated_session, worker_guard, worker_name
+    return isolated_session, worker_guard, worker_name, matched_sched_key
 
 
 def _is_protected_doc_or_guards(candidate: Path) -> bool:
@@ -551,8 +847,10 @@ def _command_invokes_req_cmd(cmd_str: str) -> str | None:
 
 
 def _is_guards_state_path(candidate: Path) -> bool:
-    """Return True if candidate targets runtime-guards.json, anchors/, hook-errors.log, or guards dir."""
-    if candidate.name.lower() in ("runtime-guards.json", "runtime-guards.json.lock", "hook-errors.log"):
+    """Return True if candidate targets runtime-guards.json, python-path.txt, anchors/, hook-errors.log, or guards dir."""
+    if candidate.name.lower() in (
+        "runtime-guards.json", "runtime-guards.json.lock", "hook-errors.log", "python-path.txt"
+    ):
         return True
     try:
         guards_path = _get_guards_path_fast().resolve()
@@ -562,6 +860,7 @@ def _is_guards_state_path(candidate: Path) -> bool:
             candidate == guards_path
             or candidate == guards_dir
             or candidate == guards_dir / "hook-errors.log"
+            or candidate == guards_dir / "python-path.txt"
             or candidate == anchors_dir
             or candidate.is_relative_to(anchors_dir)
         )
@@ -570,12 +869,16 @@ def _is_guards_state_path(candidate: Path) -> bool:
 
 
 def _command_targets_guards_dir(cmd_str: str) -> str | None:
-    """Return a denial reason if cmd_str references runtime-guards.json, hook-errors.log, or anchors."""
+    """Return a denial reason if cmd_str references guards state files or anchors."""
     if not cmd_str:
         return None
     cmd_norm = cmd_str.replace("\\", "/").lower()
-    if "runtime-guards.json" in cmd_norm or "hook-errors.log" in cmd_norm:
-        return "Commands referencing runtime-guards.json or hook-errors.log are blocked for active workers."
+    if (
+        "runtime-guards.json" in cmd_norm
+        or "hook-errors.log" in cmd_norm
+        or "python-path.txt" in cmd_norm
+    ):
+        return "Commands referencing runtime-guards.json, hook-errors.log, or python-path.txt are blocked for active workers."
     if "swarm-teamwork/anchors" in cmd_norm:
         return "Commands referencing the anchors state directory are blocked for active workers."
     try:
@@ -587,19 +890,55 @@ def _command_targets_guards_dir(cmd_str: str) -> str | None:
     return None
 
 
+def _is_monitor_worker(role: str, worker_name: str) -> bool:
+    return role == "monitor" or worker_name == "monitor" or worker_name.startswith("monitor-")
+
+
 def _check_all_registered_worker(
-    tool_name: str, tool_input: dict[str, Any], cwd: str
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str,
+    worker_guard: dict[str, Any],
+    payload_art_dir: str,
+    worker_name: str,
+    is_isolated: bool,
 ) -> tuple[str, str | None] | None:
-    """Block guards state access, REQUEST.md writes, and requirement commands for registered workers."""
-    if tool_name in _READ_PATH_TOOLS or tool_name in _WRITE_PATH_TOOLS:
+    """Enforce universal guard boundaries for all registered workers and non-leaf workers."""
+    art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
+    role = str(worker_guard.get("role") or "").strip().lower()
+    is_monitor = _is_monitor_worker(role, worker_name)
+    is_non_leaf = (not is_isolated) and (not is_monitor) and (role not in _LEAF_AND_SPECIAL_ROLES)
+
+    if tool_name in _CHALLENGER_READ_TOOLS or tool_name in _WRITE_PATH_TOOLS:
         target_path = _extract_tool_path(tool_input)
         candidate = _resolve_candidate_path(target_path, cwd)
-        if candidate is not None and _is_guards_state_path(candidate):
-            return "deny", "Access to runtime guard and anchor state files is blocked for active workers."
+        if candidate is not None:
+            if _is_guards_state_path(candidate):
+                return "deny", "Access to runtime guard and anchor state files is blocked for active workers."
+            denied_roots: list[Any] = [str(Path(art_dir) / "archive")] if art_dir else []
+            if isinstance(worker_guard.get("denied_read_paths"), list):
+                denied_roots.extend(worker_guard["denied_read_paths"])
+            if denied_roots and _is_resolved_within_roots(candidate, denied_roots, cwd):
+                return "deny", f"Access to denied or archive path '{target_path}' is blocked for active worker '{worker_name}'."
         if tool_name in _WRITE_PATH_TOOLS:
             raw_name = Path(target_path.replace("\\", "/")).name.lower() if target_path else ""
-            if (candidate is not None and candidate.name.lower() == "request.md") or raw_name == "request.md":
+            cand_name = candidate.name.lower() if candidate is not None else ""
+            if cand_name == "request.md" or raw_name == "request.md":
                 return "deny", "Only coordinator may update REQUEST.md after direct user confirmation."
+            if is_non_leaf and (
+                cand_name in _NON_LEAF_DIRECT_WRITE_BLOCKED or raw_name in _NON_LEAF_DIRECT_WRITE_BLOCKED
+            ):
+                blocked_name = candidate.name if candidate is not None else raw_name
+                return (
+                    "deny",
+                    f"Direct writes to '{blocked_name}' are blocked for non-leaf worker '{worker_name}'; use pm_track.py instead.",
+                )
+
+    if is_non_leaf and tool_name == "swarm":
+        action = str(tool_input.get("action") or "").strip().lower()
+        if action == "title":
+            return "deny", "Swarm action 'title' is reserved for coordinator only."
+
     if tool_name == "run_command":
         cmd_str = _extract_command_line(tool_input)
         guard_reason = _command_targets_guards_dir(cmd_str)
@@ -628,9 +967,39 @@ def _command_mutates_schedule(cmd_str: str) -> str | None:
             tok = raw_tok.strip("\"'`").lower()
             if not tok:
                 continue
-            if tok in _MUTATING_PM_TRACK_TOKENS or tok.startswith("--save-baseline="):
+            if tok in _MUTATING_PM_TRACK_TOKENS or tok.startswith(("--save-baseline=", "--write-python-path=")):
                 return f"Invoking pm_track.py with '{tok}' is blocked for leaf workers."
     return None
+
+
+def _check_repo_artifact_leak(
+    candidate: Path, worker_guard: dict[str, Any], cwd: str, worker_name: str
+) -> tuple[str, str | None] | None:
+    """Block writes into <repo_dir>/{briefs,reviews,patches,isolated}/ unless explicitly in allowed_write_scopes."""
+    repo_dir = str(worker_guard.get("repo_dir") or "").strip()
+    if not repo_dir:
+        return None
+    repo_root = _resolve_candidate_path(repo_dir, cwd)
+    if repo_root is None or not (candidate == repo_root or candidate.is_relative_to(repo_root)):
+        return None
+    rel_path = candidate.relative_to(repo_root).as_posix()
+    top_dir = rel_path.split("/", 1)[0].lower() if rel_path else ""
+    if top_dir not in _REPO_ARTIFACT_LEAK_DIRS:
+        return None
+    raw_scopes = worker_guard.get("allowed_write_scopes")
+    scopes = raw_scopes if isinstance(raw_scopes, list) else []
+    if scopes:
+        storage = _load_pm_track_storage()
+        if any(
+            storage.path_matches_scope(rel_path, str(scope))
+            for scope in scopes
+            if isinstance(scope, str) and scope.strip()
+        ):
+            return None
+    return (
+        "deny",
+        f"Write access to repository path '{rel_path}' is blocked for '{worker_name}' to prevent repo artifact leaks; write swarm artifacts under artifact_dir.",
+    )
 
 
 def _check_isolated_review(
@@ -675,11 +1044,11 @@ def _check_isolated_review(
 
 
 def _command_targets_challenger_blocked(cmd_str: str, art_dir: str) -> str | None:
-    """Return a denial reason if a challenger command references blocked plan or archive files."""
+    """Return a denial reason if a challenger command references blocked plan, handoff, schedule, or archive files."""
     if not cmd_str:
         return None
     if _CHALLENGER_CMD_DOC_RE.search(cmd_str):
-        return "Commands referencing PLAN.md, DECISIONS.md, or PROGRESS.md are blocked for challenger workers."
+        return "Commands referencing PLAN.md, DECISIONS.md, PROGRESS.md, HANDOFF.md, or schedule.json are blocked for challenger workers."
     cmd_norm = cmd_str.replace("\\", "/")
     if _CHALLENGER_CMD_ARCHIVE_RE.search(cmd_norm):
         return "Commands referencing archive/ are blocked for challenger workers."
@@ -690,6 +1059,159 @@ def _command_targets_challenger_blocked(cmd_str: str, art_dir: str) -> str | Non
                 return "Commands referencing archive/ are blocked for challenger workers."
         except OSError:
             pass
+    return None
+
+
+def _matches_scoped_artifact_token(sub_name: str, allowed_tokens: set[str]) -> bool:
+    sub_low = sub_name.lower()
+    for tok in allowed_tokens:
+        t_low = tok.lower()
+        if sub_low == t_low or sub_low.startswith((f"{t_low}-", f"{t_low}_", f"{t_low}.")):
+            return True
+    return False
+
+
+def _check_critic(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str,
+    payload_art_dir: str,
+    worker_guard: dict[str, Any],
+    worker_name: str,
+) -> tuple[str, str | None] | None:
+    """Enforce strict read/write/tool allowlists for critic workers."""
+    art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
+    if tool_name in _CRITIC_DENIED_TOOLS:
+        return "deny", f"Tool '{tool_name}' is blocked for critic worker '{worker_name}'."
+    if tool_name == "swarm":
+        action = str(tool_input.get("action") or "").strip().lower()
+        if action in _LEAF_BLOCKED_SWARM_ACTIONS:
+            return "deny", f"Swarm action '{action}' is blocked for critic worker '{worker_name}'."
+
+    skill_root = Path(__file__).resolve().parent.parent.resolve()
+    if tool_name in _READ_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        allowed_reads: list[Any] = [
+            str(skill_root / "references"),
+            str(skill_root / "locales"),
+        ]
+        if art_dir:
+            base = Path(art_dir)
+            allowed_reads.extend([
+                str(base / "CODEBASE_MAP.md"),
+                str(base / "REQUEST.md"),
+                str(base / "briefs" / "critic.md"),
+            ])
+            if worker_name:
+                allowed_reads.append(str(base / "briefs" / f"{worker_name}.md"))
+                san = _sanitize_token(worker_name)
+                if san and san != worker_name:
+                    allowed_reads.append(str(base / "briefs" / f"{san}.md"))
+        if isinstance(worker_guard.get("allowed_read_paths"), list):
+            allowed_reads.extend(worker_guard["allowed_read_paths"])
+        if not _is_path_within_allowed(target_path, allowed_reads, cwd):
+            return (
+                "deny",
+                f"Read access to '{target_path or '<empty>'}' is outside the allowed paths for critic '{worker_name}'.",
+            )
+        return None
+
+    if tool_name in _WRITE_PATH_TOOLS:
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is None:
+            return "deny", f"Write access with an empty or invalid path is blocked for critic '{worker_name}'."
+        if _is_protected_doc_or_guards(candidate):
+            return "deny", f"Write access to protected file '{candidate.name}' is blocked for critic '{worker_name}'."
+        leak_res = _check_repo_artifact_leak(candidate, worker_guard, cwd, worker_name)
+        if leak_res is not None:
+            return leak_res
+        allowed_writes: list[Any] = []
+        if art_dir:
+            base = Path(art_dir)
+            allowed_writes.append(str(base / "reviews"))
+            if worker_name:
+                allowed_writes.append(str(base / "tmp" / worker_name))
+                san = _sanitize_token(worker_name)
+                if san and san != worker_name:
+                    allowed_writes.append(str(base / "tmp" / san))
+        if not _is_resolved_within_roots(candidate, allowed_writes, cwd):
+            return (
+                "deny",
+                f"Write access to '{target_path}' is outside allowed review and tmp directories for critic '{worker_name}'.",
+            )
+    return None
+
+
+def _check_explorer(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str,
+    payload_art_dir: str,
+    worker_guard: dict[str, Any],
+    worker_name: str,
+) -> tuple[str, str | None] | None:
+    """Enforce read-only repository and tmp-only write boundaries for explorer workers."""
+    if tool_name in _LEAF_DENIED_TOOLS:
+        return "deny", f"Tool '{tool_name}' is blocked for explorer worker '{worker_name}'."
+    if tool_name == "swarm":
+        action = str(tool_input.get("action") or "").strip().lower()
+        if action in _LEAF_BLOCKED_SWARM_ACTIONS:
+            return "deny", f"Swarm action '{action}' is blocked for explorer worker '{worker_name}'."
+    if tool_name == "run_command":
+        cmd_reason = _command_mutates_schedule(_extract_command_line(tool_input))
+        if cmd_reason is not None:
+            return "deny", cmd_reason
+    if tool_name in _WRITE_PATH_TOOLS:
+        art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is None:
+            return "deny", f"Write access with an empty or invalid path is blocked for explorer '{worker_name}'."
+        if _is_protected_doc_or_guards(candidate):
+            return "deny", f"Write access to protected file '{candidate.name}' is blocked for explorer '{worker_name}'."
+        leak_res = _check_repo_artifact_leak(candidate, worker_guard, cwd, worker_name)
+        if leak_res is not None:
+            return leak_res
+        allowed_writes: list[Any] = []
+        if art_dir:
+            base = Path(art_dir)
+            allowed_writes.append(str(base / "tmp" / "env-summary.md"))
+            if worker_name:
+                allowed_writes.append(str(base / "tmp" / worker_name))
+                san = _sanitize_token(worker_name)
+                if san and san != worker_name:
+                    allowed_writes.append(str(base / "tmp" / san))
+        if not _is_resolved_within_roots(candidate, allowed_writes, cwd):
+            return (
+                "deny",
+                f"Write access to '{target_path}' is blocked for explorer '{worker_name}'; only tmp/env-summary.md and tmp/{worker_name}/ are writable.",
+            )
+    return None
+
+
+def _check_monitor(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str,
+    payload_art_dir: str,
+    worker_guard: dict[str, Any],
+    worker_name: str,
+) -> tuple[str, str | None] | None:
+    """Enforce read-only stall monitoring boundaries for monitor workers."""
+    if tool_name in _WRITE_PATH_TOOLS or tool_name == "run_command" or tool_name in _LEAF_DENIED_TOOLS:
+        return "deny", f"Tool '{tool_name}' is blocked for monitor worker '{worker_name}'."
+    if tool_name == "swarm":
+        action = str(tool_input.get("action") or "").strip().lower()
+        if action in _LEAF_BLOCKED_SWARM_ACTIONS:
+            return "deny", f"Swarm action '{action}' is blocked for monitor worker '{worker_name}'."
+    if tool_name in _CHALLENGER_READ_TOOLS:
+        art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
+        target_path = _extract_tool_path(tool_input)
+        candidate = _resolve_candidate_path(target_path, cwd)
+        if candidate is not None and art_dir:
+            if _is_resolved_within_roots(candidate, [str(Path(art_dir) / "archive")], cwd):
+                return "deny", f"Read access to archive path '{target_path}' is blocked for monitor '{worker_name}'."
     return None
 
 
@@ -704,7 +1226,11 @@ def _check_leaf_verifier(
     """Enforce read and write boundaries for leaf verification and challenger roles."""
     art_dir = str(worker_guard.get("artifact_dir") or "").strip() or payload_art_dir
     role = str(worker_guard.get("role") or "").strip().lower()
+    if role == "critic":
+        return _check_critic(tool_name, tool_input, cwd, payload_art_dir, worker_guard, worker_name)
+
     is_challenger = role == "challenger"
+    is_scoped_verifier = role in _SCOPED_VERIFIER_ROLES
 
     if is_challenger and tool_name == "run_command":
         chal_cmd_reason = _command_targets_challenger_blocked(_extract_command_line(tool_input), art_dir)
@@ -726,13 +1252,48 @@ def _check_leaf_verifier(
                     f"Read access to archive path '{target_path}' is blocked for challenger '{worker_name}'.",
                 )
             denied_roots: list[Any] = [str(Path(art_dir) / "archive")] if art_dir else []
-            if is_challenger and art_dir:
+            if is_scoped_verifier and art_dir:
                 base = Path(art_dir)
-                denied_roots.extend([str(base / "PLAN.md"), str(base / "DECISIONS.md"), str(base / "PROGRESS.md")])
+                denied_roots.extend([
+                    str(base / "PLAN.md"),
+                    str(base / "DECISIONS.md"),
+                    str(base / "PROGRESS.md"),
+                    str(base / "HANDOFF.md"),
+                    str(base / "schedule.json"),
+                ])
             if isinstance(worker_guard.get("denied_read_paths"), list):
                 denied_roots.extend(worker_guard["denied_read_paths"])
             if _is_resolved_within_roots(candidate, denied_roots, cwd):
                 return "deny", f"Read access to '{target_path}' is blocked for leaf verifier '{worker_name}'."
+
+            if is_scoped_verifier and art_dir:
+                raw_tasks = worker_guard.get("assigned_tasks")
+                assigned_tasks = (
+                    [t.strip() for t in raw_tasks if isinstance(t, str) and t.strip()]
+                    if isinstance(raw_tasks, list)
+                    else []
+                )
+                art_base = _resolve_candidate_path(art_dir, cwd)
+                if assigned_tasks and art_base is not None and candidate != art_base and candidate.is_relative_to(art_base):
+                    rel_parts = candidate.relative_to(art_base).parts
+                    top_dir = rel_parts[0].lower() if rel_parts else ""
+                    if top_dir in _VERIFIER_SCOPED_SUBDIRS:
+                        allowed_tokens: set[str] = set()
+                        for tid in assigned_tasks:
+                            allowed_tokens.add(tid)
+                            san_tid = _sanitize_token(tid)
+                            if san_tid:
+                                allowed_tokens.add(san_tid)
+                        if worker_name:
+                            allowed_tokens.add(worker_name)
+                            san_w = _sanitize_token(worker_name)
+                            if san_w:
+                                allowed_tokens.add(san_w)
+                        if len(rel_parts) < 2 or not _matches_scoped_artifact_token(rel_parts[1], allowed_tokens):
+                            return (
+                                "deny",
+                                f"Read access to '{target_path}' is outside assigned tasks {assigned_tasks} for {role} '{worker_name}'.",
+                            )
         return None
 
     if tool_name in _WRITE_PATH_TOOLS:
@@ -742,12 +1303,18 @@ def _check_leaf_verifier(
             return "deny", f"Write access with an empty or invalid path is blocked for leaf verifier '{worker_name}'."
         if _is_protected_doc_or_guards(candidate):
             return "deny", f"Write access to protected file '{candidate.name}' is blocked for leaf verifier '{worker_name}'."
+        leak_res = _check_repo_artifact_leak(candidate, worker_guard, cwd, worker_name)
+        if leak_res is not None:
+            return leak_res
         allowed_dirs: list[Any] = []
         if art_dir:
             base = Path(art_dir)
             allowed_dirs.extend([str(base / "reviews"), str(base / "logs")])
             if worker_name:
                 allowed_dirs.append(str(base / "tmp" / worker_name))
+                san = _sanitize_token(worker_name)
+                if san and san != worker_name:
+                    allowed_dirs.append(str(base / "tmp" / san))
         if not _is_resolved_within_roots(candidate, allowed_dirs, cwd):
             return (
                 "deny",
@@ -771,7 +1338,7 @@ def _is_leaf_author_artifact_read_allowed(
 
     if worker_name:
         worker_tokens = {worker_name}
-        san_worker = re.sub(r"[^A-Za-z0-9._-]+", "_", worker_name.strip()).strip("_")
+        san_worker = _sanitize_token(worker_name)
         if san_worker:
             worker_tokens.add(san_worker)
         for wn in worker_tokens:
@@ -787,7 +1354,7 @@ def _is_leaf_author_artifact_read_allowed(
             continue
         raw_tid = tid.strip()
         task_tokens.add(raw_tid)
-        san_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_tid).strip("_")
+        san_tid = _sanitize_token(raw_tid)
         if san_tid:
             task_tokens.add(san_tid)
 
@@ -864,11 +1431,17 @@ def _check_leaf_author(
         denied_paths = raw_denied if isinstance(raw_denied, list) else []
         if denied_paths and _is_resolved_within_roots(candidate, denied_paths, cwd):
             return "deny", f"Write access to denied path '{target_path}' is blocked for leaf author '{worker_name}'."
+        leak_res = _check_repo_artifact_leak(candidate, worker_guard, cwd, worker_name)
+        if leak_res is not None:
+            return leak_res
         if art_dir:
             base = Path(art_dir)
             art_write_dirs: list[Any] = [str(base / "patches"), str(base / "logs")]
             if worker_name:
                 art_write_dirs.append(str(base / "tmp" / worker_name))
+                san = _sanitize_token(worker_name)
+                if san and san != worker_name:
+                    art_write_dirs.append(str(base / "tmp" / san))
             if _is_resolved_within_roots(candidate, art_write_dirs, cwd):
                 return None
 
@@ -918,6 +1491,113 @@ def _check_leaf_author(
     return None
 
 
+def _check_worker_post_message(
+    tool_input: dict[str, Any],
+    effective_role: str,
+    is_monitor: bool,
+    worker_guard: dict[str, Any] | None,
+    worker_name: str,
+    matched_entry: dict[str, Any] | None,
+) -> tuple[str, str | None] | None:
+    """Enforce leaf receipt budget, @all restriction, review routing, and author [blocked] routing."""
+    text = str(tool_input.get("text") or tool_input.get("message") or "")
+    if effective_role in _LEAF_POST_ROLES or is_monitor:
+        if _AT_ALL_RE.search(text):
+            return (
+                "deny",
+                f"Posting '@all' is blocked for '{worker_name}' (role '{effective_role or 'monitor'}'); mention only your parent or the single stalled member.",
+            )
+
+    if effective_role in _LEAF_POST_ROLES:
+        non_empty_lines = sum(1 for ln in text.splitlines() if ln.strip())
+        if "```" in text or "~~~" in text or non_empty_lines > 8 or len(text) > 1200:
+            return (
+                "deny",
+                f"Board post from leaf worker '{worker_name}' exceeds receipt budget (<=8 non-empty lines, <=1200 chars, no fenced code blocks). Write details to artifact files and post a compact receipt.",
+            )
+
+    parent = str(worker_guard.get("parent") or "").strip() if isinstance(worker_guard, dict) else ""
+    mentions = {m.group(1).lower() for m in _BOARD_MENTION_RE.finditer(text)}
+
+    if effective_role in _REVIEW_ROUTING_ROLES and matched_entry is not None:
+        author_workers: set[str] = set()
+        wguards = matched_entry.get("worker_guards")
+        if isinstance(wguards, dict):
+            for wname, wg in wguards.items():
+                if isinstance(wg, dict) and str(wg.get("role") or "").strip().lower() in _LEAF_AUTHOR_ROLES:
+                    author_workers.add(str(wname).strip().lower())
+        task_owners = matched_entry.get("task_owners")
+        if isinstance(task_owners, dict):
+            for owner in task_owners.values():
+                if isinstance(owner, str) and owner.strip():
+                    author_workers.add(owner.strip().lower())
+        if parent:
+            author_workers.discard(parent.lower())
+        if worker_name:
+            author_workers.discard(worker_name.lower())
+        forbidden_mentions = sorted(mentions & author_workers)
+        if forbidden_mentions:
+            route_target = f"@{parent}" if parent else "your parent lead or @coordinator"
+            targets_str = ", ".join(f"@{m}" for m in forbidden_mentions)
+            return (
+                "deny",
+                f"Review worker '{worker_name}' must not mention author worker(s) {targets_str} directly; route findings to {route_target}.",
+            )
+
+    if effective_role in _LEAF_AUTHOR_ROLES and "[blocked]" in text.lower() and parent:
+        if parent.lower() not in mentions:
+            return (
+                "deny",
+                f"Author '[blocked]' post from '{worker_name}' must mention parent '@{parent}'.",
+            )
+    return None
+
+
+def _is_monitor_target(
+    base_name: str, expected_names: list[str], scoped_entries: list[dict[str, Any]]
+) -> bool:
+    if base_name == "monitor" or base_name.startswith("monitor-"):
+        return True
+    if any(w == "monitor" or w.startswith("monitor-") for w in expected_names):
+        return True
+    for entry in scoped_entries:
+        for container_key in ("worker_guards", "workers"):
+            container = entry.get(container_key)
+            if not isinstance(container, dict):
+                continue
+            for w in expected_names:
+                rec = container.get(w)
+                if isinstance(rec, dict) and str(rec.get("role") or "").strip().lower() == "monitor":
+                    return True
+    return False
+
+
+def _entry_in_progress_owners(entry: dict[str, Any]) -> set[str]:
+    owners: set[str] = set()
+    raw_ipo = entry.get("in_progress_owners")
+    if isinstance(raw_ipo, list):
+        for owner in raw_ipo:
+            if isinstance(owner, str) and owner.strip():
+                owners.add(owner.strip())
+    elif isinstance(entry.get("tasks"), dict):
+        for task in entry["tasks"].values():
+            if isinstance(task, dict) and task.get("status") == "in_progress":
+                owner = str(task.get("owner_worker") or "").strip()
+                if owner:
+                    owners.add(owner)
+    return owners
+
+
+def _entry_worker_model(entry: dict[str, Any], worker_name: str) -> str:
+    for container_key in ("worker_guards", "workers"):
+        container = entry.get(container_key)
+        if isinstance(container, dict) and isinstance(container.get(worker_name), dict):
+            model = str(container[worker_name].get("model") or "").strip()
+            if model:
+                return model
+    return ""
+
+
 def _extract_tool_and_input(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(
@@ -933,31 +1613,100 @@ def _extract_tool_and_input(payload: dict[str, Any]) -> tuple[str, dict[str, Any
     return tool_name, raw_input if isinstance(raw_input, dict) else {}
 
 
+def _check_turn0_activation_guard(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    payload: dict[str, Any],
+    cwd: str,
+    artifact_dir: str,
+    conv_id: str,
+    transcript_path: str,
+) -> tuple[str, str | None] | None:
+    """Block swarm add and repo writes when /swarm-teamwork is activated without a v4 schedule."""
+    if tool_name not in ("swarm", *_WRITE_PATH_TOOLS):
+        return None
+    if not _is_swarm_teamwork_session_activated(payload, cwd, conv_id, transcript_path):
+        return None
+    if tool_name == "swarm":
+        action = str(tool_input.get("action") or "").strip().lower()
+        if action == "add":
+            return (
+                "deny",
+                "Session activated /swarm-teamwork, but no schema_version 4 schedule.json exists yet. "
+                "Complete Block A Step 0-1 (check-schema, verify-hooks, env-probe, pm_track.py init, and add-worker) "
+                "before calling swarm add.",
+            )
+    elif tool_name in _WRITE_PATH_TOOLS and _is_write_outside_art_and_guards(tool_input, cwd, artifact_dir):
+        return (
+            "deny",
+            "Session activated /swarm-teamwork; repository writes are blocked before Block A init and Checkpoint 1 lock-request.",
+        )
+    return None
+
+
 def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
     """Evaluate a PreToolUse event and return (decision, optional_reason)."""
     cwd = str(payload.get("cwd") or "").strip()
     artifact_dir = str(
         payload.get("artifactDirectoryPath") or payload.get("artifact_directory_path") or ""
     ).strip()
-
-    valid_pairs = _load_valid_guard_entries(cwd, artifact_dir)
-    guard_entries = [entry for _, entry in valid_pairs]
-    has_local_sched = _has_local_schedule_file(cwd, artifact_dir)
-    if not guard_entries and not has_local_sched:
-        return "allow", None
-
     tool_name, tool_input = _extract_tool_and_input(payload)
     conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
     transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
 
-    isolated_session, worker_guard, worker_name = _resolve_worker_context(
-        conv_id, transcript_path, cwd, guard_entries
+    valid_pairs = _load_valid_guard_entries(cwd, artifact_dir)
+    guard_entries = [entry for _, entry in valid_pairs]
+    has_local_sched = _has_local_schedule_file(cwd, artifact_dir)
+
+    # Incompatible local schedule.json guard (schema_version != 4 or invalid JSON)
+    if has_local_sched and tool_name in ("swarm", *_WRITE_PATH_TOOLS):
+        has_matching_guard = any(
+            _entry_matches_context(skey, entry, cwd, artifact_dir, conv_id, "")
+            for skey, entry in valid_pairs
+        )
+        session_activated = (
+            True
+            if has_matching_guard
+            else _is_swarm_teamwork_session_activated(payload, cwd, conv_id, transcript_path)
+        )
+        incompat = _find_incompatible_local_schedule(
+            cwd,
+            artifact_dir,
+            session_activated=session_activated,
+            has_matching_guard=has_matching_guard,
+        )
+        if incompat is not None:
+            incompat_path, bad_ver = incompat
+            if tool_name == "swarm" and str(tool_input.get("action") or "").strip().lower() == "add":
+                return (
+                    "deny",
+                    f"Incompatible local schedule.json at '{incompat_path}' (found schema_version={bad_ver!r}, expected 4). "
+                    f"Run 'pm_track.py check-schema -f {incompat_path}' and rewrite it to schema_version 4 before calling swarm add.",
+                )
+            if tool_name in _WRITE_PATH_TOOLS and _is_write_outside_art_and_guards(tool_input, cwd, artifact_dir):
+                return (
+                    "deny",
+                    f"Incompatible local schedule.json at '{incompat_path}' (found schema_version={bad_ver!r}, expected 4). "
+                    f"Run 'pm_track.py check-schema -f {incompat_path}' and rewrite it to schema_version 4 before writing outside artifact_dir.",
+                )
+
+    if not guard_entries and not has_local_sched:
+        turn0_res = _check_turn0_activation_guard(
+            tool_name, tool_input, payload, cwd, artifact_dir, conv_id, transcript_path
+        )
+        return turn0_res if turn0_res is not None else ("allow", None)
+
+    isolated_session, worker_guard, worker_name, matched_sched_key = _resolve_worker_context(
+        conv_id, transcript_path, cwd, artifact_dir, valid_pairs
     )
     scoped_guard_entries = [
         entry
         for skey, entry in valid_pairs
-        if _entry_matches_context(skey, entry, cwd, artifact_dir, conv_id, worker_name)
+        if _entry_matches_context(skey, entry, cwd, artifact_dir, conv_id, matched_sched_key, worker_name)
     ]
+    local_schedules = _load_local_schedules(cwd, artifact_dir) if has_local_sched else []
+    scoped_entries = [*scoped_guard_entries, *local_schedules]
+
     role = str(worker_guard.get("role") or "").strip().lower() if isinstance(worker_guard, dict) else ""
     is_isolated = (
         isolated_session is not None
@@ -965,14 +1714,34 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
         or role == "isolated-reviewer"
     )
     is_registered_worker = isinstance(worker_guard, dict)
-    is_leaf_author = (not is_isolated) and (role in _LEAF_AUTHOR_ROLES)
-    is_leaf_verifier = (not is_isolated) and (role in _LEAF_VERIFIER_ROLES)
+    is_monitor = is_registered_worker and (not is_isolated) and _is_monitor_worker(role, worker_name)
+    is_explorer = is_registered_worker and (not is_isolated) and (role == "explorer")
+    is_leaf_author = is_registered_worker and (not is_isolated) and (role in _LEAF_AUTHOR_ROLES)
+    is_leaf_verifier = is_registered_worker and (not is_isolated) and (role in _LEAF_VERIFIER_ROLES)
     is_unregistered_worker = (
         bool(scoped_guard_entries)
         and not is_isolated
         and not is_registered_worker
         and bool(worker_name)
     )
+
+    # Turn-0 pre-init and Checkpoint 1 pre-lock-request guards for non-worker (coordinator) calls
+    if not is_registered_worker and not is_isolated and not is_unregistered_worker:
+        if not scoped_entries:
+            turn0_res = _check_turn0_activation_guard(
+                tool_name, tool_input, payload, cwd, artifact_dir, conv_id, transcript_path
+            )
+            if turn0_res is not None:
+                return turn0_res
+        elif (
+            tool_name in _WRITE_PATH_TOOLS
+            and _is_write_outside_art_and_guards(tool_input, cwd, artifact_dir)
+            and any(_is_schedule_request_unlocked(entry) for entry in scoped_entries)
+        ):
+            return (
+                "deny",
+                "Repository writes are blocked before Checkpoint 1 is locked via 'pm_track.py lock-request'.",
+            )
 
     if (
         not is_isolated
@@ -988,14 +1757,24 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
         if iso_res is not None:
             return iso_res
 
-    # Rule 1a: All active registered workers (including Tier 1/2 leads) cannot access guards state or edit REQUEST.md
-    if is_registered_worker:
-        req_res = _check_all_registered_worker(tool_name, tool_input, cwd)
+    # Rule 1a: All active registered workers (including Tier 1/2 leads) universal and non-leaf rules
+    if is_registered_worker and isinstance(worker_guard, dict):
+        req_res = _check_all_registered_worker(
+            tool_name, tool_input, cwd, worker_guard, artifact_dir, worker_name, is_isolated
+        )
         if req_res is not None:
             return req_res
 
-    # Rule 1b: Active leaf worker role rules
-    if (is_leaf_author or is_leaf_verifier) and isinstance(worker_guard, dict):
+    # Rule 1b: Active leaf, explorer, and monitor role rules
+    if is_monitor and isinstance(worker_guard, dict):
+        mon_res = _check_monitor(tool_name, tool_input, cwd, artifact_dir, worker_guard, worker_name)
+        if mon_res is not None:
+            return mon_res
+    elif is_explorer and isinstance(worker_guard, dict):
+        exp_res = _check_explorer(tool_name, tool_input, cwd, artifact_dir, worker_guard, worker_name)
+        if exp_res is not None:
+            return exp_res
+    elif (is_leaf_author or is_leaf_verifier) and isinstance(worker_guard, dict):
         if tool_name in _LEAF_DENIED_TOOLS:
             return "deny", f"Tool '{tool_name}' is blocked for leaf worker '{worker_name}' with role '{role}'."
         if tool_name == "swarm":
@@ -1029,23 +1808,33 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
                 "Ask parent to register it via pm_track.py add-worker first.",
             )
 
+    # Rule 1d: Worker post_message bloat, @all, review routing, and author [blocked] guards
+    if tool_name == "post_message" and (is_registered_worker or is_isolated):
+        effective_role = "isolated-reviewer" if is_isolated else role
+        matched_entry = next((e for skey, e in valid_pairs if skey == matched_sched_key), None)
+        post_res = _check_worker_post_message(
+            tool_input, effective_role, is_monitor, worker_guard, worker_name, matched_entry
+        )
+        if post_res is not None:
+            return post_res
+
     if tool_name not in ("swarm", "post_message"):
         return "allow", None
 
     storage = _load_pm_track_storage()
-    local_schedules = _load_local_schedules(cwd, artifact_dir) if has_local_sched else []
     all_sources = [*guard_entries, *local_schedules]
-    scoped_entries = [*scoped_guard_entries, *local_schedules]
     now_iso = storage.utc_now()
 
-    # Rule 2: Vendor cooldown enforcement on swarm add / model
+    # Rule 2: Vendor cooldown enforcement on swarm add / model, pre-registration, brief bloat, and quota-kill guard
     if tool_name == "swarm":
         action = str(tool_input.get("action") or "").strip().lower()
+        catalog_models: dict[str, Any] | None = None
         if action in ("add", "model"):
             model_id = str(tool_input.get("model") or "").strip()
             if model_id:
                 catalog_path = _get_guards_path_fast().parent / "model-catalog.json"
-                vendor = storage.infer_model_vendor(model_id, storage.load_local_catalog_models(catalog_path))
+                catalog_models = storage.load_local_catalog_models(catalog_path)
+                vendor = storage.infer_model_vendor(model_id, catalog_models)
                 if vendor:
                     for src in all_sources:
                         cds = src.get("vendor_cooldowns")
@@ -1058,7 +1847,7 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
                                 "deny",
                                 f"Cannot use model '{model_id}' for swarm {action}: vendor '{vendor}' is in active cooldown until {until_desc}.",
                             )
-        # Rule 2b: Block fork and enforce pre-registration on swarm add for scoped active schedules
+        # Rule 2b: Block fork, enforce pre-registration, and guard inline brief bloat on swarm add
         if action == "add" and scoped_entries:
             if tool_input.get("fork"):
                 return (
@@ -1092,6 +1881,39 @@ def evaluate_hook(payload: dict[str, Any]) -> tuple[str, str | None]:
                         "deny",
                         f"Register worker '{w}' via 'pm_track.py add-worker' before calling swarm add.",
                     )
+            if not _is_monitor_target(base_name, expected_names, scoped_entries):
+                brief = str(tool_input.get("brief") or "")
+                non_empty_brief_lines = sum(1 for ln in brief.splitlines() if ln.strip())
+                if "```" in brief or "~~~" in brief or non_empty_brief_lines > 10 or len(brief) > 1200:
+                    return (
+                        "deny",
+                        "Inline swarm add brief exceeds board budget (<=10 non-empty lines, <=1200 chars, no fenced code blocks). "
+                        "Write the full brief to briefs/<worker>.md via pm_track.py write-brief and pass a compact pointer.",
+                    )
+
+        # Rule 2c: Block killing an in-progress worker whose model vendor is in active quota cooldown
+        if action == "kill" and scoped_entries:
+            target_name = str(tool_input.get("name") or "").strip()
+            if target_name:
+                for entry in scoped_entries:
+                    if target_name not in _entry_in_progress_owners(entry):
+                        continue
+                    w_model = _entry_worker_model(entry, target_name)
+                    if not w_model:
+                        continue
+                    if catalog_models is None:
+                        catalog_path = _get_guards_path_fast().parent / "model-catalog.json"
+                        catalog_models = storage.load_local_catalog_models(catalog_path)
+                    vendor = storage.infer_model_vendor(w_model, catalog_models)
+                    if not vendor:
+                        continue
+                    cds = entry.get("vendor_cooldowns")
+                    if isinstance(cds, dict) and vendor in cds and storage.is_cooldown_active(cds[vendor], now_iso):
+                        return (
+                            "deny",
+                            f"Cannot kill in-progress worker '{target_name}' while its model '{w_model}' (vendor '{vendor}') is in active quota cooldown. "
+                            "Switch its model via swarm{action:'model'} and 'pm_track.py switch-model', or reassign/cancel its in-progress task via pm_track.py first.",
+                        )
 
     # Rule 3: Suppress [stall] posts during an active vendor cooldown pause window
     if tool_name == "post_message":
@@ -1134,15 +1956,15 @@ def main() -> int:
         try:
             payload = json.loads(raw_stdin)
         except json.JSONDecodeError:
-            return _emit("allow")
+            return _emit("deny", "Malformed PreToolUse hook JSON payload; failing closed.")
         if not isinstance(payload, dict):
-            return _emit("allow")
+            return _emit("deny", "Invalid PreToolUse hook payload type; failing closed.")
         decision, reason = evaluate_hook(payload)
         overwrite = _resolve_localized_skill_overwrite(payload) if decision == "allow" else None
         return _emit(decision, reason, overwrite)
     except Exception as exc:
         _log_hook_error(exc)
-        return _emit("allow")
+        return _emit("deny", f"Internal swarm_guard error ({type(exc).__name__}); failing closed.")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -B skills/swarm-teamwork/scripts/swarm_guard.py || python3 -B skills/swarm-teamwork/scripts/swarm_guard.py || py -3 -B skills/swarm-teamwork/scripts/swarm_guard.py",
+            "command": "skills\\swarm-teamwork\\scripts\\run_guard.cmd || sh skills/swarm-teamwork/scripts/run_guard.sh",
             "timeout": 10
           }
         ]

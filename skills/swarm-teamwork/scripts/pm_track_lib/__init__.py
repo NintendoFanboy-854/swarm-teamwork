@@ -4,16 +4,27 @@ from __future__ import annotations
 
 from .batch_plan import (
     cmd_apply_plan,
+    cmd_close_wave,
+)
+from .briefs import (
+    cmd_write_brief,
+    render_brief_markdown,
+    write_task_or_worker_brief,
 )
 from .code_checks import (
     analyze_code_structure,
     cmd_check_code,
     run_code_structure_check,
 )
+from .env_probe import (
+    cmd_env_probe,
+    probe_environment,
+)
 from .gc_archive import (
     cmd_gc,
     cmd_handoff,
     list_linked_worktrees,
+    render_handoff_markdown,
 )
 from .git_verify import (
     cmd_complete_task,
@@ -74,7 +85,6 @@ from .storage import (
     VALID_DIMENSION_TIERS,
     VALID_INTEGRITY_MODES,
     VALID_ISSUE_KINDS,
-    VALID_METRIC_OPS,
     VALID_MILESTONE_STATUSES,
     VALID_PROBE_KINDS,
     VALID_REQ_KINDS,
@@ -182,7 +192,6 @@ __all__ = [
     "VALID_DIMENSION_TIERS",
     "VALID_INTEGRITY_MODES",
     "VALID_ISSUE_KINDS",
-    "VALID_METRIC_OPS",
     "VALID_MILESTONE_STATUSES",
     "VALID_PROBE_KINDS",
     "VALID_REQ_KINDS",
@@ -217,9 +226,11 @@ __all__ = [
     "cmd_check_schema",
     "cmd_close_issue",
     "cmd_close_milestone",
+    "cmd_close_wave",
     "cmd_complete_task",
     "cmd_confirm_intent",
     "cmd_drop_milestone",
+    "cmd_env_probe",
     "cmd_gc",
     "cmd_handoff",
     "cmd_init",
@@ -241,6 +252,7 @@ __all__ = [
     "cmd_vendor_cooldown",
     "cmd_verify_hooks",
     "cmd_view",
+    "cmd_write_brief",
     "compute_dag_ancestors",
     "compute_dag_blocking",
     "compute_file_sha256",
@@ -289,7 +301,10 @@ __all__ = [
     "parse_csv_list",
     "parse_metrics_input",
     "path_matches_scope",
+    "probe_environment",
     "record_seq_snapshot",
+    "render_brief_markdown",
+    "render_handoff_markdown",
     "render_progress_markdown",
     "resolve_model_dimensions",
     "run_code_structure_check",
@@ -303,4 +318,5 @@ __all__ = [
     "utc_now",
     "validate_schedule",
     "write_anchor_mirror",
+    "write_task_or_worker_brief",
 ]

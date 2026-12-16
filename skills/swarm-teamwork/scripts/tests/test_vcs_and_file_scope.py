@@ -619,6 +619,65 @@ class TestVcsAndFileScope(PMTrackTestBase):
         )
         self.assertEqual(self.run_cli("validate")[0], 0)
 
+    def test_v100_add_worker_task_scoping_keeps_owned_only_write_scopes(self) -> None:
+        repo = self.root / "scope_v4_repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (repo / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+
+        self.assertEqual(
+            self.run_cli("init", "--project", "ScopeV4", "--depth", "1", "--repo-dir", str(repo), "--vcs", "none")[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Task A",
+                "--owner-worker", "impl-1", "--files", "src/a.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Task B",
+                "--owner-worker", "impl-2", "--files", "src/b.py",
+            )[0],
+            0,
+        )
+
+        # Invalid --task ID is rejected cleanly
+        rc_bad, _, err_bad = self.run_cli(
+            "add-worker", "--name", "ver-bad", "--parent", "coordinator", "--tier", "1",
+            "--role", "verifier", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+            "--task", "T-999",
+        )
+        self.assertNotEqual(rc_bad, 0)
+        self.assertIn("T-999", err_bad)
+
+        # Verifier scoped via --task T-01 receives assigned_tasks=['T-01'] but empty allowed_write_scopes
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "gpt-5.4", "--workspace", "share",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "ver-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "verifier", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+                "--task", "T-01",
+            )[0],
+            0,
+        )
+        guards_data = json.loads(Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"]).read_text(encoding="utf-8"))
+        sched_entry = guards_data["schedules"][self.state_file.resolve().as_posix()]
+        wg = sched_entry["worker_guards"]
+        self.assertEqual(wg["impl-1"]["assigned_tasks"], ["T-01"])
+        self.assertEqual(wg["impl-1"]["allowed_write_scopes"], ["src/a.py"])
+        self.assertEqual(wg["ver-1"]["assigned_tasks"], ["T-01"])
+        self.assertEqual(wg["ver-1"]["allowed_write_scopes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,7 +58,7 @@ def v3_catalog_entry(
     supports_vision: bool | None = None,
     **extra: object,
 ) -> dict[str, Any]:
-    """Build a schema_version 3 model catalog entry dict for tests."""
+    """Build a schema_version 4 model catalog entry dict for tests."""
     entry: dict[str, Any] = {
         "display_name": display_name,
         "vendor": vendor,

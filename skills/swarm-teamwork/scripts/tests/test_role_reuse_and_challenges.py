@@ -609,6 +609,190 @@ class TestRoleReuseAndChallenges(PMTrackTestBase):
             self.assertEqual(self.run_cli("set-task-status", "--id", tid, "--status", "in_progress")[0], 0)
             self.assertEqual(self.run_cli("complete-task", "--id", tid, "--reviewer", ver)[0], 0)
 
+    def test_update_task_owner_worker_enforces_author_reuse_immediately_in_flight(self) -> None:
+        self.init_default(depth=1, wip_author=4, wip_review=3)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Wave 1", "--active")
+        self.run_cli("add-milestone", "--id", "M2", "--title", "Wave 2", "--active")
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "chal-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "challenger", "--model", "model-a", "--workspace", "inherit",
+            )[0],
+            0,
+        )
+
+        # Complete T-M1 under impl-m1 in M1
+        self.run_cli(
+            "add-task", "--id", "T-M1", "--milestone", "M1", "--title", "Done M1",
+            "--owner-worker", "impl-m1", "--files", "src/m1.py",
+        )
+        self.complete_task("T-M1", reviewer="ver-m1")
+
+        # Keep T-BUSY in_progress under impl-busy
+        self.run_cli(
+            "add-task", "--id", "T-BUSY", "--milestone", "M1", "--title", "Busy",
+            "--owner-worker", "impl-busy", "--files", "src/busy.py",
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-BUSY", "--status", "in_progress")[0], 0
+        )
+
+        # Active in_progress task T-IP in M2 owned by impl-2
+        self.run_cli(
+            "add-task", "--id", "T-IP", "--milestone", "M2", "--title", "Wave 2 active",
+            "--owner-worker", "impl-2", "--files", "src/m2.py",
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-IP", "--status", "in_progress")[0], 0
+        )
+
+        # Active in_review task T-REV in M1 owned by impl-3 (unrelated to T-M1)
+        self.run_cli(
+            "add-task", "--id", "T-REV", "--milestone", "M1", "--title", "In review unrelated",
+            "--owner-worker", "impl-3", "--files", "src/unrel.py",
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-REV", "--status", "in_review")[0], 0
+        )
+
+        # 1. Reassigning in_progress T-IP to concurrent owner impl-busy is blocked immediately
+        rc_conc_ip, _, err_conc_ip = self.run_cli(
+            "update-task", "--id", "T-IP", "--owner-worker", "impl-busy", "--reason", "bad reassign"
+        )
+        self.assertEqual(rc_conc_ip, 1)
+        self.assertIn("active in-flight task", err_conc_ip)
+        self.assertEqual(self.load_state()["tasks"]["T-IP"]["owner_worker"], "impl-2")
+
+        # 2. Reassigning in_progress T-IP (M2) to cross-milestone author impl-m1 is blocked immediately
+        rc_xms_ip, _, err_xms_ip = self.run_cli(
+            "update-task", "--id", "T-IP", "--owner-worker", "impl-m1", "--reason", "cross ms"
+        )
+        self.assertEqual(rc_xms_ip, 1)
+        self.assertIn("Cross-milestone author reuse is blocked", err_xms_ip)
+        self.assertEqual(self.load_state()["tasks"]["T-IP"]["owner_worker"], "impl-2")
+
+        # 3. Reassigning in_review T-REV to concurrent owner impl-busy is blocked immediately
+        rc_conc_rev, _, err_conc_rev = self.run_cli(
+            "update-task", "--id", "T-REV", "--owner-worker", "impl-busy", "--reason", "busy rev"
+        )
+        self.assertEqual(rc_conc_rev, 1)
+        self.assertIn("active in-flight task", err_conc_rev)
+        self.assertEqual(self.load_state()["tasks"]["T-REV"]["owner_worker"], "impl-3")
+
+        # 4. Reassigning in_review T-REV to unrelated same-milestone author impl-m1 is blocked immediately
+        rc_unrel_rev, _, err_unrel_rev = self.run_cli(
+            "update-task", "--id", "T-REV", "--owner-worker", "impl-m1", "--reason", "unrel rev"
+        )
+        self.assertEqual(rc_unrel_rev, 1)
+        self.assertIn("Unrelated same-milestone author reuse is blocked", err_unrel_rev)
+        self.assertEqual(self.load_state()["tasks"]["T-REV"]["owner_worker"], "impl-3")
+
+        # 5. Reassigning in_progress challenged task back to its challenged owner is blocked immediately
+        self.run_cli(
+            "add-task", "--id", "T-CH", "--milestone", "M1", "--title", "Challenged",
+            "--owner-worker", "impl-ch", "--files", "src/ch.py",
+        )
+        self.run_cli("record-review", "--task", "T-CH", "--reviewer", "ver-ch", "--result", "fail")
+        self.run_cli("record-review", "--task", "T-CH", "--reviewer", "ver-ch", "--result", "fail")
+        self.assertEqual(
+            self.run_cli(
+                "resolve-challenge", "--task", "T-CH", "--challenger", "chal-1",
+                "--decision", "continue", "--reason", "Fix locally",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("update-task", "--id", "T-CH", "--owner-worker", "fixer-1", "--reason", "rotate")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-CH", "--status", "in_progress")[0], 0
+        )
+        rc_ch_back, _, err_ch_back = self.run_cli(
+            "update-task", "--id", "T-CH", "--owner-worker", "impl-ch", "--reason", "revert owner"
+        )
+        self.assertEqual(rc_ch_back, 1)
+        self.assertIn("resolved an architecture challenge", err_ch_back)
+        self.assertEqual(self.load_state()["tasks"]["T-CH"]["owner_worker"], "fixer-1")
+
+        # 6. Reassigning in_progress T-IP to a fresh eligible author succeeds cleanly
+        rc_ok, _, err_ok = self.run_cli(
+            "update-task", "--id", "T-IP", "--owner-worker", "fixer-fresh", "--reason", "handoff"
+        )
+        self.assertEqual(rc_ok, 0, err_ok)
+        self.assertEqual(self.load_state()["tasks"]["T-IP"]["owner_worker"], "fixer-fresh")
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_add_worker_task_scoping_and_unknown_task_rejection(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "First",
+            "--owner-worker", "impl-1", "--files", "src/a.py",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-02", "--milestone", "M1", "--title", "Second",
+            "--owner-worker", "impl-2", "--files", "src/b.py",
+        )
+
+        # Single --task and multi --task store assigned_tasks accurately
+        rc_one, _, err_one = self.run_cli(
+            "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "model-a", "--workspace", "share",
+            "--task", "T-01",
+        )
+        self.assertEqual(rc_one, 0, err_one)
+        rc_two, _, err_two = self.run_cli(
+            "add-worker", "--name", "ver-multi", "--parent", "coordinator", "--tier", "1",
+            "--role", "verifier", "--model", "model-a", "--workspace", "inherit",
+            "--task", "T-01, T-02",
+        )
+        self.assertEqual(rc_two, 0, err_two)
+        rc_none, _, err_none = self.run_cli(
+            "add-worker", "--name", "impl-none", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "model-a", "--workspace", "share",
+        )
+        self.assertEqual(rc_none, 0, err_none)
+
+        workers = self.load_state()["workers"]
+        self.assertEqual(workers["impl-1"]["assigned_tasks"], ["T-01"])
+        self.assertEqual(workers["ver-multi"]["assigned_tasks"], ["T-01", "T-02"])
+        self.assertEqual(workers["impl-none"]["assigned_tasks"], [])
+
+        # Unknown task IDs are rejected without mutating workers
+        for bad_name, bad_tasks, missing_tok in (
+            ("impl-bad1", "T-999", "T-999"),
+            ("impl-bad2", "T-01,T-NOPE", "T-NOPE"),
+        ):
+            rc_bad, _, err_bad = self.run_cli(
+                "add-worker", "--name", bad_name, "--parent", "coordinator", "--tier", "1",
+                "--role", "implementer", "--model", "model-a", "--workspace", "share",
+                "--task", bad_tasks,
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn(missing_tok, err_bad)
+            self.assertNotIn(bad_name, self.load_state()["workers"])
+
+        # apply-plan rejects unknown assigned_tasks atomically
+        bad_plan = {
+            "workers": [
+                {
+                    "name": "impl-plan-bad",
+                    "parent": "coordinator",
+                    "tier": 1,
+                    "role": "implementer",
+                    "model": "model-a",
+                    "workspace": "share",
+                    "task": "T-UNKNOWN",
+                }
+            ]
+        }
+        rc_ap, _, err_ap = self.run_cli("apply-plan", "--plan-json", json.dumps(bad_plan))
+        self.assertEqual(rc_ap, 1)
+        self.assertIn("T-UNKNOWN", err_ap)
+        self.assertNotIn("impl-plan-bad", self.load_state()["workers"])
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

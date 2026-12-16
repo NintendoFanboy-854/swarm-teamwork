@@ -47,12 +47,13 @@ class TestRequirementsAndSources(PMTrackTestBase):
         # Validate passes while REQUEST.md matches stored hash
         self.assertEqual(self.run_cli("validate")[0], 0)
 
-        # Changing core_goal without --amend-goal is rejected
+        # Changing core_goal without --amend-goal is rejected and cites audited command flags
         rc_chg, _, err_chg = self.run_cli(
             "lock-request", "--goal", "Build a completely different 3D renderer."
         )
         self.assertEqual(rc_chg, 1)
-        self.assertIn("Core one-sentence goal is locked and cannot be changed in this project.", err_chg)
+        self.assertIn("Core one-sentence goal is locked and cannot be changed directly.", err_chg)
+        self.assertIn("--amend-goal --reason <text> --user-seq <int>", err_chg)
 
         # Same goal without --refresh-hash or without --reason is rejected
         self.assertEqual(
@@ -522,7 +523,7 @@ class TestRequirementsAndSources(PMTrackTestBase):
         cat_ok.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {
                         "comm-model": {
                             "vendor": "openai",
@@ -554,7 +555,7 @@ class TestRequirementsAndSources(PMTrackTestBase):
         cat_bad.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {
                         "bad-model": {
                             "vendor": "openai",
@@ -677,7 +678,7 @@ class TestRequirementsAndSources(PMTrackTestBase):
         anchor1 = self.load_state()["request_anchor"]
         self.assertTrue(anchor1["locked"])
         self.assertTrue(anchor1["provisional"])
-        self.assertEqual(anchor1["baseline_must"], {})
+        self.assertEqual(anchor1["baseline_must"], [])
 
         # Render and handoff mark provisional anchor; check-completion rejects provisional anchor
         self.assertEqual(self.run_cli("render", "--out", str(self.progress_file))[0], 0)
@@ -724,13 +725,13 @@ class TestRequirementsAndSources(PMTrackTestBase):
         self.assertTrue(anc_fin["locked"])
         self.assertFalse(anc_fin["provisional"])
         self.assertEqual(anc_fin["core_goal"], "Final locked goal.")
-        self.assertEqual(anc_fin["baseline_must"], {"REQ-1": "Core output"})
+        self.assertEqual(anc_fin["baseline_must"], ["REQ-1"])
         self.assertEqual(st_fin["replan_log"][-1]["action"], "finalize-request-anchor")
 
         # Mirror catches baseline_must tampering
         fin_raw = self.state_file.read_text(encoding="utf-8")
         bad_bm = json.loads(fin_raw)
-        bad_bm["request_anchor"]["baseline_must"] = {}
+        bad_bm["request_anchor"]["baseline_must"] = []
         self.state_file.write_text(json.dumps(bad_bm, indent=2), encoding="utf-8")
         rc_bm, _, err_bm = self.run_cli("validate")
         self.assertEqual(rc_bm, 1)
@@ -777,7 +778,7 @@ class TestRequirementsAndSources(PMTrackTestBase):
         )
         self.assertEqual(self.run_cli("lock-request", "--goal", "Deliver A and B.")[0], 0)
         anchor = self.load_state()["request_anchor"]
-        self.assertEqual(anchor["baseline_must"], {"REQ-1": "Feature A", "REQ-2": "Feature B"})
+        self.assertEqual(anchor["baseline_must"], ["REQ-1", "REQ-2"])
         self.assertNotIn("cumulative_rework_load", anchor)
         self.assertNotIn("peak_done_load", anchor)
 
@@ -831,7 +832,7 @@ class TestRequirementsAndSources(PMTrackTestBase):
                 {"id": "T-01", "milestone": "M0", "title": "Core", "owner_worker": "impl-1", "files": ["src/a.py"], "reqs": ["REQ-1"], "sources": ["SRC-1"]},
                 {"id": "T-02", "milestone": "M0", "title": "Tests", "owner_worker": "impl-1", "files": ["tests/test_a.py"], "deps": ["T-01"], "reqs": ["REQ-1"]},
             ],
-            "metrics": [{"name": "latency_ms", "op": "max", "target": 50, "unit": "ms"}],
+            "metrics": [{"name": "latency_ms", "max": 50, "unit": "ms"}],
             "issues": [
                 {"id": "R-1", "kind": "risk", "blocking": False, "title": "Cold start", "owner": "lead-1", "milestone": "M0"},
                 {"id": "R-2", "kind": "issue", "blocking": True, "title": "Need sample approval", "owner": "lead-1", "milestone": "M0"},
@@ -1001,7 +1002,7 @@ class TestRequirementsAndSources(PMTrackTestBase):
         self.assertEqual(anc1["goal_history"][0]["previous_goal"], "Build CSV parser.")
         self.assertEqual(anc1["goal_history"][0]["new_goal"], "Build CSV and JSON parser.")
         self.assertEqual(anc1["goal_history"][0]["reason"], "User expanded scope to JSON")
-        self.assertEqual(anc1["baseline_must"], {"REQ-1": "Base CSV parser"})
+        self.assertEqual(anc1["baseline_must"], ["REQ-1"])
         self.assertEqual(st1["replan_log"][-1]["action"], "amend-core-goal")
         self.assertEqual(self.run_cli("validate")[0], 0)
 
@@ -1027,7 +1028,7 @@ class TestRequirementsAndSources(PMTrackTestBase):
         self.assertEqual(len(anc2["goal_history"]), 2)
         self.assertEqual(
             anc2["baseline_must"],
-            {"REQ-1": "Base CSV parser", "REQ-2": "JSON parser"},
+            ["REQ-1", "REQ-2"],
         )
         self.assertEqual(self.run_cli("validate")[0], 0)
 
@@ -1051,6 +1052,136 @@ class TestRequirementsAndSources(PMTrackTestBase):
         self.assertEqual(decision, "deny")
         self.assertIsNotNone(reason)
         self.assertIn("lock-request", reason or "")
+
+    def test_baseline_must_sorted_list_parity_and_dict_schema_rejection(self) -> None:
+        # 1. Permanent lock-request stores sorted list[str] in schedule.json and mirror
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli("add-req", "--id", "REQ-Z", "--kind", "must", "--title", "Zeta requirement")
+        self.run_cli("add-req", "--id", "REQ-A", "--kind", "must", "--title", "Alpha requirement")
+        self.run_cli("add-req", "--id", "REQ-OPT", "--kind", "optional", "--title", "Optional feature")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Impl",
+            "--owner-worker", "impl-1", "--files", "src/a.py", "--reqs", "REQ-A,REQ-Z",
+        )
+        req_file = self.root / "REQUEST_LIST.md"
+        req_file.write_text("# Request\nDeliver A and Z.\n", encoding="utf-8")
+
+        rc_lock, _, err_lock = self.run_cli(
+            "lock-request", "--goal", "Deliver Alpha and Zeta.", "--request-file", str(req_file)
+        )
+        self.assertEqual(rc_lock, 0, err_lock)
+        state = self.load_state()
+        self.assertEqual(state["request_anchor"]["baseline_must"], ["REQ-A", "REQ-Z"])
+        mirror_path = pm_track.get_anchor_mirror_path(self.state_file)
+        mirror = json.loads(mirror_path.read_text(encoding="utf-8"))
+        self.assertEqual(mirror["schema_version"], 4)
+        self.assertEqual(mirror["baseline_must"], ["REQ-A", "REQ-Z"])
+        self.assertEqual(self.run_cli("check-schema")[0], 0)
+
+        # update-req computes baseline counts cleanly against sorted list[str]
+        rc_dry, out_dry, err_dry = self.run_cli(
+            "update-req", "--id", "REQ-Z", "--status", "dropped", "--reason", "trim Z", "--dry-run"
+        )
+        self.assertEqual(rc_dry, 0, err_dry)
+        imp = json.loads(out_dry)
+        self.assertEqual(imp["baseline_must_total"], 2)
+        self.assertEqual(imp["baseline_must_remaining"], 1)
+
+        # check-schema and validate reject legacy dict baseline_must
+        good_raw = self.state_file.read_text(encoding="utf-8")
+        bad_dict_state = json.loads(good_raw)
+        bad_dict_state["request_anchor"]["baseline_must"] = {"REQ-A": "Alpha", "REQ-Z": "Zeta"}
+        self.state_file.write_text(json.dumps(bad_dict_state, indent=2), encoding="utf-8")
+        rc_sch, _, err_sch = self.run_cli("check-schema")
+        self.assertEqual(rc_sch, 1)
+        self.assertIn("request_anchor.baseline_must must be a list of strings", err_sch)
+        rc_val_dict, _, err_val_dict = self.run_cli("validate")
+        self.assertEqual(rc_val_dict, 1)
+        self.assertIn("baseline_must mismatch", err_val_dict)
+        self.state_file.write_text(good_raw, encoding="utf-8")
+        self.assertEqual(self.run_cli("check-schema")[0], 0)
+
+        # 2. Provisional M0 lock -> confirm-intent promotes sorted list[str] to schedule and mirror
+        prov_sched = self.root / "prov_list_schedule.json"
+        self.state_file = prov_sched
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M0", "--title", "Sample", "--active", "--user-check")
+        self.run_cli("add-req", "--id", "REQ-2", "--kind", "must", "--title", "Second must")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "First must")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M0", "--title", "Sample",
+            "--owner-worker", "impl-1", "--files", "src/s.py", "--reqs", "REQ-1,REQ-2",
+        )
+        self.assertEqual(self.run_cli("lock-request", "--goal", "Provisional goal.")[0], 0)
+        self.assertEqual(self.load_state()["request_anchor"]["baseline_must"], [])
+        self.assertEqual(
+            self.run_cli("confirm-intent", "--milestone", "M0", "--note", "Approved")[0], 0
+        )
+        self.assertEqual(self.load_state()["request_anchor"]["baseline_must"], ["REQ-1", "REQ-2"])
+        prov_mirror = json.loads(
+            pm_track.get_anchor_mirror_path(self.state_file).read_text(encoding="utf-8")
+        )
+        self.assertEqual(prov_mirror["baseline_must"], ["REQ-1", "REQ-2"])
+        self.assertEqual(self.run_cli("check-schema")[0], 0)
+        self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_locked_goal_errors_cite_amend_goal_with_user_seq(self) -> None:
+        self.init_default(depth=1)
+        self.run_cli("add-milestone", "--id", "M0", "--title", "Sample", "--active", "--user-check")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Core feature")
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M0", "--title", "Impl",
+            "--owner-worker", "impl-1", "--files", "src/a.py", "--reqs", "REQ-1",
+        )
+        req_file = self.root / "REQ_SEQ.md"
+        req_file.write_text("# Request\nOriginal goal.\n", encoding="utf-8")
+        self.assertEqual(
+            self.run_cli(
+                "lock-request", "--goal", "Original locked goal.", "--request-file", str(req_file)
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("confirm-intent", "--milestone", "M0", "--note", "Locked")[0], 0
+        )
+
+        # Direct lock-request goal change cites --amend-goal --reason <text> --user-seq <int>
+        rc_lr, _, err_lr = self.run_cli("lock-request", "--goal", "Changed directly.")
+        self.assertEqual(rc_lr, 1)
+        self.assertIn("--amend-goal --reason <text> --user-seq <int>", err_lr)
+
+        # confirm-intent goal change after permanent lock cites --amend-goal --reason <text> --user-seq <int>
+        rc_ci, _, err_ci = self.run_cli(
+            "confirm-intent", "--milestone", "M0", "--note", "Try change", "--goal", "Sneaky change."
+        )
+        self.assertEqual(rc_ci, 1)
+        self.assertIn("--amend-goal --reason <text> --user-seq <int>", err_ci)
+
+        # Negative --user-seq is rejected
+        rc_neg, _, err_neg = self.run_cli(
+            "lock-request", "--amend-goal", "--goal", "Valid amended goal.",
+            "--reason", "User requested scope change", "--user-seq", "-3",
+            "--request-file", str(req_file),
+        )
+        self.assertEqual(rc_neg, 1)
+        self.assertIn("non-negative integer", err_neg)
+
+        # Valid --amend-goal with --user-seq records user_seq in goal_history and mirror
+        req_file.write_text("# Request\nAmended goal.\n", encoding="utf-8")
+        rc_ok, _, err_ok = self.run_cli(
+            "lock-request", "--amend-goal", "--goal", "Valid amended goal.",
+            "--reason", "User approved pivot", "--user-seq", "42",
+            "--request-file", str(req_file),
+        )
+        self.assertEqual(rc_ok, 0, err_ok)
+        hist = self.load_state()["request_anchor"]["goal_history"]
+        self.assertEqual(hist[-1]["user_seq"], 42)
+        mirror = json.loads(
+            pm_track.get_anchor_mirror_path(self.state_file).read_text(encoding="utf-8")
+        )
+        self.assertEqual(mirror["goal_history"][-1]["user_seq"], 42)
+        self.assertEqual(self.run_cli("validate")[0], 0)
 
 
 if __name__ == "__main__":

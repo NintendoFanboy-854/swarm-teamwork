@@ -13,6 +13,9 @@ import os
 from pathlib import Path
 import sys
 
+if sys.version_info < (3, 10):
+    sys.exit("Error: swarm-teamwork requires Python 3.10+.")
+
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
@@ -34,7 +37,6 @@ from pm_track_lib import (  # noqa: E402
     VALID_DIMENSION_TIERS,
     VALID_INTEGRITY_MODES,
     VALID_ISSUE_KINDS,
-    VALID_METRIC_OPS,
     VALID_MILESTONE_STATUSES,
     VALID_PROBE_KINDS,
     VALID_REQ_KINDS,
@@ -68,9 +70,11 @@ from pm_track_lib import (  # noqa: E402
     cmd_check_schema,
     cmd_close_issue,
     cmd_close_milestone,
+    cmd_close_wave,
     cmd_complete_task,
     cmd_confirm_intent,
     cmd_drop_milestone,
+    cmd_env_probe,
     cmd_gc,
     cmd_handoff,
     cmd_init,
@@ -92,6 +96,7 @@ from pm_track_lib import (  # noqa: E402
     cmd_vendor_cooldown,
     cmd_verify_hooks,
     cmd_view,
+    cmd_write_brief,
     compute_dag_ancestors,
     compute_dag_blocking,
     compute_file_sha256,
@@ -134,7 +139,10 @@ from pm_track_lib import (  # noqa: E402
     parse_csv_list,
     parse_metrics_input,
     path_matches_scope,
+    probe_environment,
     record_seq_snapshot,
+    render_brief_markdown,
+    render_handoff_markdown,
     render_progress_markdown,
     resolve_model_dimensions,
     run_code_structure_check,
@@ -147,7 +155,14 @@ from pm_track_lib import (  # noqa: E402
     utc_now,
     validate_schedule,
     write_anchor_mirror,
+    write_task_or_worker_brief,
 )
+
+
+def _handle_close_milestone(args: argparse.Namespace, state_path: Path) -> int:
+    if bool(getattr(args, "close_wave", False)):
+        return cmd_close_wave(args, state_path)
+    return cmd_close_milestone(args, state_path)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -245,6 +260,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="When used with --amend-goal, refresh baseline_must from current active must requirements.",
     )
     p_lock.add_argument("--reason", default=None, help="Reason for lock, amendment, or hash refresh.")
+    p_lock.add_argument(
+        "--user-seq",
+        type=int,
+        default=None,
+        help="Optional user message sequence number authorizing an audited --amend-goal change.",
+    )
     p_lock.set_defaults(handler=cmd_lock_request)
 
     p_areq = sub.add_parser("add-req", parents=[file_parent], help="Register a structured requirement.")
@@ -297,7 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sch = sub.add_parser(
         "check-schema",
         parents=[file_parent],
-        help="Check schedule.json, model-catalog.json, and artifact files for schema_version 3 conflicts.",
+        help="Check schedule.json, model-catalog.json, and artifact files for schema_version 4 conflicts.",
     )
     p_sch.add_argument(
         "--no-schedule",
@@ -321,6 +342,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_vh.set_defaults(handler=cmd_verify_hooks)
 
+    p_env = sub.add_parser(
+        "env-probe",
+        parents=[file_parent],
+        help="Probe Python 3.10+, VCS mode, available build/test tools, and optional PyPI reachability.",
+    )
+    p_env.add_argument("--repo-dir", default=None, help="Optional repository directory to inspect.")
+    p_env.add_argument("--ssh-host", default=None, help="Optional SSH host for remote git probe.")
+    p_env.add_argument(
+        "--write-python-path",
+        action="store_true",
+        help="Write the active Python executable path atomically to <guards_dir>/python-path.txt.",
+    )
+    p_env.add_argument(
+        "--check-pypi",
+        action="store_true",
+        help="Probe https://pypi.org/simple/ reachability and latency.",
+    )
+    p_env.add_argument("--out", default=None, help="Optional output path (.md or .json) to write probe report.")
+    p_env.set_defaults(handler=cmd_env_probe)
+
+    p_wb = sub.add_parser(
+        "write-brief",
+        parents=[file_parent],
+        help="Generate a deterministic Markdown brief file and compact board pointer for a task or worker.",
+    )
+    p_wb.add_argument("--task", default=None, help="Task ID (optional for non-task roles when --worker is set).")
+    p_wb.add_argument("--worker", default=None, help="Worker name (defaults to task owner_worker for author roles).")
+    p_wb.add_argument("--role", default=None, help="Explicit worker role override.")
+    p_wb.add_argument("--base", default=None, help="Optional git base ref (auto-resolved from HEAD in git mode).")
+    p_wb.add_argument("--notes", default=None, help="Optional task notes text or path to an existing UTF-8 notes file.")
+    p_wb.add_argument(
+        "--external-deliverable",
+        action="store_true",
+        help="Include technical-writing-guide.md for standalone external deliverables.",
+    )
+    p_wb.add_argument("--out", default=None, help="Optional output Markdown file path.")
+    p_wb.set_defaults(handler=cmd_write_brief)
+
     p_ap = sub.add_parser(
         "apply-plan",
         parents=[file_parent],
@@ -329,6 +388,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap.add_argument("--plan-json", required=True, help="JSON object string or path to a UTF-8 JSON plan file.")
     p_ap.add_argument("--render-out", default=None, help="Optional output path to render PROGRESS.md atomically.")
     p_ap.add_argument("--catalog", default=None, help="Optional path to model-catalog.json.")
+    p_ap.add_argument(
+        "--write-briefs",
+        action="store_true",
+        help="Generate deterministic Markdown briefs for newly added tasks after saving schedule.json.",
+    )
     p_ap.set_defaults(handler=cmd_apply_plan)
 
     p_ms = sub.add_parser("add-milestone", parents=[file_parent], help="Add a milestone.")
@@ -368,11 +432,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ams.add_argument("--reason", default=None, help="Reason for activation or reopen.")
     p_ams.set_defaults(handler=cmd_activate_milestone)
 
-    p_cms = sub.add_parser("close-milestone", parents=[file_parent], help="Close a milestone.")
+    p_cms = sub.add_parser("close-milestone", parents=[file_parent], help="Close a milestone (optionally running composite wave close).")
     p_cms.add_argument("--id", required=True, help="Milestone ID to close.")
     p_cms.add_argument("--force", action="store_true", help="Force close even with open blocking issues or active workers.")
     p_cms.add_argument("--seq", type=int, default=None, help="Optional board sequence number to update completion history.")
-    p_cms.set_defaults(handler=cmd_close_milestone)
+    p_cms.add_argument(
+        "--close-wave",
+        action="store_true",
+        help="Atomically validate, close milestone, run archive GC, merge model-stats, write HANDOFF.md and PROGRESS.md, and re-validate.",
+    )
+    p_cms.add_argument("--artifact-dir", default=None, help="Artifact directory for --close-wave (default: schedule parent directory).")
+    p_cms.add_argument("--catalog", default=None, help="Optional model-catalog.json path for --close-wave.")
+    p_cms.add_argument(
+        "--check-completion",
+        action="store_true",
+        help="Enforce completion validation checks during --close-wave.",
+    )
+    p_cms.add_argument("--repo-dir", default=None, help="Optional repository directory for --close-wave git checks.")
+    p_cms.add_argument("--ssh-host", default=None, help="Optional SSH host for --close-wave git checks.")
+    p_cms.set_defaults(handler=_handle_close_milestone)
 
     p_dms = sub.add_parser("drop-milestone", parents=[file_parent], help="Drop an open milestone and cancel its remaining tasks.")
     p_dms.add_argument("--id", required=True, help="Milestone ID to drop.")
@@ -412,6 +490,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-adversarial",
         action="store_true",
         help="Require a fresh passing adversarial verification run before task completion.",
+    )
+    p_task.add_argument(
+        "--require-cold-review",
+        action="store_true",
+        help="Require staged isolated-review deliverables and a fresh passing isolated-reviewer review before task completion.",
     )
     p_task.add_argument(
         "--review-lenses",
@@ -454,6 +537,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Require a fresh passing adversarial verification run before task completion.",
+    )
+    p_utask.add_argument(
+        "--require-cold-review",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable cold isolated-review completion requirement.",
     )
     p_utask.add_argument(
         "--review-lenses",
@@ -684,6 +773,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--model", required=True, help="Assigned model name.")
     p_worker.add_argument("--workspace", choices=VALID_WORKSPACES, required=True, help="Workspace mode.")
     p_worker.add_argument("--milestone", default=None, help="Optional milestone ID this worker is assigned to.")
+    p_worker.add_argument("--task", default="", help="Optional task ID or comma-separated task IDs scoped to this worker.")
     p_worker.add_argument("--force", action="store_true", help="Override active vendor cooldown check.")
     p_worker.add_argument("--conversation-id", default=None, help="Optional worker conversation ID.")
     p_worker.add_argument("--isolated-review", action="store_true", help="Register worker as an isolated review session.")
@@ -774,13 +864,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_met = sub.add_parser(
         "set-metric",
         parents=[file_parent],
-        help="Register or clear a quantitative metric baseline in schedule.json.",
+        help="Register or clear a canonical min/max metric baseline in schedule.json.",
     )
     p_met.add_argument("--name", required=True, help="Metric name.")
-    p_met.add_argument("--op", choices=VALID_METRIC_OPS, required=False, default=None, help="Comparison operator (min or max).")
-    p_met.add_argument("--target", type=float, required=False, default=None, help="Numeric baseline target value.")
-    p_met.add_argument("--min-target", type=float, default=None, help="Lower bound for a range or minimum metric baseline.")
-    p_met.add_argument("--max-target", type=float, default=None, help="Upper bound for a range or maximum metric baseline.")
+    p_met.add_argument("--min", type=float, default=None, help="Optional lower bound for the metric baseline.")
+    p_met.add_argument("--max", type=float, default=None, help="Optional upper bound for the metric baseline.")
     p_met.add_argument("--unit", default="", help="Optional display unit label.")
     p_met.add_argument("--clear", action="store_true", help="Remove this metric baseline.")
     p_met.set_defaults(handler=cmd_set_metric)

@@ -735,40 +735,35 @@ def render_progress_markdown(
         lines.append("")
         lines.append("### Metric Baselines")
         lines.append("")
-        lines.append("| Metric | Rule | Target | Unit | Latest Measured | Status |")
-        lines.append("| :--- | :---: | :---: | :--- | :---: | :---: |")
+        lines.append("| Metric | Bounds | Unit | Latest Measured | Status |")
+        lines.append("| :--- | :---: | :--- | :---: | :---: |")
         for m_name in sorted(metrics_baselines):
             base = metrics_baselines[m_name]
             if not isinstance(base, dict):
                 continue
             unit = str(base.get("unit") or "-")
             meas = latest_measured.get(m_name)
-            if base.get("min_target") is not None and base.get("max_target") is not None:
-                min_t = float(base["min_target"])
-                max_t = float(base["max_target"])
-                rule_str = "range"
-                target_str = f"[{min_t:g}, {max_t:g}]"
-                if meas is None:
-                    meas_str, st_str = "-", "unmeasured"
-                else:
-                    val = meas[1]
-                    passed = (val >= min_t - EPSILON) and (val <= max_t + EPSILON)
-                    meas_str = f"{val:g}"
-                    st_str = "`PASS`" if passed else "`FAIL`"
+            min_v = float(base["min"]) if base.get("min") is not None else None
+            max_v = float(base["max"]) if base.get("max") is not None else None
+            if min_v is not None and max_v is not None:
+                bounds_str = f"[{min_v:g}, {max_v:g}]"
+            elif min_v is not None:
+                bounds_str = f">= {min_v:g}"
+            elif max_v is not None:
+                bounds_str = f"<= {max_v:g}"
             else:
-                op = str(base.get("op") or "min")
-                target = float(base.get("target", 0.0))
-                rule_str = ">=" if op == "min" else "<="
-                target_str = f"{target:g}"
-                if meas is None:
-                    meas_str, st_str = "-", "unmeasured"
-                else:
-                    val = meas[1]
-                    passed = (val >= target - EPSILON) if op == "min" else (val <= target + EPSILON)
-                    meas_str = f"{val:g}"
-                    st_str = "`PASS`" if passed else "`FAIL`"
+                bounds_str = "-"
+            if meas is None:
+                meas_str, st_str = "-", "unmeasured"
+            else:
+                val = meas[1]
+                passed = (min_v is None or val >= min_v - EPSILON) and (
+                    max_v is None or val <= max_v + EPSILON
+                )
+                meas_str = f"{val:g}"
+                st_str = "`PASS`" if passed else "`FAIL`"
             lines.append(
-                f"| {format_md_code(m_name)} | `{rule_str}` | `{target_str}` | {escape_md_cell(unit)} | {meas_str} | {st_str} |"
+                f"| {format_md_code(m_name)} | `{bounds_str}` | {escape_md_cell(unit)} | {meas_str} | {st_str} |"
             )
     lines.append("")
 

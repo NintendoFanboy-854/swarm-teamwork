@@ -139,6 +139,7 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
     allow_read = parse_csv_list(getattr(args, "allow_read", ""), normalize_paths=False)
     allow_write = parse_csv_list(getattr(args, "allow_write", ""), normalize_paths=False)
     raw_deny_read = parse_csv_list(getattr(args, "deny_read", ""), normalize_paths=False)
+    assigned_tasks = parse_csv_list(getattr(args, "task", ""), normalize_paths=False)
     raw_art_dir = getattr(args, "artifact_dir", None)
     artifact_dir_str: str | None = None
     if raw_art_dir and str(raw_art_dir).strip():
@@ -179,6 +180,18 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
 
         if args.milestone and args.milestone not in data.get("milestones", {}):
             return _err(f"Milestone '{args.milestone}' does not exist.")
+
+        if assigned_tasks:
+            tasks_map = data.get("tasks", {})
+            missing_tasks = [
+                tid
+                for tid in assigned_tasks
+                if not isinstance(tasks_map, dict) or tid not in tasks_map
+            ]
+            if missing_tasks:
+                return _err(
+                    f"Assigned task(s) not found in schedule: {', '.join(missing_tasks)}."
+                )
 
         if not getattr(args, "force", False):
             cd_hit = _check_active_vendor_cooldown(data, args.model, catalog_models=catalog_models)
@@ -370,6 +383,7 @@ def cmd_add_worker(args: argparse.Namespace, state_path: Path) -> int:
             "role": args.role, "model": args.model, "workspace": args.workspace,
             "milestone": args.milestone, "status": "active",
             "spawn_seq": int(data.get("last_milestone_seq", 0)),
+            "assigned_tasks": assigned_tasks,
             "model_history": [],
             "added_at": now, "killed_at": None,
         }
@@ -486,6 +500,7 @@ def cmd_switch_model(args: argparse.Namespace, state_path: Path) -> int:
         worker["model"] = new_model
         append_replan_log(data, "switch-model", args.name, f"{old_model} -> {new_model}", reason)
         save_schedule(state_path, data)
+        sync_runtime_guards(state_path, data)
     print(f"Switched worker '{args.name}' model: '{old_model}' -> '{new_model}'.")
     return 0
 
@@ -889,7 +904,6 @@ def cmd_prepare_isolated_review(args: argparse.Namespace, state_path: Path) -> i
 
         allowed_read_paths = [
             isolated_dir.resolve().as_posix(),
-            (artifact_dir / "briefs" / f"{safe_tid}.md").resolve().as_posix(),
             (artifact_dir / "briefs" / f"{safe_tid}-isolated-reviewer.md").resolve().as_posix(),
         ]
         if worker_name:

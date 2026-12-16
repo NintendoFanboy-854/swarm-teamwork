@@ -77,16 +77,16 @@ def has_unconfirmed_user_check(data: dict[str, Any]) -> bool:
     )
 
 
-def snapshot_active_must_baseline(data: dict[str, Any]) -> dict[str, str]:
-    """Return sorted mapping of active 'must' requirement IDs to their titles."""
+def snapshot_active_must_baseline(data: dict[str, Any]) -> list[str]:
+    """Return sorted list of active 'must' requirement IDs."""
     reqs = data.get("requirements", {})
     if not isinstance(reqs, dict):
-        return {}
-    return {
-        rid: str(r.get("title", ""))
-        for rid, r in sorted(reqs.items())
+        return []
+    return sorted(
+        rid
+        for rid, r in reqs.items()
         if isinstance(r, dict) and r.get("status") == "active" and r.get("kind") == "must"
-    }
+    )
 
 
 def default_request_anchor() -> dict[str, Any]:
@@ -97,7 +97,7 @@ def default_request_anchor() -> dict[str, Any]:
         "core_goal": "",
         "request_file": None,
         "request_sha256": None,
-        "baseline_must": {},
+        "baseline_must": [],
         "goal_history": [],
         "locked_at": None,
         "updated_at": None,
@@ -108,7 +108,11 @@ def write_anchor_mirror(state_path: Path, anchor: dict[str, Any]) -> Path:
     """Atomically write the locked request anchor mirror under <guards_dir>/anchors/."""
     mirror_path = get_anchor_mirror_path(state_path)
     raw_bm = anchor.get("baseline_must")
-    baseline_must = dict(raw_bm) if isinstance(raw_bm, dict) else {}
+    baseline_must = (
+        sorted(str(x).strip() for x in raw_bm if isinstance(x, str) and str(x).strip())
+        if isinstance(raw_bm, list)
+        else []
+    )
     raw_gh = anchor.get("goal_history")
     goal_history = list(raw_gh) if isinstance(raw_gh, list) else []
     payload = {
@@ -218,6 +222,12 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
     refresh_baseline = bool(getattr(args, "refresh_baseline", False))
     reason = str(getattr(args, "reason", None) or "").strip()
     raw_req_file = getattr(args, "request_file", None)
+    raw_user_seq = getattr(args, "user_seq", None)
+    user_seq: int | None = None
+    if raw_user_seq is not None:
+        if isinstance(raw_user_seq, bool) or int(raw_user_seq) < 0:
+            return _err("--user-seq must be a non-negative integer.")
+        user_seq = int(raw_user_seq)
 
     with file_lock(state_path):
         data = load_schedule(state_path)
@@ -234,7 +244,7 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
                 req_file_posix = req_path.resolve().as_posix()
                 req_sha = compute_file_sha256(req_path)
             provisional = has_unconfirmed_user_check(data)
-            baseline_must = {} if provisional else snapshot_active_must_baseline(data)
+            baseline_must = [] if provisional else snapshot_active_must_baseline(data)
             data["request_anchor"] = {
                 "locked": True,
                 "provisional": provisional,
@@ -255,6 +265,7 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             )
             save_schedule(state_path, data)
             write_anchor_mirror(state_path, data["request_anchor"])
+            sync_runtime_guards(state_path, data)
             suffix = " (provisional pending user-check)" if provisional else ""
             print(f"Locked request anchor{suffix}: '{goal}'.")
             return 0
@@ -292,6 +303,7 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             append_replan_log(data, "revise-provisional-goal", "request_anchor", detail, reason)
             save_schedule(state_path, data)
             write_anchor_mirror(state_path, anchor)
+            sync_runtime_guards(state_path, data)
             state_label = "finalized" if finalized else "updated provisional"
             print(f"Request anchor {state_label}: '{goal}'.")
             return 0
@@ -320,14 +332,15 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             if not isinstance(hist, list):
                 hist = []
                 anchor["goal_history"] = hist
-            hist.append(
-                {
-                    "previous_goal": existing_goal,
-                    "new_goal": goal,
-                    "reason": reason,
-                    "timestamp": now,
-                }
-            )
+            hist_entry: dict[str, Any] = {
+                "previous_goal": existing_goal,
+                "new_goal": goal,
+                "reason": reason,
+                "timestamp": now,
+            }
+            if user_seq is not None:
+                hist_entry["user_seq"] = user_seq
+            hist.append(hist_entry)
             anchor["core_goal"] = goal
             anchor["request_file"] = req_path.resolve().as_posix()
             anchor["request_sha256"] = req_sha
@@ -343,13 +356,15 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
             )
             save_schedule(state_path, data)
             write_anchor_mirror(state_path, anchor)
+            sync_runtime_guards(state_path, data)
             print(f"Amended locked core goal: '{goal}'.")
             return 0
 
         if goal != existing_goal:
             return _err(
-                "Core one-sentence goal is locked and cannot be changed in this project. "
-                "Close this project and start a new project directory if the core goal itself changed."
+                "Core one-sentence goal is locked and cannot be changed directly. "
+                "Re-run with --amend-goal --reason <text> --user-seq <int> "
+                "(and updated --request-file <path>) to record an audited goal amendment."
             )
         if not refresh_hash or not reason:
             return _err(
@@ -380,6 +395,7 @@ def cmd_lock_request(args: argparse.Namespace, state_path: Path) -> int:
         )
         save_schedule(state_path, data)
         write_anchor_mirror(state_path, anchor)
+        sync_runtime_guards(state_path, data)
 
     print(f"Refreshed request file SHA-256 ({req_sha[:12]}).")
     return 0
@@ -519,8 +535,9 @@ def compute_req_impact(
     baseline_must_total = 0
     baseline_must_remaining = 0
     if bool(anchor.get("locked", False)) and not bool(anchor.get("provisional", False)):
+        raw_bm = anchor.get("baseline_must")
         baseline_must = (
-            anchor.get("baseline_must") if isinstance(anchor.get("baseline_must"), dict) else {}
+            [str(x) for x in raw_bm if isinstance(x, str)] if isinstance(raw_bm, list) else []
         )
         baseline_must_total = len(baseline_must)
         for bid in baseline_must:
@@ -756,8 +773,9 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
             existing_goal = str(anchor.get("core_goal") or "").strip()
             if is_locked and not is_prov and new_goal != existing_goal:
                 return _err(
-                    "Core one-sentence goal is already permanently locked and cannot be changed in this project. "
-                    "Close this project and start a new project directory if the core goal itself changed."
+                    "Core one-sentence goal is permanently locked and cannot be changed via confirm-intent. "
+                    "Use 'lock-request --goal <new-goal> --amend-goal --reason <text> --user-seq <int>' "
+                    "to record an audited goal amendment."
                 )
             if not is_locked or is_prov:
                 anchor["core_goal"] = new_goal
@@ -789,6 +807,7 @@ def cmd_confirm_intent(args: argparse.Namespace, state_path: Path) -> int:
         save_schedule(state_path, data)
         if is_locked and (promoted or bool(new_goal) or (raw_req_file and str(raw_req_file).strip())):
             write_anchor_mirror(state_path, anchor)
+        sync_runtime_guards(state_path, data)
 
     suffix = " (request anchor finalized)" if promoted else ""
     print(f"Confirmed user intent for milestone '{mid}'{suffix}.")

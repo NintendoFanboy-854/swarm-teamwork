@@ -1,4 +1,4 @@
-"""Deterministic schema_version 3 conflict detector for schedules, catalogs, and artifacts."""
+"""Deterministic schema_version 4 conflict detector for schedules, catalogs, and artifacts."""
 
 from __future__ import annotations
 
@@ -25,12 +25,15 @@ from .storage import (
     utc_now,
 )
 
-REQUIRED_SCHEDULE_V3_KEYS = (
+REQUIRED_SCHEDULE_V4_KEYS = (
     "schema_version",
     "project",
     "depth",
     "wip_limits",
     "integrity_mode",
+    "vcs",
+    "frozen_paths",
+    "denied_paths",
     "last_milestone_seq",
     "milestones",
     "tasks",
@@ -43,7 +46,17 @@ REQUIRED_SCHEDULE_V3_KEYS = (
     "request_anchor",
     "requirements",
     "sources",
+    "blocked_domains",
+    "archived_workers",
+    "archived_reviewers",
 )
+
+_OBSOLETE_METRIC_KEYS: dict[str, str] = {
+    "op": "use 'min' and 'max'",
+    "target": "use 'min' and 'max'",
+    "min_target": "use 'min'",
+    "max_target": "use 'max'",
+}
 
 _OBSOLETE_SCHEDULE_TOP_KEYS: dict[str, str] = {
     "profile": "remove obsolete process profile field",
@@ -122,8 +135,12 @@ def _is_exact_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
 def check_schedule_schema(path: Path) -> list[str]:
-    """Inspect a schedule JSON file on disk and return schema_version 3 conflicts."""
+    """Inspect a schedule JSON file on disk and return schema_version 4 conflicts."""
     label = path.as_posix()
     if not path.exists() or not path.is_file():
         return [f"{label}: schedule file not found."]
@@ -143,7 +160,7 @@ def check_schedule_schema(path: Path) -> list[str]:
             f"{label}: schema_version is {ver!r}, expected {SCHEMA_VERSION}."
         )
 
-    for req_key in REQUIRED_SCHEDULE_V3_KEYS:
+    for req_key in REQUIRED_SCHEDULE_V4_KEYS:
         if req_key not in data:
             conflicts.append(f"{label}: missing required top-level key '{req_key}'.")
 
@@ -173,13 +190,85 @@ def check_schedule_schema(path: Path) -> list[str]:
                     f"{label}: code_rules.{old_key}: obsolete key ({hint})."
                 )
 
-    anchor = data.get("request_anchor")
-    if isinstance(anchor, dict):
-        for old_key, hint in _OBSOLETE_ANCHOR_KEYS.items():
-            if old_key in anchor:
+    if "request_anchor" in data:
+        anchor = data.get("request_anchor")
+        if not isinstance(anchor, dict):
+            conflicts.append(f"{label}: 'request_anchor' must be an object.")
+        else:
+            for old_key, hint in _OBSOLETE_ANCHOR_KEYS.items():
+                if old_key in anchor:
+                    conflicts.append(
+                        f"{label}: request_anchor.{old_key}: obsolete key ({hint})."
+                    )
+            for bkey in ("locked", "provisional"):
+                if bkey not in anchor or not isinstance(anchor.get(bkey), bool):
+                    conflicts.append(
+                        f"{label}: request_anchor.{bkey} must be a boolean."
+                    )
+            if "core_goal" not in anchor or not isinstance(anchor.get("core_goal"), str):
+                conflicts.append(f"{label}: request_anchor.core_goal must be a string.")
+            bm = anchor.get("baseline_must")
+            if (
+                "baseline_must" not in anchor
+                or not isinstance(bm, list)
+                or any(not isinstance(item, str) for item in bm)
+            ):
                 conflicts.append(
-                    f"{label}: request_anchor.{old_key}: obsolete key ({hint})."
+                    f"{label}: request_anchor.baseline_must must be a list of strings (dicts are rejected in schema_version {SCHEMA_VERSION})."
                 )
+            gh = anchor.get("goal_history")
+            if (
+                "goal_history" not in anchor
+                or not isinstance(gh, list)
+                or any(not isinstance(item, dict) for item in gh)
+            ):
+                conflicts.append(
+                    f"{label}: request_anchor.goal_history must be a list of objects."
+                )
+
+    if "metrics" in data:
+        metrics = data.get("metrics")
+        if not isinstance(metrics, dict):
+            conflicts.append(f"{label}: 'metrics' must be an object.")
+        else:
+            for mkey in sorted(metrics):
+                mentry = metrics[mkey]
+                if not isinstance(mentry, dict):
+                    conflicts.append(f"{label}: metrics.{mkey} must be an object.")
+                    continue
+                for old_key, hint in _OBSOLETE_METRIC_KEYS.items():
+                    if old_key in mentry:
+                        conflicts.append(
+                            f"{label}: metrics.{mkey}.{old_key}: obsolete key ({hint})."
+                        )
+                for skey in ("name", "unit", "updated_at"):
+                    if skey not in mentry or not isinstance(mentry.get(skey), str):
+                        conflicts.append(
+                            f"{label}: metrics.{mkey}.{skey} must be a string."
+                        )
+                has_min = "min" in mentry
+                has_max = "max" in mentry
+                min_v = mentry.get("min")
+                max_v = mentry.get("max")
+                min_ok = has_min and (min_v is None or _is_number(min_v))
+                max_ok = has_max and (max_v is None or _is_number(max_v))
+                if not min_ok:
+                    conflicts.append(
+                        f"{label}: metrics.{mkey}.min must be a number or null."
+                    )
+                if not max_ok:
+                    conflicts.append(
+                        f"{label}: metrics.{mkey}.max must be a number or null."
+                    )
+                if min_ok and max_ok:
+                    if min_v is None and max_v is None:
+                        conflicts.append(
+                            f"{label}: metrics.{mkey} must specify at least one non-null 'min' or 'max' bound."
+                        )
+                    elif min_v is not None and max_v is not None and float(min_v) > float(max_v):
+                        conflicts.append(
+                            f"{label}: metrics.{mkey}.min ({min_v}) must be <= max ({max_v})."
+                        )
 
     tasks = data.get("tasks")
     if isinstance(tasks, dict):
@@ -277,7 +366,7 @@ def check_schedule_schema(path: Path) -> list[str]:
 
 
 def check_catalog_schema(path: Path) -> list[str]:
-    """Inspect a model-catalog.json file on disk and return schema_version 3 conflicts."""
+    """Inspect a model-catalog.json file on disk and return schema_version 4 conflicts."""
     label = path.as_posix()
     if not path.exists() or not path.is_file():
         return [f"{label}: catalog file not found."]
@@ -408,7 +497,7 @@ def check_artifact_dir_schema(artifact_dir: Path) -> list[str]:
         for marker, hint in _OLD_PROGRESS_MARKERS:
             if marker in progress_text:
                 conflicts.append(
-                    f"{progress_path.as_posix()}: obsolete v1 heading or label {marker!r} ({hint})."
+                    f"{progress_path.as_posix()}: obsolete legacy heading or label {marker!r} ({hint})."
                 )
 
     return conflicts
@@ -416,15 +505,20 @@ def check_artifact_dir_schema(artifact_dir: Path) -> list[str]:
 
 def _target_schema_summary() -> str:
     return (
-        "Target schema_version 3 structure:\n"
-        "  - schedule.json: schema_version=3, project, depth, wip_limits={author, review}, "
-        "integrity_mode, last_milestone_seq, milestones, tasks, workers, issues, metrics, "
-        "completion_history, replan_log, vendor_cooldowns, request_anchor, requirements, sources "
-        "(optional: blocked_domains, ssh_host, repo_dir, code_rules, vendor_quotas, isolated_sessions).\n"
+        "Target schema_version 4 structure:\n"
+        "  - schedule.json: schema_version=4, project, depth, wip_limits={author, review}, "
+        "integrity_mode, vcs, frozen_paths, denied_paths, last_milestone_seq, milestones, tasks, "
+        "workers, issues, metrics, completion_history, replan_log, vendor_cooldowns, request_anchor, "
+        "requirements, sources, blocked_domains, archived_workers, archived_reviewers "
+        "(optional: ssh_host, repo_dir, code_rules, vendor_quotas, isolated_sessions).\n"
+        "  - request_anchor: locked (bool), provisional (bool), core_goal (str), "
+        "baseline_must (list[str]), goal_history (list[dict]).\n"
+        "  - metric entries: name (str), min (float|int|null), max (float|int|null), "
+        "unit (str), updated_at (str); at least one of min or max non-null with min <= max.\n"
         "  - task entries: id, milestone, title, owner_worker, files, deps, kind "
         "(feature|bugfix|refactor|spike|test|benchmark), competitive_group, "
         "status (todo|in_progress|in_review|done|blocked|replaced|cancelled), "
-        "needs_arch_challenge, challenge_reviews, require_adversarial, "
+        "needs_arch_challenge, challenge_reviews, require_adversarial, require_cold_review, "
         "commit, verifications (with after_review_count, owner_model, code_check_passed, adversarial, probe_kind), "
         "reviews (with reviewer, result, review_file, round, timestamp, reviewer_model, author_model), "
         "rejection_rounds, created_at, updated_at.\n"
@@ -432,14 +526,14 @@ def _target_schema_summary() -> str:
         "title, owner, milestone, scope, sources, status, resolution, created_at, closed_at.\n"
         "  - requirement entries: id, kind (must|optional|wont), title, status (active|dropped), sources.\n"
         "  - milestone entries: id, title, active, status (planned|active|closed|dropped).\n"
-        "  - model-catalog.json: schema_version=3, models.<id>.supports_vision (bool|null), "
+        "  - model-catalog.json: schema_version=4, models.<id>.supports_vision (bool|null), "
         "models.<id>.dimensions={planning_and_precision, agentic_coding, critique_discipline}.\n"
-        "Rewrite any conflicting file cleanly in schema_version 3 format, then re-run 'pm_track.py check-schema'."
+        "Rewrite any conflicting file cleanly in schema_version 4 format, then re-run 'pm_track.py check-schema'."
     )
 
 
 def cmd_check_schema(args: argparse.Namespace, state_path: Path) -> int:
-    """Inspect schedule.json, model-catalog.json, and artifact files for schema_version 3 conflicts."""
+    """Inspect schedule.json, model-catalog.json, and artifact files for schema_version 4 conflicts."""
     conflicts: list[str] = []
     no_schedule = bool(getattr(args, "no_schedule", False))
     cat_arg = getattr(args, "catalog", None)
@@ -463,7 +557,7 @@ def cmd_check_schema(args: argparse.Namespace, state_path: Path) -> int:
             conflicts.extend(check_artifact_dir_schema(art_path))
 
     if not conflicts:
-        print("OK: schema_version 3 check passed.")
+        print(f"OK: schema_version {SCHEMA_VERSION} check passed.")
         return 0
 
     print(
@@ -493,6 +587,7 @@ def _run_hook_probe(
     env: dict[str, str],
     event: dict[str, Any],
     expected: str,
+    required_reason_substr: str | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated hooks.json subprocess probe and return a structured result."""
     try:
@@ -526,7 +621,14 @@ def _run_hook_probe(
             reason = parsed.get("reason")
     except json.JSONDecodeError as exc:
         parse_err = f"invalid stdout JSON: {exc}"
-    ok = proc.returncode == 0 and actual == expected and not parse_err
+    reason_ok = True
+    if required_reason_substr is not None:
+        reason_ok = (
+            isinstance(reason, str)
+            and bool(reason.strip())
+            and (required_reason_substr in reason)
+        )
+    ok = proc.returncode == 0 and actual == expected and not parse_err and reason_ok
     result: dict[str, Any] = {
         "name": name,
         "expected": expected,
@@ -537,12 +639,60 @@ def _run_hook_probe(
     }
     if parse_err:
         result["error"] = parse_err
+    elif not reason_ok:
+        result["error"] = f"reason missing expected substring {required_reason_substr!r}"
     if proc.stderr.strip():
         result["stderr"] = proc.stderr.strip()
     return result
 
 
 _VERIFY_HOOKS_CACHE_TTL_SEC = 86400.0
+
+
+def _pop_env_ci(env: dict[str, str], key: str) -> None:
+    if sys.platform == "win32":
+        target = key.lower()
+        for k in [k for k in env if k.lower() == target]:
+            env.pop(k, None)
+    else:
+        env.pop(key, None)
+
+
+def _set_env_ci(env: dict[str, str], key: str, value: str) -> None:
+    _pop_env_ci(env, key)
+    env[key] = value
+
+
+def _inspect_python_path_cache(guards_dir: Path) -> dict[str, Any] | None:
+    """Return resolved target and mtime metadata for python-path.txt if present."""
+    py_path_file = guards_dir / "python-path.txt"
+    if not py_path_file.is_file():
+        return None
+    try:
+        pf_stat = py_path_file.stat()
+        first_line = ""
+        for line in py_path_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            cleaned = line.strip()
+            if cleaned:
+                first_line = cleaned
+                break
+    except OSError:
+        return {"file": py_path_file.as_posix(), "readable": False}
+    target_info: dict[str, Any] = {"raw": first_line}
+    if first_line:
+        try:
+            resolved_target = Path(first_line).resolve()
+            t_stat = resolved_target.stat()
+            target_info["resolved"] = resolved_target.as_posix()
+            target_info["mtime_ns"] = t_stat.st_mtime_ns
+            target_info["size"] = t_stat.st_size
+        except OSError:
+            target_info["exists"] = False
+    return {
+        "file": py_path_file.as_posix(),
+        "mtime_ns": pf_stat.st_mtime_ns,
+        "target": target_info,
+    }
 
 
 def _compute_verify_hooks_fingerprint(hooks_file: Path) -> str:
@@ -564,12 +714,18 @@ def _compute_verify_hooks_fingerprint(hooks_file: Path) -> str:
             }
         except OSError:
             py_bins[cand] = {"resolved": located}
-    guard_file = root / "skills" / "swarm-teamwork" / "scripts" / "swarm_guard.py"
-    storage_file = root / "skills" / "swarm-teamwork" / "scripts" / "pm_track_lib" / "storage.py"
+    scripts_dir = root / "skills" / "swarm-teamwork" / "scripts"
+    guard_file = scripts_dir / "swarm_guard.py"
+    run_cmd_file = scripts_dir / "run_guard.cmd"
+    run_sh_file = scripts_dir / "run_guard.sh"
+    storage_file = scripts_dir / "pm_track_lib" / "storage.py"
     payload = {
         "hooks_sha256": compute_file_sha256(hooks_file) if hooks_file.is_file() else None,
         "swarm_guard_sha256": compute_file_sha256(guard_file) if guard_file.is_file() else None,
+        "run_guard_cmd_sha256": compute_file_sha256(run_cmd_file) if run_cmd_file.is_file() else None,
+        "run_guard_sh_sha256": compute_file_sha256(run_sh_file) if run_sh_file.is_file() else None,
         "storage_sha256": compute_file_sha256(storage_file) if storage_file.is_file() else None,
+        "python_path_cache": _inspect_python_path_cache(get_guards_path().parent),
         "platform": sys.platform,
         "path": os.environ.get("PATH", ""),
         "conda_prefix": os.environ.get("CONDA_PREFIX", ""),
@@ -580,7 +736,7 @@ def _compute_verify_hooks_fingerprint(hooks_file: Path) -> str:
 
 
 def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
-    """Verify hooks.json matcher and PreToolUse command against four isolated probe payloads."""
+    """Verify hooks.json matcher and PreToolUse command against five isolated probe payloads."""
     del state_path
     use_cache = bool(getattr(args, "use_cache", False))
     raw_plugin_dir = getattr(args, "plugin_dir", None)
@@ -698,9 +854,8 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
         tmp = Path(tmp_dir).resolve()
         guards_path = tmp / "runtime-guards.json"
         env = dict(os.environ)
-        env.pop("SWARM_TEAMWORK_GUARDS_FILE", None)
-        env["SWARM_TEAMWORK_GUARDS_PATH"] = str(guards_path)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        _set_env_ci(env, "SWARM_TEAMWORK_GUARDS_PATH", str(guards_path))
+        _set_env_ci(env, "PYTHONDONTWRITEBYTECODE", "1")
 
         idle_dir = tmp / "idle"
         idle_dir.mkdir(parents=True, exist_ok=True)
@@ -728,7 +883,15 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
             "schema_version": SCHEMA_VERSION,
             "schedules": {
                 sched_path.as_posix(): {
+                    "initialized": True,
+                    "request_locked": True,
                     "updated_at": "2099-01-01T00:00:00Z",
+                    "repo_dir": repo_dir.as_posix(),
+                    "vcs": "git",
+                    "frozen_paths": [],
+                    "denied_paths": [],
+                    "task_owners": {"T1": "impl-probe"},
+                    "in_progress_owners": ["impl-probe"],
                     "vendor_cooldowns": {},
                     "paused_until": None,
                     "paused_reason": None,
@@ -739,9 +902,12 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
                             "conversation_id": "conv-impl-probe",
                             "role": "implementer",
                             "tier": 2,
+                            "parent": "coordinator",
+                            "model": "",
                             "workspace": "share",
                             "repo_dir": repo_dir.as_posix(),
                             "artifact_dir": tmp.as_posix(),
+                            "assigned_tasks": ["T1"],
                             "allowed_write_scopes": ["src/a.py"],
                             "allowed_read_paths": [],
                             "allowed_write_paths": [],
@@ -753,9 +919,12 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
                             "conversation_id": "conv-orch-m1",
                             "role": "orch-m1",
                             "tier": 1,
+                            "parent": "coordinator",
+                            "model": "",
                             "workspace": "inherit",
                             "repo_dir": repo_dir.as_posix(),
                             "artifact_dir": tmp.as_posix(),
+                            "assigned_tasks": [],
                             "allowed_write_scopes": [],
                             "allowed_read_paths": [],
                             "allowed_write_paths": [],
@@ -828,8 +997,59 @@ def cmd_verify_hooks(args: argparse.Namespace, state_path: Path) -> int:
             )
         )
 
+        missing_dir = tmp / "missing_python"
+        missing_dir.mkdir(parents=True, exist_ok=True)
+        env_miss = dict(os.environ)
+        _pop_env_ci(env_miss, "SWARM_TEAMWORK_PYTHON")
+        for env_key in (
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "ProgramFiles",
+            "ProgramData",
+            "SWARM_TEAMWORK_SYSROOT",
+        ):
+            _set_env_ci(env_miss, env_key, str(missing_dir))
+        _set_env_ci(env_miss, "SWARM_TEAMWORK_GUARDS_PATH", str(missing_dir / "runtime-guards.json"))
+        _set_env_ci(env_miss, "PYTHONDONTWRITEBYTECODE", "1")
+        if sys.platform == "win32":
+            cmd_exe = os.environ.get("COMSPEC") or shutil.which("cmd") or "cmd"
+            missing_cmd = [
+                cmd_exe,
+                "/c",
+                str(hooks_file.parent / "skills" / "swarm-teamwork" / "scripts" / "run_guard.cmd"),
+            ]
+        else:
+            sh_exe = shutil.which("sh") or "/bin/sh"
+            missing_cmd = [sh_exe, "skills/swarm-teamwork/scripts/run_guard.sh"]
+        probes.append(
+            _run_hook_probe(
+                "missing_python_fail_closed",
+                missing_cmd,
+                hooks_file.parent,
+                env_miss,
+                {
+                    "toolCall": {
+                        "name": "swarm",
+                        "args": {"action": "add", "name": "probe-w1", "brief": "Probe."},
+                    },
+                    "conversationId": "conv-missing-py",
+                    "cwd": str(missing_dir),
+                    "artifactDirectoryPath": str(missing_dir),
+                },
+                "deny",
+                required_reason_substr="Python 3.10+",
+            )
+        )
+
         err_log = tmp / "hook-errors.log"
-        errors_empty = (not err_log.exists()) or (err_log.stat().st_size == 0)
+        missing_err_log = missing_dir / "hook-errors.log"
+        errors_empty = (
+            ((not err_log.exists()) or (err_log.stat().st_size == 0))
+            and ((not missing_err_log.exists()) or (missing_err_log.stat().st_size == 0))
+        )
 
     all_passed = matcher_ok and errors_empty and all(p["passed"] for p in probes)
     if all_passed and errors_empty:

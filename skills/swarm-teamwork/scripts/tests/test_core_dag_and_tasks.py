@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -20,7 +21,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import pm_track  # noqa: E402
 import pm_track_lib  # noqa: E402
-from tests.helpers import PMTrackTestBase  # noqa: E402
+from tests.helpers import PMTrackTestBase, init_git_repo  # noqa: E402
 
 
 class TestCoreDagAndTasks(PMTrackTestBase):
@@ -33,7 +34,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         )
         self.assertEqual(code, 0, err)
         data = self.load_state()
-        self.assertEqual(data["schema_version"], 3)
+        self.assertEqual(data["schema_version"], 4)
         self.assertEqual(data["project"], "Alpha")
         self.assertNotIn("profile", data)
         self.assertEqual(data["depth"], 1)
@@ -1174,12 +1175,11 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         self.assertNotEqual(rc_v, 0)
         self.assertIn("[competitive]", err_v)
 
-    def test_public_exports_and_38_cli_subcommands(self) -> None:
-        required_v3 = {
+    def test_public_exports_and_40_cli_subcommands(self) -> None:
+        required_v4 = {
             "SCHEMA_VERSION",
             "VALID_TASK_KINDS",
             "VALID_PROBE_KINDS",
-            "VALID_METRIC_OPS",
             "VALID_REQ_KINDS",
             "VALID_REQ_STATUSES",
             "VALID_SOURCE_TIERS",
@@ -1208,6 +1208,12 @@ class TestCoreDagAndTasks(PMTrackTestBase):
             "check_schedule_schema",
             "check_catalog_schema",
             "check_artifact_dir_schema",
+            "cmd_env_probe",
+            "probe_environment",
+            "cmd_write_brief",
+            "render_brief_markdown",
+            "write_task_or_worker_brief",
+            "cmd_close_wave",
             "cmd_lock_request",
             "cmd_add_req",
             "cmd_update_req",
@@ -1225,11 +1231,11 @@ class TestCoreDagAndTasks(PMTrackTestBase):
             "cmd_view",
         }
         exported = set(pm_track_lib.__all__)
-        self.assertEqual(pm_track_lib.SCHEMA_VERSION, 3)
+        self.assertEqual(pm_track_lib.SCHEMA_VERSION, 4)
         self.assertEqual(pm_track_lib.VALID_REQ_KINDS, ("must", "optional", "wont"))
         self.assertEqual(pm_track_lib.VALID_MILESTONE_STATUSES, ("planned", "active", "closed", "dropped"))
         self.assertIn("fault", pm_track_lib.VALID_PROBE_KINDS)
-        self.assertTrue(required_v3.issubset(exported), f"Missing exports: {required_v3 - exported}")
+        self.assertTrue(required_v4.issubset(exported), f"Missing exports: {required_v4 - exported}")
         for removed_name in (
             "compute_pert",
             "compute_cpm",
@@ -1244,6 +1250,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
             "VALID_COMPLEXITIES",
             "VALID_COST_TIERS",
             "VALID_ISSUE_SEVERITIES",
+            "VALID_METRIC_OPS",
             "VALID_WAVES",
             "VALID_RECALL_TIERS",
             "RECALL_ROTATION_BUDGETS",
@@ -1264,8 +1271,9 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         ]
         self.assertEqual(len(subparsers_actions), 1)
         subcommands = set(subparsers_actions[0].choices.keys())
-        expected_38 = {
-            "init", "apply-plan", "check-schema", "verify-hooks", "lock-request", "add-req",
+        expected_40 = {
+            "init", "apply-plan", "check-schema", "verify-hooks", "env-probe", "write-brief",
+            "lock-request", "add-req",
             "update-req", "confirm-intent", "add-source", "add-milestone",
             "activate-milestone", "close-milestone", "drop-milestone",
             "add-task", "update-task", "cancel-task",
@@ -1275,22 +1283,22 @@ class TestCoreDagAndTasks(PMTrackTestBase):
             "close-issue", "set-metric", "check-code", "validate",
             "render", "handoff", "gc", "model-stats", "sync-models", "view",
         }
-        self.assertEqual(len(subcommands), 38)
-        self.assertEqual(subcommands, expected_38)
+        self.assertEqual(len(subcommands), 40)
+        self.assertEqual(subcommands, expected_40)
 
-    def test_check_schema_v3_valid_and_v1_v2_conflict_detection(self) -> None:
-        # 1. Valid schema_version 3 schedule, catalog, and clean artifact dir pass with exit 0
+    def test_check_schema_v4_valid_and_v1_v2_v3_conflict_detection(self) -> None:
+        # 1. Valid schema_version 4 schedule, catalog, and clean artifact dir pass with exit 0
         self.init_default(depth=1)
         self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
         self.run_cli(
             "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Build",
             "--owner-worker", "impl-1", "--files", "src/app.py",
         )
-        v3_catalog = self.root / "v3-catalog.json"
-        v3_catalog.write_text(
+        v4_catalog = self.root / "v4-catalog.json"
+        v4_catalog.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {
                         "model-a": {
                             "vendor": "openai",
@@ -1317,18 +1325,18 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         )
 
         rc_ok, out_ok, err_ok = self.run_cli(
-            "check-schema", "--catalog", str(v3_catalog), "--artifact-dir", str(clean_art)
+            "check-schema", "--catalog", str(v4_catalog), "--artifact-dir", str(clean_art)
         )
         self.assertEqual(rc_ok, 0, err_ok)
-        self.assertIn("schema_version 3 check passed", out_ok)
+        self.assertIn("schema_version 4 check passed", out_ok)
 
-        # 2. check-schema --catalog <v3-catalog.json> works cleanly when no schedule.json exists in cwd
+        # 2. check-schema --catalog <v4-catalog.json> works cleanly when no schedule.json exists in cwd
         empty_cwd = self.root / "no_sched_cwd"
         empty_cwd.mkdir()
         proc_cat_only = subprocess.run(
             [
                 sys.executable, "-B", str(SCRIPTS_DIR / "pm_track.py"),
-                "check-schema", "--catalog", str(v3_catalog),
+                "check-schema", "--catalog", str(v4_catalog),
             ],
             cwd=str(empty_cwd),
             capture_output=True,
@@ -1336,7 +1344,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
             check=False,
         )
         self.assertEqual(proc_cat_only.returncode, 0, proc_cat_only.stderr)
-        self.assertIn("schema_version 3 check passed", proc_cat_only.stdout)
+        self.assertIn("schema_version 4 check passed", proc_cat_only.stdout)
 
         # 3. Conflicting v1 schedule.json reports every obsolete key
         v1_sched = self.root / "v1_schedule.json"
@@ -1397,7 +1405,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
             "tasks.T-01.signoffs",
             "after_signoff_count",
             "workers.impl-1.context_tier",
-            "Target schema_version 3 structure:",
+            "Target schema_version 4 structure:",
         ):
             self.assertIn(token, proc_s1.stderr)
 
@@ -1536,6 +1544,86 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         ):
             self.assertIn(token, err_c2)
 
+        # 5b. Conflicting v3 schedule and v3 catalog are rejected cleanly under schema_version 4
+        v3_sched = self.root / "v3_schedule.json"
+        v3_sched.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "project": "V3App",
+                    "depth": 1,
+                    "wip_limits": {"author": 3, "review": 2},
+                    "integrity_mode": "development",
+                    "vcs": "git",
+                    "frozen_paths": [],
+                    "denied_paths": [],
+                    "last_milestone_seq": 0,
+                    "milestones": {},
+                    "tasks": {},
+                    "workers": {},
+                    "issues": {},
+                    "metrics": {
+                        "fps": {"name": "fps", "op": "min", "target": 60, "unit": "fps", "updated_at": "2026-01-01T00:00:00Z"}
+                    },
+                    "completion_history": [],
+                    "replan_log": [],
+                    "vendor_cooldowns": {},
+                    "request_anchor": {
+                        "locked": True,
+                        "provisional": False,
+                        "core_goal": "Legacy v3",
+                        "baseline_must": {"REQ-1": "Legacy dict"},
+                        "goal_history": [],
+                    },
+                    "requirements": {},
+                    "sources": {},
+                    "blocked_domains": [],
+                    "archived_workers": [],
+                    "archived_reviewers": [],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        v3_cat = self.root / "v3_catalog.json"
+        v3_cat.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "models": {
+                        "v3-model": {
+                            "vendor": "openai",
+                            "supports_vision": True,
+                            "dimensions": {
+                                "planning_and_precision": "strong",
+                                "agentic_coding": "strong",
+                                "critique_discipline": "standard",
+                            },
+                        }
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        proc_s3 = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPTS_DIR / "pm_track.py"),
+                "check-schema", "-f", str(v3_sched), "--catalog", str(v3_cat),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_s3.returncode, 1)
+        for token in (
+            "schema_version is 3, expected 4",
+            "request_anchor.baseline_must must be a list of strings",
+            "metrics.fps.op: obsolete key",
+            "metrics.fps.target: obsolete key",
+        ):
+            self.assertIn(token, proc_s3.stderr)
+
         # 6. Stale artifact-dir reports *-playbook.md refs and old PROGRESS.md headings
         stale_art = self.root / "stale_art"
         (stale_art / "briefs").mkdir(parents=True)
@@ -1565,7 +1653,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         obsolete_sched.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "project": "ObsEnum",
                     "depth": 1,
                     "wip_limits": {"author": 3, "review": 2},
@@ -1606,7 +1694,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         obsolete_cat.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "models": {
                         "m-cost": {
                             "vendor": "openai",
@@ -1656,7 +1744,7 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         obsolete_rules_sched.write_text(
             json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "project": "ObsRules",
                     "depth": 1,
                     "wip_limits": {"author": 3, "review": 2},
@@ -1685,9 +1773,9 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         with self.assertRaises(ValueError):
             pm_track.load_schedule(obsolete_rules_sched)
 
-    def test_strict_schema_v3_rejection_on_v1_and_v2_schedule_and_catalog(self) -> None:
-        # Reject both v1 and v2 schedule.json on load_schedule, validate, render, and add-task
-        for bad_ver in (1, 2):
+    def test_strict_schema_v4_rejection_on_v1_v2_v3_schedule_and_catalog(self) -> None:
+        # Reject v1, v2, and v3 schedule.json on load_schedule, validate, render, and add-task
+        for bad_ver in (1, 2, 3):
             self.state_file.write_text(
                 json.dumps({"schema_version": bad_ver, "project": "Legacy", "milestones": {}, "tasks": {}}),
                 encoding="utf-8",
@@ -1706,9 +1794,9 @@ class TestCoreDagAndTasks(PMTrackTestBase):
                 self.assertEqual(rc, 1, f"Expected exit 1 for v{bad_ver} {argv}")
                 self.assertIn("check-schema", err)
 
-        # Reject both v1 and v2 model-catalog.json on sync-models and model-stats --catalog
+        # Reject v1, v2, and v3 model-catalog.json on sync-models and model-stats --catalog
         self.init_default(depth=1)
-        for bad_ver in (1, 2):
+        for bad_ver in (1, 2, 3):
             bad_cat = self.root / f"v{bad_ver}_reject_catalog.json"
             bad_cat.write_text(
                 json.dumps(
@@ -1769,12 +1857,26 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         self.assertTrue(m4["confirm_before_activate"])
         self.assertFalse(m4["intent_confirmed"])
 
-        # activate-milestone is blocked until confirm-intent runs
+        # activate-milestone AND set-task-status in_progress are blocked until confirm-intent runs
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-M4", "--milestone", "M4", "--title", "Plot figures",
+                "--owner-worker", "impl-plots", "--files", "src/plots.py",
+            )[0],
+            0,
+        )
         rc_blk, _, err_blk = self.run_cli("activate-milestone", "--id", "M4")
         self.assertNotEqual(rc_blk, 0)
         self.assertIn("confirm-intent", err_blk)
 
-        # confirm-intent unlocks activate-milestone
+        rc_task_blk, _, err_task_blk = self.run_cli(
+            "set-task-status", "--id", "T-M4", "--status", "in_progress"
+        )
+        self.assertNotEqual(rc_task_blk, 0)
+        self.assertIn("confirm-intent", err_task_blk)
+        self.assertEqual(self.load_state()["tasks"]["T-M4"]["status"], "todo")
+
+        # confirm-intent unlocks both activate-milestone and set-task-status in_progress
         rc_ci, _, err_ci = self.run_cli(
             "confirm-intent", "--milestone", "M4", "--note", "approved",
         )
@@ -1786,7 +1888,228 @@ class TestCoreDagAndTasks(PMTrackTestBase):
         m4_after = self.load_state()["milestones"]["M4"]
         self.assertEqual(m4_after["status"], "active")
         self.assertTrue(m4_after["active"])
+        rc_task_go, _, err_task_go = self.run_cli(
+            "set-task-status", "--id", "T-M4", "--status", "in_progress"
+        )
+        self.assertEqual(rc_task_go, 0, err_task_go)
+        self.assertEqual(self.load_state()["tasks"]["T-M4"]["status"], "in_progress")
         self.assertEqual(self.run_cli("validate")[0], 0)
+
+    def test_env_probe_repo_python_path_and_outputs(self) -> None:
+        # 1. Non-git directory reports snapshot mode and writes JSON output cleanly
+        non_git = self.root / "plain_dir"
+        non_git.mkdir()
+        out_json = self.root / "env-summary.json"
+        rc_ng, stdout_ng, err_ng = self.run_cli(
+            "env-probe", "--repo-dir", str(non_git), "--out", str(out_json)
+        )
+        self.assertEqual(rc_ng, 0, err_ng)
+        rep_ng = json.loads(stdout_ng)
+        self.assertEqual(rep_ng["vcs_detected"], "snapshot")
+        self.assertIsNone(rep_ng["git_head"])
+        self.assertEqual(rep_ng["python_executable"], sys.executable)
+        self.assertIsInstance(rep_ng["available_tools"], dict)
+        self.assertIn("git", rep_ng["available_tools"])
+        self.assertTrue(out_json.is_file())
+        written_json = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(written_json["vcs_detected"], "snapshot")
+        self.assertEqual(written_json["python_executable"], sys.executable)
+
+        # 2. Git repo + --write-python-path into isolated SWARM_TEAMWORK_GUARDS_PATH parent + .md output
+        if shutil.which("git") is None:
+            return
+        repo_dir = self.root / "probe_repo"
+        head_sha = init_git_repo(repo_dir)
+        out_md = self.root / "env-summary.md"
+        rc_git, stdout_git, err_git = self.run_cli(
+            "env-probe", "--repo-dir", str(repo_dir), "--write-python-path", "--out", str(out_md)
+        )
+        self.assertEqual(rc_git, 0, err_git)
+        rep_git = json.loads(stdout_git)
+        self.assertEqual(rep_git["vcs_detected"], "git")
+        self.assertEqual(rep_git["git_head"], head_sha)
+
+        expected_py_file = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"]).parent / "python-path.txt"
+        self.assertTrue(expected_py_file.is_file())
+        self.assertEqual(expected_py_file.read_text(encoding="utf-8").strip(), sys.executable)
+        self.assertEqual(rep_git["python_path_file"], expected_py_file.as_posix())
+
+        self.assertTrue(out_md.is_file())
+        md_text = out_md.read_text(encoding="utf-8")
+        self.assertIn("# Environment Summary", md_text)
+        self.assertIn(head_sha, md_text)
+        self.assertIn("`git`", md_text)
+        self.assertIn("## Available Tools", md_text)
+        self.assertIn(expected_py_file.as_posix(), md_text)
+
+    def test_write_brief_roles_scrubbing_and_apply_plan_write_briefs(self) -> None:
+        repo_dir = self.root / "brief_repo"
+        head_sha = init_git_repo(repo_dir) if shutil.which("git") is not None else None
+        init_args = [
+            "init", "--project", "BriefApp", "--depth", "1",
+            "--frozen-paths", "src/frozen.py", "--denied-paths", "secrets/",
+        ]
+        if head_sha:
+            init_args.extend(["--repo-dir", str(repo_dir)])
+        self.assertEqual(self.run_cli(*init_args)[0], 0)
+        self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")
+        self.run_cli("add-source", "--id", "SRC-1", "--tier", "1", "--locator", "DOI:10.1000/spec", "--title", "Spec")
+        self.run_cli("add-req", "--id", "REQ-1", "--kind", "must", "--title", "Core output", "--sources", "SRC-1")
+        self.run_cli("add-req", "--id", "REQ-W1", "--kind", "wont", "--title", "No legacy plugin")
+        self.run_cli("set-metric", "--name", "fps", "--min", "60", "--unit", "fps")
+        self.run_cli("lock-request", "--goal", "Ship verified BriefApp.")
+
+        self.run_cli(
+            "add-worker", "--name", "impl-1", "--parent", "coordinator", "--tier", "1",
+            "--role", "implementer", "--model", "model-a", "--workspace", "share",
+        )
+        self.run_cli(
+            "add-worker", "--name", "exp-1", "--parent", "coordinator", "--tier", "1",
+            "--role", "explorer", "--model", "model-a", "--workspace", "inherit",
+        )
+        self.run_cli(
+            "add-worker", "--name", "crit-1", "--parent", "coordinator", "--tier", "1",
+            "--role", "critic", "--model", "model-b", "--workspace", "inherit",
+        )
+        self.run_cli(
+            "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Implement engine",
+            "--owner-worker", "impl-1", "--files", "src/engine.py",
+            "--reqs", "REQ-1", "--sources", "SRC-1", "--required-metrics", "fps",
+            "--review-lenses", "code", "--require-cold-review",
+        )
+
+        # 1. Implementer brief includes base-ref, files, frozen_paths, reqs, wont, sources, metrics, guide, pointer
+        rc_impl, out_impl, err_impl = self.run_cli(
+            "write-brief", "--task", "T-01", "--notes", "Keep hot loop allocation-free."
+        )
+        self.assertEqual(rc_impl, 0, err_impl)
+        impl_res = json.loads(out_impl)
+        impl_brief_path = Path(impl_res["brief_path"])
+        self.assertTrue(impl_brief_path.is_file())
+        self.assertTrue(impl_res["role_guide"].endswith("/references/implementer-guide.md"))
+        ptr = impl_res["board_pointer"]
+        self.assertLess(len(ptr), 500)
+        self.assertNotIn("\n", ptr)
+        self.assertNotIn("```", ptr)
+        self.assertNotIn("~~~", ptr)
+        self.assertNotIn("!", ptr)
+        self.assertNotIn("\u2014", ptr)
+
+        impl_md = impl_brief_path.read_text(encoding="utf-8")
+        if head_sha:
+            self.assertIn(head_sha, impl_md)
+        for token in (
+            "`src/engine.py`",
+            "`src/frozen.py`",
+            "`secrets/`",
+            "`REQ-1`",
+            "`REQ-W1`",
+            "`SRC-1`",
+            "`fps`: >= 60 fps",
+            impl_res["role_guide"],
+            "technical-writing-guide.md",
+            "Keep hot loop allocation-free.",
+            "CODEBASE_MAP.md",
+            "CONTRACTS.md",
+            "contracts/",
+        ):
+            self.assertIn(token, impl_md)
+        self.assertNotIn("REQUEST.md", impl_md)
+        self.assertNotIn("DECISIONS.md", impl_md)
+
+        # 2. isolated-reviewer brief lists staged deliverable and scrubs repository code paths
+        deliverable = self.root / "guide.md"
+        deliverable.write_text("# User Guide\nStandalone content.\n", encoding="utf-8")
+        self.assertEqual(
+            self.run_cli(
+                "prepare-isolated-review", "--task", "T-01", "--artifact-dir", str(self.root),
+                "--sources", str(deliverable), "--worker", "iso-1",
+            )[0],
+            0,
+        )
+        rc_iso, out_iso, err_iso = self.run_cli(
+            "write-brief", "--task", "T-01", "--worker", "iso-1", "--role", "isolated-reviewer"
+        )
+        self.assertEqual(rc_iso, 0, err_iso)
+        iso_res = json.loads(out_iso)
+        self.assertTrue(iso_res["role_guide"].endswith("/references/verifier-guide.md"))
+        self.assertLess(len(iso_res["board_pointer"]), 500)
+        self.assertNotIn("```", iso_res["board_pointer"])
+        iso_md = Path(iso_res["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn("## Staged Deliverables", iso_md)
+        self.assertIn("isolated/T-01", iso_md)
+        for scrubbed in (
+            "src/engine.py",
+            "src/frozen.py",
+            "secrets/",
+            "Repository Directory:",
+            "Base Ref:",
+            "REQ-1",
+            "SRC-1",
+        ):
+            self.assertNotIn(scrubbed, iso_md)
+
+        # 3. Non-task explorer and critic briefs succeed without --task; implementer without --task fails
+        rc_exp, out_exp, err_exp = self.run_cli("write-brief", "--worker", "exp-1", "--role", "explorer")
+        self.assertEqual(rc_exp, 0, err_exp)
+        exp_res = json.loads(out_exp)
+        self.assertTrue(exp_res["role_guide"].endswith("/references/setup-models-and-env.md"))
+        self.assertTrue(Path(exp_res["brief_path"]).is_file())
+        self.assertLess(len(exp_res["board_pointer"]), 500)
+        exp_md = Path(exp_res["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn("tmp/env-summary.md", exp_md)
+        self.assertIn("tmp/exp-1/", exp_md)
+
+        rc_crit, out_crit, err_crit = self.run_cli("write-brief", "--worker", "crit-1", "--role", "critic")
+        self.assertEqual(rc_crit, 0, err_crit)
+        crit_res = json.loads(out_crit)
+        self.assertTrue(crit_res["role_guide"].endswith("/references/verifier-guide.md"))
+        self.assertTrue(Path(crit_res["brief_path"]).is_file())
+        self.assertLess(len(crit_res["board_pointer"]), 500)
+
+        self.assertEqual(
+            self.run_cli("write-brief", "--worker", "impl-1", "--role", "implementer")[0], 1
+        )
+
+        # 4. apply-plan --write-briefs generates briefs honoring brief_notes and external_deliverable
+        ap_dir = self.root / "ap_briefs"
+        ap_dir.mkdir()
+        ap_sched = ap_dir / "schedule.json"
+        plan_obj = {
+            "init": {"project": "PlanBriefs", "depth": 1},
+            "milestones": [{"id": "M1", "title": "Docs", "active": True}],
+            "requirements": [{"id": "REQ-1", "kind": "must", "title": "Write external paper"}],
+            "tasks": [
+                {
+                    "id": "T-DOC",
+                    "milestone": "M1",
+                    "title": "Author paper",
+                    "owner_worker": "impl-doc",
+                    "files": ["paper/main.md"],
+                    "reqs": ["REQ-1"],
+                    "brief_notes": "Keep all equations on display lines.",
+                    "external_deliverable": True,
+                }
+            ],
+            "lock_request": {"goal": "Publish standalone paper."},
+        }
+        proc_ap = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPTS_DIR / "pm_track.py"), "-f", str(ap_sched),
+                "apply-plan", "--plan-json", json.dumps(plan_obj), "--write-briefs",
+            ],
+            capture_output=True, text=True, env=dict(os.environ), check=False,
+        )
+        self.assertEqual(proc_ap.returncode, 0, proc_ap.stderr)
+        ap_payload = json.loads(proc_ap.stdout)
+        self.assertEqual(len(ap_payload["written_briefs"]), 1)
+        wb = ap_payload["written_briefs"][0]
+        self.assertLess(len(wb["board_pointer"]), 500)
+        self.assertNotIn("```", wb["board_pointer"])
+        wb_md = Path(wb["brief_path"]).read_text(encoding="utf-8")
+        self.assertIn("Keep all equations on display lines.", wb_md)
+        self.assertIn("technical-writing-guide.md", wb_md)
+        self.assertIn("`paper/main.md`", wb_md)
 
 
 if __name__ == "__main__":

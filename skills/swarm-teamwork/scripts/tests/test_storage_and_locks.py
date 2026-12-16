@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -207,6 +208,96 @@ class TestStorageAndLocks(PMTrackTestBase):
 
         self.assertEqual(list(SCRIPTS_DIR.rglob("__pycache__")), [])
         self.assertEqual(list(SCRIPTS_DIR.rglob("*.pyc")), [])
+
+    def test_v100_sync_runtime_guards_v4_retention_fields_and_legacy_reset(self) -> None:
+        guards_path = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"])
+        # Write a legacy schema_version 3 guards file to verify sync_runtime_guards resets it cleanly
+        legacy_sched = self.root / "legacy_schedule.json"
+        legacy_sched.write_text(json.dumps({"schema_version": 3}), encoding="utf-8")
+        guards_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "schedules": {
+                        legacy_sched.resolve().as_posix(): {"updated_at": "2099-01-01T00:00:00Z"}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Fresh init retains an empty v4 schedule entry with initialized=True and request_locked=False
+        self.init_default(depth=2)
+        state_key = self.state_file.resolve().as_posix()
+        g1 = json.loads(guards_path.read_text(encoding="utf-8"))
+        self.assertEqual(g1["schema_version"], 4)
+        self.assertNotIn(legacy_sched.resolve().as_posix(), g1["schedules"])
+        self.assertIn(state_key, g1["schedules"])
+        e1 = g1["schedules"][state_key]
+        self.assertTrue(e1["initialized"])
+        self.assertFalse(e1["request_locked"])
+        self.assertEqual(e1["task_owners"], {})
+        self.assertEqual(e1["in_progress_owners"], [])
+        self.assertEqual(e1["worker_guards"], {})
+
+        # lock-request updates request_locked to True immediately
+        rc_lk, _, err_lk = self.run_cli("lock-request", "--goal", "Ship v1.0.0 cleanly")
+        self.assertEqual(rc_lk, 0, err_lk)
+        g2 = json.loads(guards_path.read_text(encoding="utf-8"))
+        self.assertTrue(g2["schedules"][state_key]["request_locked"])
+
+        # Adding workers and an in_progress task populates task_owners, in_progress_owners, parent, and model
+        self.assertEqual(self.run_cli("add-milestone", "--id", "M1", "--title", "Core", "--active")[0], 0)
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "lead-1", "--parent", "coordinator", "--tier", "1",
+                "--role", "wave-lead", "--model", "gemini-3.1-pro-high", "--workspace", "inherit",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-worker", "--name", "impl-1", "--parent", "lead-1", "--tier", "2",
+                "--role", "implementer", "--model", "gpt-5.4", "--workspace", "share",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                "add-task", "--id", "T-01", "--milestone", "M1", "--title", "Build core",
+                "--owner-worker", "impl-1", "--files", "src/core.py",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("set-task-status", "--id", "T-01", "--status", "in_progress")[0],
+            0,
+        )
+        g3 = json.loads(guards_path.read_text(encoding="utf-8"))
+        e3 = g3["schedules"][state_key]
+        self.assertEqual(e3["task_owners"], {"T-01": "impl-1"})
+        self.assertEqual(e3["in_progress_owners"], ["impl-1"])
+        self.assertEqual(e3["worker_guards"]["impl-1"]["parent"], "lead-1")
+        self.assertEqual(e3["worker_guards"]["impl-1"]["model"], "gpt-5.4")
+        self.assertEqual(e3["worker_guards"]["impl-1"]["assigned_tasks"], ["T-01"])
+
+        # Removed SWARM_TEAMWORK_GUARDS_FILE env var is ignored by get_guards_path()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SWARM_TEAMWORK_GUARDS_PATH": str(guards_path),
+                "SWARM_TEAMWORK_GUARDS_FILE": str(self.root / "ignored-legacy.json"),
+            },
+        ):
+            self.assertEqual(storage_mod.get_guards_path(), guards_path)
+
+        # Completing task, killing workers, and closing milestone pops the schedule entry
+        self.complete_task("T-01", reviewer="ver-1")
+        self.assertEqual(self.run_cli("kill-worker", "--name", "impl-1")[0], 0)
+        self.assertEqual(self.run_cli("kill-worker", "--name", "lead-1")[0], 0)
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1")[0], 0)
+        g4 = json.loads(guards_path.read_text(encoding="utf-8"))
+        self.assertNotIn(state_key, g4["schedules"])
 
 
 if __name__ == "__main__":

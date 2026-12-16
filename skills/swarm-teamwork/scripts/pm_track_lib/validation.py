@@ -471,81 +471,49 @@ def parse_metrics_input(raw: str) -> dict[str, float]:
 def evaluate_metrics(
     provided: dict[str, float], baselines: dict[str, Any]
 ) -> tuple[bool, list[dict[str, Any]], str]:
-    """Evaluate provided metric values against registered baselines."""
+    """Evaluate provided metric values against registered canonical min/max baselines."""
     results: list[dict[str, Any]] = []
     details: list[str] = []
     all_passed = True
     for name in sorted(provided):
         val = float(provided[name])
         base = baselines.get(name) if isinstance(baselines, dict) else None
-        handled = False
-        if (
-            isinstance(base, dict)
-            and base.get("min_target") is not None
-            and base.get("max_target") is not None
-        ):
-            min_t = float(base["min_target"])
-            max_t = float(base["max_target"])
+        if isinstance(base, dict) and (base.get("min") is not None or base.get("max") is not None):
+            min_v = float(base["min"]) if base.get("min") is not None else None
+            max_v = float(base["max"]) if base.get("max") is not None else None
             unit = str(base.get("unit") or "").strip()
-            passed = (val >= min_t - EPSILON) and (val <= max_t + EPSILON)
+            passed = (min_v is None or val >= min_v - EPSILON) and (
+                max_v is None or val <= max_v + EPSILON
+            )
             if not passed:
                 all_passed = False
             suffix = f" {unit}" if unit else ""
             status = "PASS" if passed else "FAIL"
-            details.append(f"{name}={val:g}{suffix} ([{min_t:g}, {max_t:g}]{suffix}: {status})")
+            if min_v is not None and max_v is not None:
+                bound_desc = f"[{min_v:g}, {max_v:g}]{suffix}"
+            elif min_v is not None:
+                bound_desc = f">= {min_v:g}{suffix}"
+            else:
+                bound_desc = f"<= {max_v:g}{suffix}"
+            details.append(f"{name}={val:g}{suffix} ({bound_desc}: {status})")
             results.append(
                 {
                     "name": name,
                     "value": val,
-                    "op": "range",
-                    "target": min_t,
-                    "min_target": min_t,
-                    "max_target": max_t,
+                    "min": min_v,
+                    "max": max_v,
                     "unit": unit,
                     "passed": passed,
                 }
             )
-            handled = True
-        elif isinstance(base, dict):
-            op = base.get("op")
-            target = base.get("target")
-            if op not in ("min", "max") or target is None:
-                if base.get("min_target") is not None:
-                    op = "min"
-                    target = base["min_target"]
-                elif base.get("max_target") is not None:
-                    op = "max"
-                    target = base["max_target"]
-            if op in ("min", "max") and target is not None:
-                op_str = str(op)
-                target_f = float(target)
-                unit = str(base.get("unit") or "").strip()
-                passed = (val >= target_f - EPSILON) if op_str == "min" else (val <= target_f + EPSILON)
-                if not passed:
-                    all_passed = False
-                sym = ">=" if op_str == "min" else "<="
-                suffix = f" {unit}" if unit else ""
-                status = "PASS" if passed else "FAIL"
-                details.append(f"{name}={val:g}{suffix} ({sym} {target_f:g}{suffix}: {status})")
-                results.append(
-                    {
-                        "name": name,
-                        "value": val,
-                        "op": op_str,
-                        "target": target_f,
-                        "unit": unit,
-                        "passed": passed,
-                    }
-                )
-                handled = True
-        if not handled:
+        else:
             details.append(f"{name}={val:g} (no baseline)")
             results.append(
                 {
                     "name": name,
                     "value": val,
-                    "op": None,
-                    "target": None,
+                    "min": None,
+                    "max": None,
                     "unit": "",
                     "passed": True,
                 }
@@ -858,6 +826,19 @@ def check_task_done_requirements(data: dict[str, Any], task: dict[str, Any]) -> 
                 f"Task '{tid}' reviewer '{rev_name}' was reused across other task(s): {', '.join(other_tids)}."
             )
 
+    if task.get("require_cold_review") is True:
+        iso_reviews = data.get("isolated_reviews")
+        if not isinstance(iso_reviews, dict) or str(tid) not in iso_reviews:
+            errors.append(
+                f"Task '{tid}' requires cold review (--require-cold-review), but no staged isolated review "
+                f"was prepared. Run 'prepare-isolated-review --task {tid} ...' first."
+            )
+        if not any(r.get("reviewer_isolated") is True for r in fresh_reviews):
+            errors.append(
+                f"Task '{tid}' requires a fresh passing isolated-reviewer review (reviewer_isolated == True) "
+                "after the latest fail review and reopen."
+            )
+
     tasks = data.get("tasks", {})
     gid = str(task.get("competitive_group") or "").strip()
     if gid:
@@ -1001,8 +982,18 @@ def check_anchor_mirror(data: dict[str, Any], state_path: Path | None) -> list[s
     if exp_sha and str(anchor.get("request_sha256") or "").strip() != exp_sha:
         return [f"{prefix} (request_sha256 mismatch)."]
     if "baseline_must" in mirror:
-        a_bm = anchor.get("baseline_must") if isinstance(anchor.get("baseline_must"), dict) else {}
-        m_bm = mirror.get("baseline_must") if isinstance(mirror.get("baseline_must"), dict) else {}
+        raw_a_bm = anchor.get("baseline_must")
+        raw_m_bm = mirror.get("baseline_must")
+        a_bm = (
+            sorted(str(x).strip() for x in raw_a_bm if isinstance(x, str) and str(x).strip())
+            if isinstance(raw_a_bm, list)
+            else None
+        )
+        m_bm = (
+            sorted(str(x).strip() for x in raw_m_bm if isinstance(x, str) and str(x).strip())
+            if isinstance(raw_m_bm, list)
+            else None
+        )
         if a_bm != m_bm:
             return [f"{prefix} (baseline_must mismatch)."]
     if "goal_history" in mirror:

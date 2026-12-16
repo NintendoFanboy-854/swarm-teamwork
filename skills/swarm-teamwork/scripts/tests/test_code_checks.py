@@ -35,7 +35,7 @@ class TestCodeChecks(PMTrackTestBase):
         )
         self.assertEqual(code, 0, err)
         state = self.load_state()
-        self.assertEqual(state["schema_version"], 3)
+        self.assertEqual(state["schema_version"], 4)
         self.assertNotIn("profile", state)
         self.assertNotIn("code_baseline", state)
         self.assertEqual(
@@ -266,19 +266,26 @@ class TestCodeChecks(PMTrackTestBase):
         )
         pm_track.sync_runtime_guards(self.state_file, self.load_state())
 
-        # Verify runtime-guards.json uses schema_version 3 and syncs worker_guards cleanly
+        # Verify runtime-guards.json uses schema_version 4 and syncs worker_guards cleanly
         guards_file = Path(os.environ["SWARM_TEAMWORK_GUARDS_PATH"])
         self.assertEqual(guards_file.resolve().parent, self.root.resolve())
         self.assertTrue(guards_file.exists())
         guards_payload = json.loads(guards_file.read_text(encoding="utf-8"))
-        self.assertEqual(guards_payload["schema_version"], 3)
+        self.assertEqual(guards_payload["schema_version"], 4)
         state_key = self.state_file.resolve().as_posix()
         self.assertIn(state_key, guards_payload["schedules"])
-        wg = guards_payload["schedules"][state_key]["worker_guards"]
+        sched_entry = guards_payload["schedules"][state_key]
+        self.assertTrue(sched_entry["initialized"])
+        self.assertFalse(sched_entry["request_locked"])
+        self.assertEqual(sched_entry["task_owners"], {"T-01": "impl-1"})
+        self.assertEqual(sched_entry["in_progress_owners"], [])
+        wg = sched_entry["worker_guards"]
         self.assertIn("impl-1", wg)
         self.assertEqual(wg["impl-1"]["worker_name"], "impl-1")
         self.assertEqual(wg["impl-1"]["role"], "implementer")
         self.assertEqual(wg["impl-1"]["tier"], 1)
+        self.assertEqual(wg["impl-1"]["parent"], "coordinator")
+        self.assertEqual(wg["impl-1"]["model"], "gemini-3.1-pro-high")
         self.assertEqual(wg["impl-1"]["workspace"], "share")
         self.assertEqual(wg["impl-1"]["artifact_dir"], art_dir.resolve().as_posix())
         self.assertEqual(wg["impl-1"]["allowed_write_scopes"], ["src/app.py"])
@@ -348,10 +355,20 @@ class TestCodeChecks(PMTrackTestBase):
         self.assertTrue(vok_res["code_check_passed"])
         self.assertIn("[pm_track check-code] PASSED", Path(vok_res["log_path"]).read_text(encoding="utf-8"))
 
-        # Killing worker removes it from isolated runtime-guards.json
+        # Killing worker removes it from worker_guards while retaining active-milestone schedule entry
         self.assertEqual(self.run_cli("kill-worker", "--name", "impl-1")[0], 0)
         guards_after = json.loads(guards_file.read_text(encoding="utf-8"))
-        self.assertNotIn(state_key, guards_after["schedules"])
+        self.assertIn(state_key, guards_after["schedules"])
+        self.assertEqual(guards_after["schedules"][state_key]["worker_guards"], {})
+
+        # Completing T-01 and closing M1 pops the terminal empty schedule entry
+        self.assertEqual(
+            self.run_cli("complete-task", "--id", "T-01", "--reviewer", "ver-1", "--skip-file-check", "--reason", "clean")[0],
+            0,
+        )
+        self.assertEqual(self.run_cli("close-milestone", "--id", "M1")[0], 0)
+        guards_closed = json.loads(guards_file.read_text(encoding="utf-8"))
+        self.assertNotIn(state_key, guards_closed["schedules"])
 
     def test_check_code_defaults_clones_dead_symbols_conflicts_diagnose_and_render(self) -> None:
         repo = self.root / "v80_repo"
@@ -670,6 +687,18 @@ class TestCodeChecks(PMTrackTestBase):
         self.assertEqual(res["violations"], [])
         self.assertEqual(res["duplicate_blocks"], [])
         self.assertEqual(res["unreferenced_symbols"], [])
+
+        rep_cli = self.root / "plugin_diag.json"
+        rc_cli, out_cli, err_cli = self.run_cli(
+            "check-code", "--repo-dir", str(plugin_root), "--diagnose", "--report-out", str(rep_cli)
+        )
+        self.assertEqual(rc_cli, 0, err_cli)
+        self.assertIn("violations=0", out_cli)
+        self.assertIn("duplicate_blocks=0, unreferenced_symbols=0", out_cli)
+        cli_data = json.loads(rep_cli.read_text(encoding="utf-8"))
+        self.assertEqual(cli_data["violations"], [])
+        self.assertEqual(cli_data["duplicate_blocks"], [])
+        self.assertEqual(cli_data["unreferenced_symbols"], [])
 
     def test_v082_cpp_and_rust_raw_strings_brace_duplicate_detection(self) -> None:
         repo = self.root / "raw_str_repo"
