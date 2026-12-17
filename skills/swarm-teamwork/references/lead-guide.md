@@ -1,27 +1,28 @@
-# Wave Lead Guide (v1.1.0)
+# Wave Lead Guide (v2.0.0)
 
-For `program-lead`, `orch-m{N}`, `lead-<area>`, Block B `coordinator`. Run `pm_track.py <cmd> --help` (40 commands); escalate req/goal edits to `@coordinator`.
+For `program-lead`, `orch-m{N}`, `lead-<area>`, and Block B `coordinator`. Run `pm_track.py <cmd> --help` (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`). Escalate requirement or goal edits to `@coordinator`.
 
-## 1. Planning and Briefs
+## 1. Planning and Spawning
 
-- Read `pm_track.py view --active` (`--milestone`/`--task`), not `schedule.json`.
-- Detail active wave only (revisable plans); keep parallel `--files` disjoint (`--competitive-group <id>` A/B), shared files via `--deps`.
-- 1 fresh worker/task, lead/wave; rotate stale workers via `validate` metrics + `HANDOFF.md`.
-- On `add-task`/`apply-plan`: `--review-lenses <csv>`, `--require-adversarial` (high-risk), `--require-cold-review` (external docs), `--required-metrics <csv>`, `--resource-lock <name>`.
-- Bounds (`set-metric --name <n> [--min <v>] [--max <v>]`; sweep or positive/negative applicability suites logged via `set-metric`), register (`add-worker --task <tid>`/`apply-plan` `workers`), briefs (`apply-plan --write-briefs`/`write-brief --external-deliverable`), spawn (`swarm{action:"add"}` + `board_pointer`).
-- Cite contract/equation locators, never paraphrase formulas/indexing; scrub code IDs, CSV headers, shorthand from external briefs.
-- Upstream code/solver conservation passes never exempt downstream extractors, figures, tables, or headline claims from primary-data/cross-observable checks.
-- Shard high-risk data/domain truth audits in small batches (fresh `verifier`/batch, not 1 auditor outnumbered by presentation lenses); omit user-suspected subsets from initial briefs for equal scrutiny.
+- Inspect state with `pm_track.py view --active` (`--milestone`, `--task`, `--stats`, `--validate`), not by reading `schedule.json` directly.
+- Treat plans as revisable hypotheses: detail only the active wave, keep parallel `files` disjoint (`competitive_group` for A/B variants), and serialize shared files with `deps`.
+- Use `pm_track.py plan --json <json|file>` to configure tasks (`review_lenses`, `required_metrics`, `resource_lock`, `require_adversarial`, `require_cold_review`), metric bounds (`metrics`), and `code_roots` / `frozen_paths`.
+- Register workers, stage isolated blind-review deliverables (`--sources`), and generate localized briefs in one atomic call via `pm_track.py spawn`; pass the returned `board_pointer` to `swarm{action:"add"}`. Spawn a fresh `monitor-m{N}` for every wave.
+- Respect deterministic role reuse boundaries: zero cross-task or cross-lens reviewer reuse; authors may be reused serially within the same wave only on overlapping `files` or direct `deps` and never across waves or after an architecture challenge.
+- Cite contract and equation locators verbatim rather than paraphrasing formulas or indexing; scrub internal code identifiers, raw CSV column headers, and shorthand from external deliverable briefs.
+- Upstream solver or code conservation checks never exempt downstream extractors, figures, tables, or headline claims from primary-data and cross-observable checks.
+- Shard heavy domain or physical truth audits into small per-case or per-figure batches (one fresh `verifier` per batch); keep initial review briefs neutral and omit user-suspected subsets so every case receives equal scrutiny.
 
-## 2. Reviews, Challenges, and Merge
+## 2. Verification, Reviews, and Challenges
 
-- On `FAIL`: `record-review --result fail`, `add-issue --blocking`, Round 1 fixes to `@<author>`; fix rounds independently spot-check headline quantitative outputs, not only prior defects.
-- On `[blocked]` (false assumption/missing dep): revise tasks/contracts (`update-task`, `add-task`, `cancel-task`, `drop-milestone`, `set-task-status --reopen --reason`) or spawn read-only `challenger` on req-reality conflicts; never force briefs.
-- On `needs_arch_challenge`/`[blocked]` conflicts: spawn `challenger`, `resolve-challenge --decision <continue|replan|escalate-user>` (`replan`: update contracts/tasks first; `escalate-user`: `--review-file`, locks `awaiting_user_decision` for `@coordinator`).
-- Pre-merge: clean `git status --short`, commit (`HEAD`), `run-verify --check-files --check-code [--resource-lock <name>]` (heavy builds/solvers), `complete-task`.
+- Run or register task tests, adversarial probes, and `--resource-lock` serialized builds/solvers via `pm_track.py verify --task <tid>`.
+- On `FAIL`, run `pm_track.py gate --task <tid> --reviewer <w> --result fail`, log a blocking issue via `plan`, and route Round 1 fixes to `@<author>`. Fix rounds must independently spot-check headline quantitative outputs, not only prior defects.
+- On `[blocked]`, revise tasks or contracts via `plan` or spawn a fresh read-only `challenger` rather than forcing the original brief.
+- On `needs_arch_challenge` or reality conflicts, spawn a fresh `challenger` and run `pm_track.py gate --task <tid> --challenger <w> --decision <continue|replan|escalate-user> --reason <text>`. On `replan`, assign a fresh fixer; on `escalate-user` (requires `--review-file`), stop workarounds and escalate to `@coordinator`.
+- Before completion, verify clean file scope via `pm_track.py verify --task <tid> --check-files` (checking `frozen_paths` SHA-256 across `git`, `fs`, and `none`), run `pm_track.py verify --check-code --diagnose`, and complete via `pm_track.py gate --task <tid> --reviewer <w> --result pass --complete`.
 
-## 3. Cleanup, Close, and Quotas
+## 3. Wave Close and Quotas
 
-- Run `check-code --diagnose` pre-close; delete dead code/duplicates without awkward abstractions.
-- Prefix `DECISIONS.md`/`CONTRACTS.md` sections `## [<mid>]` for `close-milestone --id <mid> --seq <seq> --close-wave` auto-archive; kill workers/`monitor-m{N}` bottom up, log `kill-worker`.
-- Never kill workers for quotas; when `waiting`: `swarm{action:"model"}` + `switch-model`; `check-quota` `<= 5%`, `vendor-cooldown` on 429, else pause with UTC resume time.
+- Prefix `DECISIONS.md` and `CONTRACTS.md` wave sections with `## [<mid>]` for automatic archiving.
+- Destroy all wave workers and `monitor-m{N}` bottom up (`swarm{action:"kill"}` + `pm_track.py spawn --worker <csv> --kill`), then run `pm_track.py close-wave --milestone <mid> --seq <seq>` (monotonic wave sequence number) to verify transcripts, `frozen_paths`, cost backfill, `archive/<mid>/schedule_slice.json`, `HANDOFF.md`, and `PROGRESS.md`.
+- Never kill an `in_progress` worker for quota limits. Check quotas via `pm_track.py probe --models-json <json> --check-quota`; switch waiting workers via `swarm{action:"model"}` + `pm_track.py spawn --worker <w> --switch-model <m> --reason <text>`, record 429 cooldowns via `plan` (`vendor_cooldowns`), or pause until UTC reset.

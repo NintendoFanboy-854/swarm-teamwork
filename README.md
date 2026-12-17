@@ -2,78 +2,65 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Swarm Teamwork is an Antigravity plugin for iterative software engineering across 1 to 3 worker tiers: Tier 1 (`coordinator` to leaf workers), Tier 2 (`coordinator` to wave leads to leaf workers), and Tier 3 (`coordinator` to `program-lead` to wave leads to leaf workers).
+Swarm Teamwork is an Antigravity plugin for structured multi-agent software engineering and scientific computing across 1 to 3 worker tiers: Tier 1 (`coordinator` to leaf workers), Tier 2 (`coordinator` to wave leads to leaf workers), and Tier 3 (`coordinator` to `program-lead` to wave leads to leaf workers).
 
-Every run checks `schema_version` 4 state files, confirms fail-closed `PreToolUse` guards with `verify-hooks --use-cache`, records the active Python 3.10+ path via `env-probe --write-python-path`, initializes tracking state before spawning workers, and syncs live model metadata.
-
-Each worker receives one lean role guide and an explicit artifact read allowlist. `pm_track.py` manages directed task graphs, requirement rework scope, adversarial verification, architecture challenge reviews, deterministic brief generation, and subtractive code diagnostics.
+Version `2.0.0` introduces `schema_version` 5, consolidates the CLI into 7 lifecycle transaction commands (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`), shrinks `PreToolUse` to a fast top-level coordinator startup gate, and enforces worker read/write and blind-review isolation at commit and wave-close gates using two ground-truth sources: host transcript `tool_calls` audits and filesystem/Git checks with an always-on `frozen_paths` SHA-256 baseline.
 
 ## Positioning and Boundaries
 
 **What Swarm Teamwork is for:**
 
-- **Structured multi-module software engineering and numerical codebases**: Fits multi-file features, incremental refactors, and scientific or industrial solver repositories (Python, C/C++/CUDA, Rust, Go, JavaScript/TypeScript, Fortran, and Julia) that benefit from explicit task dependencies, disjoint file ownership, independent verification, and reproducible tracking.
-- **Right-sized scaling**: Scales down cleanly to 1-task work (skipping optional planning documents and `final-auditor`) and up to 3-tier multi-wave projects.
-- **Code-level localized skills**: Antigravity's `PreToolUse` hook (`swarm_guard.py`) detects prompt language (falling back to OS/system locale when prompts carry no language signal) and rewrites full reads (including `StartLine=1` full-from-top reads) of `SKILL.md` and `references/*.md` to native bundles under `skills/swarm-teamwork/locales/<locale>/` (`en` default and `zh-CN` Simplified Chinese).
+- **Multi-module software engineering and numerical solver repositories**: Fits multi-file features, incremental refactors, and scientific computing codebases (Python, C/C++/CUDA, Rust, Go, JavaScript/TypeScript, Fortran, and Julia) that benefit from directed task graphs, disjoint file ownership, multi-wave human review checkpoints, and reproducible verification logs.
+- **Large non-Git data workspaces (`vcs: "fs"` and `code_roots`)**: Decouples tracked source, test, and manuscript roots (`code_roots`) from large simulation output directories using `(size, mtime_ns)` metadata-first indexing (zero bytes read for unchanged files), while keeping large data directories readable to `verifier` workers and enforcing an independent `frozen_paths` SHA-256 baseline across all VCS modes (`git`, `fs`, and `none`).
+- **Right-sized scaling**: Scales down cleanly to 1-task work (skipping optional planning artifacts and `final-auditor`) and up to 3-tier multi-wave projects with optional user review pauses (`user_check` and `confirm_before_activate`).
+- **Referentially transparent localization**: Choose `locale: "en"` or `"zh-CN"` at initialization (`plan` or `probe`). `probe` and `spawn` emit literal localized guide paths under `skills/swarm-teamwork/references/` or `skills/swarm-teamwork/locales/zh-CN/references/` without silently rewriting `read_file` paths.
 
 **What Swarm Teamwork is not for:**
 
-- **Not for trivial single-file edits or pure Q&A**: A structured swarm adds unnecessary coordination overhead on one-line fixes or quick lookup questions.
-- **Not a domain-specific solver or formal verifier**: `check-code` enforces only deterministic structural rules (`--layer-order` upward imports, stray temporary/cache files, and Git merge conflict markers) and reports non-blocking diagnostics. Domain correctness comes from project-specific tests, benchmarks, and metrics wired into `run-verify` and `set-metric`.
-- **Not a full multi-language compiler or AST suite**: Scripts use Python 3.10+ standard library only with zero third-party packages. Python analysis uses `ast`; brace-delimited languages (C/C++/CUDA, JS/TS, Rust, Go) use deterministic comment, raw-string, and brace scanning without heuristic local-variable renaming or `#ifdef` preprocessing.
-- **No bundled hosted backend or API keys**: Requires Antigravity native `swarm` tools, Python 3.10+, and `git`. Model routing uses whichever live models are available in your Antigravity session.
+- **Not for trivial single-file edits or pure Q&A**: Structured multi-agent orchestration adds unnecessary overhead on one-line fixes or quick lookup questions.
+- **Not a kernel-level process sandbox**: Antigravity's native `swarm` workers do not dispatch plugin `PreToolUse` hooks. `PreToolUse` guards top-level coordinator startup, Checkpoint 1 write locks (blocking repository edits until initial scope and models are locked), worker pre-registration, brief budgets, and vendor cooldowns. Worker tool and path isolation is enforced deterministically at `gate` and `close-wave` from host transcripts (`members.json` and `chunks/transcript_full` or `chunks/transcript`) plus disk and `frozen_paths` diffs.
+- **Not a domain-specific solver or formal verifier**: `verify --check-code` enforces deterministic structural rules (`--layer-order` upward imports, stray temporary/cache files, and merge conflict markers) and reports AST duplicate blocks and unreferenced symbols. Domain correctness comes from project tests, adversarial probes, and metric bounds registered in `plan` and executed in `verify`.
+- **No bundled hosted backend or API keys**: Uses Python 3.10+ standard library only with zero external packages. Model routing uses live models available in your Antigravity session.
 
-## Fail-Closed `PreToolUse` Guard Launcher
+## Fail-Closed `PreToolUse` Startup Launcher
 
-`hooks.json` registers a non-optional `PreToolUse` launcher (`skills/swarm-teamwork/scripts/run_guard.cmd` on Windows, `skills/swarm-teamwork/scripts/run_guard.sh` on macOS and Linux) that enforces runtime boundaries globally across conversations while the plugin is enabled.
+`hooks.json` registers a minimal `PreToolUse` launcher (`skills/swarm-teamwork/scripts/run_guard.cmd` on Windows, `skills/swarm-teamwork/scripts/run_guard.sh` on macOS and Linux) scoped strictly to top-level lifecycle and write tools (`swarm`, `invoke_subagent`, and file-write tools). Read-only, search, board, MCP, and shell tools incur zero hook process launches.
 
-- **Python 3.10+ requirement and discovery**: The launcher checks `SWARM_TEAMWORK_PYTHON`, then the cached path in `~/.gemini/config/swarm-teamwork/python-path.txt` (written automatically or via `pm_track.py env-probe --write-python-path`), and otherwise auto-discovers standard Python 3.10+ installs across `PATH`, system Python folders, Conda/Miniforge, `uv`, and Homebrew.
-- **Fail-closed behavior**: When Python 3.10+ is missing, invalid, or fails to execute `swarm_guard.py`, the launcher unconditionally exits `0` and prints `{"decision":"deny","reason":"..."}` with the exact cause and recovery steps.
-- **How to resolve a missing-Python denial**: Install Python 3.10+ in an external terminal, or write its executable path to `~/.gemini/config/swarm-teamwork/python-path.txt`, or disable the `swarm-teamwork` plugin until Python 3.10+ is installed.
+- **Python 3.10+ discovery**: Checks `SWARM_TEAMWORK_PYTHON`, then `~/.gemini/config/swarm-teamwork/python-path.txt` (written by `pm_track.py probe --write-python-path`), then standard system, Conda/Miniforge, `uv`, and Homebrew locations.
+- **Fail-closed behavior**: If Python 3.10+ is missing or `swarm_guard.py` fails, the launcher exits `0` and returns `{"decision":"deny","reason":"..."}` with exact recovery instructions.
+- **Zero shadow worker state**: `runtime-guards.json` (`schema_version` 5) stores only active `schedule.json` path pointers; `swarm_guard.py` reads the active `schedule.json` directly.
 
-## Schema v4 Upgrade Note
+## Schema v5 Upgrade Note
 
-Version `1.1.0` uses `schema_version` 4 and drops backward compatibility with older schemas (`schema_version` 1, 2, and 3) in `schedule.json`, `model-catalog.json`, and `runtime-guards.json`. Run `pm_track.py check-schema` at startup to list outdated files so `coordinator` rewrites them cleanly to `schema_version` 4; older `runtime-guards.json` files are ignored and cleanly rewritten on the next v4 sync.
+Version `2.0.0` uses `schema_version` 5 and drops backward compatibility with `schema_version` 4 and earlier state files (`schedule.json`, `model-catalog.json`, `runtime-guards.json`). Initialize new work cleanly with `pm_track.py plan --json <init_json>` and verify files with `pm_track.py probe --check-schema`.
 
 ## What Is Included
 
-- [SKILL.md](skills/swarm-teamwork/SKILL.md): Lean coordinator guide (`disable-model-invocation: true`, explicit `/swarm-teamwork` trigger only) covering role routing, priority order, 1-task vs multi-task scaling, four external source tiers, Block A setup and scoping, Block B rolling-wave execution, reality-conflict escalation, and Block C final audit.
-- Five lean reference guides in `skills/swarm-teamwork/references/` (four role guides plus one on-demand external technical writing and cold-review guide):
-  - [setup-models-and-env.md](skills/swarm-teamwork/references/setup-models-and-env.md): Block A model selection (`sync-models` and effort matching) and read-only `explorer` probe (`env-probe`).
-  - [lead-guide.md](skills/swarm-teamwork/references/lead-guide.md): Wave lead guide covering `view`, disjoint task decomposition, deterministic brief writing (`apply-plan --write-briefs` / `write-brief`), review routing, `resolve-challenge`, `check-code --diagnose`, `close-milestone --close-wave`, and quota recovery.
-  - [implementer-guide.md](skills/swarm-teamwork/references/implementer-guide.md): Implementer guide covering evidence discipline, integrity modes, subtractive coding, `[blocked]` escalation triggers, binary patch export, and short board receipts.
-  - [verifier-guide.md](skills/swarm-teamwork/references/verifier-guide.md): Independent verification guide segmented by role (`critic`, `verifier`/`sec-auditor` with detached worktrees and 4-category adversarial probes, unanchored `challenger`, `isolated-reviewer`, and Block C `final-auditor`).
-  - [technical-writing-guide.md](skills/swarm-teamwork/references/technical-writing-guide.md): On-demand guide assigned alongside a role guide for external papers, reports, user guides, figures, or tables, covering reader boundaries, reproducible methodology, display math, literal labels, brief scrubbing, and fresh read-only cold review.
-- `skills/swarm-teamwork/locales/`: Native `zh-CN` Simplified Chinese mirrors of all six skill guides, routed in code by `swarm_guard.py`.
-- `skills/swarm-teamwork/scripts/pm_track.py` and `skills/swarm-teamwork/scripts/pm_track_lib/`: Python 3.10+ standard library CLI with 40 subcommands for schedule state, environment probing, brief generation, requirement impact, code diagnostics, verification, quota cooldowns, wave closing, rendering, and archiving.
-- `hooks.json`, `run_guard.cmd`, `run_guard.sh`, and `swarm_guard.py`: Fail-closed `PreToolUse` boundary launcher and guard verified by `pm_track.py verify-hooks --use-cache`.
-- Unit test suite in `skills/swarm-teamwork/scripts/tests/`: Modular domain `unittest` package (`skills/swarm-teamwork/scripts/tests/test_*.py`).
+- [SKILL.md](skills/swarm-teamwork/SKILL.md): Lean coordinator protocol (`disable-model-invocation: true`, explicit `/swarm-teamwork` trigger only) covering enforcement boundaries, closed 12-role routing, Block A single-hop scoping interview, Block B rolling waves, reality-conflict escalation, and Block C final audit.
+- Six 1:1 bilingual reference guides in `skills/swarm-teamwork/references/` (`en`) and `skills/swarm-teamwork/locales/zh-CN/references/` (`zh-CN`):
+  - [setup-models-and-env.md](skills/swarm-teamwork/references/setup-models-and-env.md): Block A model catalog sync (`probe --sync-models`) and read-only `explorer` environment probing without implicit `git` execution.
+  - [lead-guide.md](skills/swarm-teamwork/references/lead-guide.md): Wave lead workflow covering `view`, declarative `plan` updates, atomic `spawn`, sharded physical truth verification, `gate`, `close-wave`, and vendor cooldown handling.
+  - [implementer-guide.md](skills/swarm-teamwork/references/implementer-guide.md): Author guide (`implementer`, `fixer`, `test-author`) covering evidence discipline, `code_roots` and `files` ownership, `frozen_paths`, host `[quota]` escalation rules, and non-vacuous test logs.
+  - [verifier-guide.md](skills/swarm-teamwork/references/verifier-guide.md): Role-segmented verification guide (`critic`, `verifier`/`sec-auditor` with raw-data anomaly discipline and 4-category adversarial probes, unanchored `challenger`, two-stage `isolated-reviewer` with `.mp4` PNG keyframe sheet support, and Block C `final-auditor`).
+  - [monitor-guide.md](skills/swarm-teamwork/references/monitor-guide.md): Dedicated monitor guide paired with builtin `swarm_monitor`, banning `run_command`, file writes, repository reads, and self `swarm{action:"model"}` switches while respecting injected `vendor_cooldowns`.
+  - [technical-writing-guide.md](skills/swarm-teamwork/references/technical-writing-guide.md): On-demand guide for external papers, reports, figures, tables, and user guides covering reader boundaries, reproducible methodology, display math, literal labels, and fresh two-stage cold review.
+- `skills/swarm-teamwork/scripts/pm_track.py` and `skills/swarm-teamwork/scripts/pm_track_lib/`: Python 3.10+ standard library CLI exposing 7 lifecycle commands backed by a single closed 12-role `ROLE_SPECS` table, chunked host transcript auditor, `code_roots`/`frozen_paths` engine, AST/brace code scanner, and DAG cost telemetry.
+- `hooks.json`, `run_guard.cmd`, `run_guard.sh`, and `swarm_guard.py`: Minimal fail-closed top-level `PreToolUse` startup gate verified by `pm_track.py probe --verify-hooks`.
+- Unit test suite in `skills/swarm-teamwork/scripts/tests/`: Modular `unittest` coverage across all 7 commands, hook probes, transcript audits, `code_roots`/`frozen_paths`, and local deployment.
 
-## Workflow Overview (v1.1.0)
+## CLI Commands (7 Lifecycle Transactions)
 
-1. **Block A (Setup and Scoping)**: Confirm Python 3.10+ through the fail-closed guard launcher. Run `check-schema`, `verify-hooks --use-cache`, `env-probe --write-python-path`, and `pm_track.py init` before spawning any Block A `explorer` or `critic`.
-   - **Models and Inspection**: Call `swarm{action:"models", all:true}` and `sync-models`, inspect the repository read-only (registered `explorer` if needed), and defer model and effort confirmation to Checkpoint 1.
-   - **Intent and Checkpoint 1**: Top-level `coordinator` runs a 1-question-at-a-time decision-tree interview (skip on `[skip-interview]`), spawns `critic` on multi-task runs, reports probe-exposed conflicts instead of locking, registers `>= 1` active `must` (`add-req`) + optional `M0`/`--confirm-before-activate`, confirms models/effort and scope at Checkpoint 1, kills Block A workers, and runs `lock-request` (`confirm-intent` promotes `M0`).
-2. **Block B (Rolling-Wave Execution)**: Treat plans as revisable hypotheses (detail only the active wave; emit rolling-wave JIT hints on `[blocked]` tasks and wave closes to revise, prune, or reopen). Register workers via `add-worker --task <tid>` (or `apply-plan` `workers`), write briefs (`apply-plan --write-briefs` / `write-brief`), spawn via `swarm{action:"add"}` with `board_pointer`, and inspect state with `view`.
-   - **1-Task vs Multi-Task Scaling**: A 1-task project skips optional planning documents and `final-auditor`. Projects with 2 or more active or completed tasks require at least one passing adversarial verification and an independent Block C `final-auditor`. Tasks support `--review-lenses`, `--require-adversarial`, `--require-cold-review`, `--required-metrics` (`set-metric --min`/`--max`), and `--resource-lock` (with `run-verify`) to serialize heavy compute.
-   - **Requirement Changes and Architecture Challenge**: Only `coordinator` runs `lock-request --amend-goal`, `update-req`, or `update-task --clear-user-decision`. Repeated review failures, post-reopen failures, overlapping `dead_end` issues, or `blocked` conflicts trigger a fresh read-only `challenger` review and 3-way `resolve-challenge --decision <continue|replan|escalate-user>`.
-   - **Reality-Conflict Lock (`escalate-user`)**: When `challenger` reproduces a conflict between a requirement and repo/runtime reality (or `frozen_paths`/`wont`), `resolve-challenge --decision escalate-user --review-file <path>` sets `awaiting_user_decision`, blocking workarounds or completion until `coordinator` records the user's decision.
-   - **Subtractive Diagnostics and Cold Review**: `check-code` blocks only upward `--layer-order` imports, stray temp/cache files, and Git conflict markers; `check-code --diagnose` reports non-blocking structural and AST diagnostics locally or over `--ssh-host`. External deliverables attach `technical-writing-guide.md`, scrub code identifiers from briefs, and pass a fresh read-only cold review before completion.
-   - **Atomic Wave Close**: After `complete-task`, kill wave workers and `monitor-m{N}` bottom up, record `kill-worker`, and run `close-milestone --id <mid> --seq <seq> --close-wave` to validate, close, archive-GC, merge `model-stats` and render `HANDOFF.md` with DAG transcript cost and rework accounting alongside `PROGRESS.md`, and re-validate in one step.
-3. **Block C (Final Audit and Close)**: Run `final-auditor` on multi-task projects and confirm cold review passed on external deliverables. Fix localized defects in Block C or reopen Block B for structural flaws. Kill remaining workers bottom up, record `kill-worker`, run `close-milestone --id <mid> --seq <seq> --close-wave --check-completion`, and deliver Checkpoint 2.
+Run `python -B skills/swarm-teamwork/scripts/pm_track.py <command> --help` for exact flags:
 
-## CLI Subcommands (40 Total)
-
-Run `python -B skills/swarm-teamwork/scripts/pm_track.py <command> --help` for exact flags and defaults:
-
-| Group | Subcommands |
+| Command | Core Responsibility |
 | :--- | :--- |
-| **Setup and Plan (9)** | `init`, `check-schema`, `verify-hooks`, `env-probe`, `sync-models`, `write-brief`, `apply-plan`, `lock-request`, `confirm-intent` |
-| **Requirements and Sources (3)** | `add-req`, `update-req`, `add-source` |
-| **Milestones and Tasks (8)** | `add-milestone`, `activate-milestone`, `close-milestone`, `drop-milestone`, `add-task`, `update-task`, `cancel-task`, `set-task-status` |
-| **Verification and Review (7)** | `run-verify`, `record-review`, `resolve-challenge`, `complete-task`, `prepare-isolated-review`, `check-code`, `set-metric` |
-| **Workers and Quota (5)** | `add-worker`, `switch-model`, `kill-worker`, `vendor-cooldown`, `check-quota` |
-| **Issues, Reports, and Cleanup (8)** | `add-issue`, `close-issue`, `validate`, `render`, `handoff`, `gc`, `model-stats`, `view` |
+| `probe` | Zero-side-effect environment probe, Python path cache (`--write-python-path`), top-level hook self-test (`--verify-hooks`), schema v5 check (`--check-schema`), and model catalog/quota sync (`--sync-models`, `--check-quota`). Never calls `git` unless `--vcs git` is passed. |
+| `plan` | Single atomic declarative JSON transaction (`--json`) for initialization (`init`), sources, metric bounds, requirements (with causal DAG rework impact and `--dry-run`), milestones (`user_check`, `confirm_before_activate`, `confirm_intent`), `lock_request` (with audited `amend_goal` and authorizing `user_seq` message sequence number), tasks, issues, and `vendor_cooldowns`. |
+| `spawn` | Atomic worker registration (deterministic `--tier` derived from `--parent`), role reuse and cooldown checks, anonymized `isolated-reviewer` staging (with visual and `.mp4` keyframe sheet checks), localized brief generation emitting a single-line `board_pointer`, plus `--switch-model` and batch `--kill`. |
+| `verify` | Task verification and adversarial probes with machine-wide `--resource-lock` mutexes, vacuous zero-case output rejection, metric evaluation, `code_roots`/`frozen_paths`/Git file checks (`--check-files`), and standalone or task-level `--check-code [--diagnose]` AST scanning (local or streamed over `--ssh-host`). |
+| `gate` | Dual ground-truth commit gate: audits worker host transcripts against `ROLE_SPECS` and verifies `code_roots`/Git scope (`--check-files`) plus always-on `frozen_paths` SHA-256; records multi-lens reviews, resolves architecture challenges (`continue`, `replan`, `escalate-user`), and atomically completes tasks (`--complete`). |
+| `close-wave` | Enforces wave worker and `monitor` retirement, audits wave non-task transcripts and `frozen_paths`, backfills DAG cost (`pass0`, `local_rework`, `escaped_rework`) and `model-catalog.json` stats, compacts closed waves to `archive/<milestone>/schedule_slice.json`, supports final project verification (`--check-completion`), and renders `HANDOFF.md` and `PROGRESS.md`. |
+| `view` | Progressive read-only inspection (`--active`, `--all`, `--milestone`, `--task`), empirical model stats (`--stats`), and full invariant validation (`--validate [--check-completion]`). |
 
 ## Installation
 
@@ -89,7 +76,7 @@ Or clone manually into your Antigravity global plugins directory:
 git clone https://github.com/NintendoFanboy-854/swarm-teamwork.git ~/.gemini/config/plugins/swarm-teamwork
 ```
 
-Antigravity discovers the plugin, registers `hooks.json`, and loads `/swarm-teamwork` on your next turn. Requires Python 3.10+ and `git`.
+Requires Python 3.10+. `git` is required only when using `vcs: "git"`.
 
 ## Usage
 
@@ -97,7 +84,7 @@ Antigravity discovers the plugin, registers `hooks.json`, and loads `/swarm-team
 /swarm-teamwork Build a local sync CLI with full contract tests and incremental migration
 ```
 
-Skip the interactive scoping interview when requirements are already written (Block A checks, model confirmation, and read-only repo inspection still run):
+Skip the interactive scoping interview when requirements are already written (Block A probes, model confirmation, and read-only repo inspection still run):
 
 ```text
 /swarm-teamwork [skip-interview] Implement the specification in REQUEST.md
@@ -105,13 +92,13 @@ Skip the interactive scoping interview when requirements are already written (Bl
 
 ## Tests and Validation
 
-Run the standard library test suite from the plugin directory without bytecode caches:
+Run the standard library test suite without bytecode caches:
 
 ```bash
-python -B -m unittest discover -s skills/swarm-teamwork/scripts -p "test_*.py" -v
+python -B -m unittest discover -s skills/swarm-teamwork/scripts/tests -p "test_*.py" -t skills/swarm-teamwork/scripts -v
 ```
 
-Validate the plugin manifest and components with the Antigravity CLI before packaging or submitting:
+Validate the plugin manifest and components with the Antigravity CLI:
 
 ```bash
 agy plugin validate --strict .

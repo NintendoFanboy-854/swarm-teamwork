@@ -1,196 +1,124 @@
-#!/usr/bin/env python3
-"""Shared test base harness and helpers for the swarm-teamwork test suite."""
+"""Shared isolated test harness helpers for swarm-teamwork v2.0.0 tests."""
 
 from __future__ import annotations
 
-import contextlib
-import http.server
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import threading
-from typing import Any
 import unittest
+from typing import Any
 
-sys.dont_write_bytecode = True
-os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-
-SCRIPTS_DIR = Path(__file__).resolve().parent.parent
-SCRIPT_DIR = SCRIPTS_DIR
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-
-import pm_track  # noqa: E402
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[4]
+PM_TRACK = SCRIPTS_DIR / "pm_track.py"
+SWARM_GUARD = SCRIPTS_DIR / "swarm_guard.py"
 
 
-def run_git(repo: Path, *args: str) -> str:
-    """Run a git command inside repo and return stripped stdout."""
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=True,
-    )
-    return proc.stdout.decode("utf-8", errors="replace").strip()
-
-
-def init_git_repo(repo: Path) -> str:
-    """Create a temporary git repository with an initial commit and return HEAD SHA."""
-    repo.mkdir(parents=True, exist_ok=True)
-    run_git(repo, "init")
-    run_git(repo, "config", "user.email", "test@example.com")
-    run_git(repo, "config", "user.name", "Test User")
-    (repo / "README.md").write_text("init\n", encoding="utf-8")
-    run_git(repo, "add", "README.md")
-    run_git(repo, "commit", "-m", "initial commit")
-    return run_git(repo, "rev-parse", "HEAD")
-
-
-def v3_catalog_entry(
-    display_name: str,
-    *,
-    vendor: str = "other",
-    supports_vision: bool | None = None,
-    **extra: object,
-) -> dict[str, Any]:
-    """Build a schema_version 4 model catalog entry dict for tests."""
-    entry: dict[str, Any] = {
-        "display_name": display_name,
-        "vendor": vendor,
-        "supports_vision": supports_vision,
-        "dimensions": {
-            "planning_and_precision": "standard",
-            "agentic_coding": "standard",
-            "critique_discipline": "standard",
-        },
-    }
-    entry.update(extra)
-    return entry
-
-
-class MockCatalogServer:
-    """In-process local HTTP server serving mock OpenRouter and LiteLLM JSON."""
-
-    def __init__(self, routes: dict[str, tuple[int, Any]]) -> None:
-        self.routes = routes
-        self._server: http.server.ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
-
-    def __enter__(self) -> str:
-        routes = self.routes
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                status, payload = routes.get(self.path, (404, {"error": "not found"}))
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                _ = (format, args)
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = self._server.server_address[1]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-        return f"http://127.0.0.1:{port}"
-
-    def __exit__(self, *exc: object) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-
-
-class PMTrackTestBase(unittest.TestCase):
-    """Shared temporary workspace and CLI runner harness without test methods."""
+class BaseV2TestCase(unittest.TestCase):
+    """Isolated temp workspace with dedicated SWARM_TEAMWORK_GUARDS_PATH and zero bytecode."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.state_file = self.root / "schedule.json"
-        self.log_dir = self.root / "logs"
-        self.progress_file = self.root / "PROGRESS.md"
-        self._prev_guards_path = os.environ.get("SWARM_TEAMWORK_GUARDS_PATH")
-        self._prev_locale = os.environ.pop("SWARM_TEAMWORK_LOCALE", None)
-        self._prev_system_locale = os.environ.pop("SWARM_TEAMWORK_SYSTEM_LOCALE", None)
-        os.environ["SWARM_TEAMWORK_GUARDS_PATH"] = str(self.root / "runtime-guards.json")
+        self._tmp = tempfile.TemporaryDirectory(prefix="st_v2_test_")
+        self.root = Path(self._tmp.name).resolve()
+        self.art = self.root / "art"
+        self.repo = self.root / "repo"
+        self.guards_dir = self.root / "guards"
+        self.art.mkdir(parents=True, exist_ok=True)
+        self.repo.mkdir(parents=True, exist_ok=True)
+        self.guards_dir.mkdir(parents=True, exist_ok=True)
+        self.sched = self.art / "schedule.json"
+        self.guards_path = self.guards_dir / "runtime-guards.json"
 
     def tearDown(self) -> None:
-        if self._prev_guards_path is None:
-            os.environ.pop("SWARM_TEAMWORK_GUARDS_PATH", None)
-        else:
-            os.environ["SWARM_TEAMWORK_GUARDS_PATH"] = self._prev_guards_path
-        if self._prev_locale is None:
-            os.environ.pop("SWARM_TEAMWORK_LOCALE", None)
-        else:
-            os.environ["SWARM_TEAMWORK_LOCALE"] = self._prev_locale
-        if self._prev_system_locale is None:
-            os.environ.pop("SWARM_TEAMWORK_SYSTEM_LOCALE", None)
-        else:
-            os.environ["SWARM_TEAMWORK_SYSTEM_LOCALE"] = self._prev_system_locale
         self._tmp.cleanup()
 
-    def run_cli(self, *args: str, file_after: bool = False) -> tuple[int, str, str]:
-        """Run pm_track.main in-process and capture (exit_code, stdout, stderr)."""
-        if file_after:
-            argv = [*args, "--file", str(self.state_file)]
-        else:
-            argv = ["--file", str(self.state_file), *args]
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            try:
-                code = pm_track.main(argv)
-            except SystemExit as exc:
-                code = int(exc.code) if isinstance(exc.code, int) else 1
-        return code, out_buf.getvalue(), err_buf.getvalue()
+    def make_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["SWARM_TEAMWORK_GUARDS_PATH"] = str(self.guards_path)
+        if extra:
+            env.update(extra)
+        return env
 
-    def load_state(self) -> dict[str, Any]:
-        return json.loads(self.state_file.read_text(encoding="utf-8"))
+    def run_cli(
+        self, *args: str, use_sched: bool = True, env_extra: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, "-B", str(PM_TRACK)]
+        if use_sched:
+            cmd.extend(["-f", str(self.sched)])
+        cmd.extend(args)
+        return subprocess.run(
+            cmd,
+            cwd=str(self.root),
+            env=self.make_env(env_extra),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
 
-    def init_default(
+    def run_plan(self, payload: dict[str, Any], *extra_args: str) -> subprocess.CompletedProcess[str]:
+        pfile = self.root / "plan_tx.json"
+        pfile.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return self.run_cli("plan", "--json", str(pfile), *extra_args)
+
+    def run_guard(self, payload: dict[str, Any] | str) -> dict[str, Any]:
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SWARM_GUARD)],
+            input=raw,
+            cwd=str(self.root),
+            env=self.make_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"swarm_guard rc={proc.returncode} stderr={proc.stderr}")
+        return json.loads(proc.stdout.strip())
+
+    def init_git_repo(self) -> str:
+        env = dict(os.environ, GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.com", GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.com")
+        for gargs in (["init", "-b", "main"], ["config", "core.autocrlf", "false"]):
+            subprocess.run(["git", "-C", str(self.repo), *gargs], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (self.repo / "src").mkdir(parents=True, exist_ok=True)
+        (self.repo / "src" / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (self.repo / "frozen.txt").write_text("do not modify\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "initial"], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        sha = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], env=env, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+        return sha
+
+    def write_chunked_transcript(
         self,
-        depth: int = 3,
-        wip_author: int = 2,
-        wip_review: int = 1,
-        integrity_mode: str = "demo",
+        brain_root: Path,
+        conv_id: str,
+        records: list[dict[str, Any]],
+        *,
+        compact: bool = False,
+        chunk_bytes: int = 80,
     ) -> None:
-        code, _, err = self.run_cli(
-            "init", "--project", "DemoApp",
-            "--depth", str(depth), "--wip-author", str(wip_author),
-            "--wip-review", str(wip_review), "--integrity-mode", integrity_mode,
-        )
-        self.assertEqual(code, 0, err)
+        sub = "chunks/transcript" if compact else "chunks/transcript_full"
+        cdir = brain_root / conv_id / ".system_generated" / "logs" / sub
+        cdir.mkdir(parents=True, exist_ok=True)
+        lines: list[bytes] = []
+        for rec in records:
+            r = dict(rec)
+            if compact and isinstance(r.get("tool_calls"), list):
+                enc_tcs = []
+                for tc in r["tool_calls"]:
+                    args = {k: json.dumps(v) for k, v in (tc.get("args") or {}).items()}
+                    enc_tcs.append({"name": tc["name"], "args": args})
+                r["tool_calls"] = enc_tcs
+            lines.append((json.dumps(r) + "\n").encode("utf-8"))
+        blob = b"".join(lines)
+        for idx, offset in enumerate(range(0, max(1, len(blob)), chunk_bytes)):
+            (cdir / f"{idx:08d}.jsonl").write_bytes(blob[offset : offset + chunk_bytes])
 
-    def complete_task(self, task_id: str, reviewer: str | None = None) -> None:
-        eff_reviewer = (
-            reviewer
-            if reviewer is not None
-            else f"crit-{pm_track.sanitize_filename_part(task_id).lower()}"
-        )
-        pass_cmd = f'"{sys.executable}" -B -c "print(\'ok\')"'
-        self.assertEqual(
-            self.run_cli(
-                "run-verify", "--task", task_id, "--cmd", pass_cmd,
-                "--log-dir", str(self.log_dir), "--label", "unit",
-            )[0],
-            0,
-        )
-        self.assertEqual(
-            self.run_cli(
-                "record-review", "--task", task_id, "--reviewer", eff_reviewer, "--result", "pass",
-            )[0],
-            0,
-        )
-        self.assertEqual(
-            self.run_cli("set-task-status", "--id", task_id, "--status", "done")[0],
-            0,
-        )
+    def write_members_json(self, members: dict[str, dict[str, str]]) -> None:
+        mpath = self.art / ".system_generated" / "swarm" / "members.json"
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        mpath.write_text(json.dumps({"members": members}, indent=2), encoding="utf-8")

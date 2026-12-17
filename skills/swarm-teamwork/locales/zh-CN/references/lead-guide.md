@@ -1,27 +1,28 @@
-# 波次负责人指南（v1.1.0）
+# 波次负责人指南（v2.0.0）
 
-适用于 `program-lead`、`orch-m{N}`、`lead-<area>` 或 Block B `coordinator`。运行 `pm_track.py <cmd> --help` 查看全部 40 条子命令；需求或核心目标修改须上报 `@coordinator`。
+适用于 `program-lead`、`orch-m{N}`、`lead-<area>` 与 Block B 阶段的 `coordinator`。通过 `pm_track.py <cmd> --help` 查看七条命令（`probe`、`plan`、`spawn`、`verify`、`gate`、`close-wave`、`view`）。需求与目标变更一律升级至 `@coordinator`。
 
-## 1. 规划与简报
+## 1. 滚动规划与派工
 
-- 使用 `pm_track.py view --active`（或 `--milestone`/`--task`）查看状态，替代直接读取完整 `schedule.json`。
-- 将计划视为可修订假设：仅细化当前活跃波次的具体任务，保持并行任务 `--files` 互不重叠（并行 A/B 探索使用 `--competitive-group <id>`），共享文件任务通过 `--deps` 排定先后。
-- 默认一任务一全新代理、一波次一全新负责人；结合 `validate` 复用指标与 `HANDOFF.md` 轮换长会话代理。
-- 在 `add-task` / `apply-plan` 中：多视角评审传入 `--review-lenses <csv>`，高风险任务传入 `--require-adversarial`，外部交付物传入 `--require-cold-review`，必检指标传入 `--required-metrics <csv>`，重算力串行化传入 `--resource-lock <name>`。
-- 通过 `set-metric --name <n> [--min <v>] [--max <v>]` 登记指标阈值（大型参数扫描或正/反适用域矩阵保留为目标仓库测试套件，经 `set-metric` 汇总）。先通过 `add-worker --task <tid>`（或 `apply-plan` 的 `workers` 数组）注册代理，再运行 `apply-plan --write-briefs`（任务 JSON 键 `external_deliverable`）或 `write-brief --external-deliverable` 生成简报，最后将返回的 `board_pointer` 传入 `swarm{action:"add"}` 派生代理。
-- 简报中直接引用契约或公式的精确位置，勿转述公式或索引规则；派发外部交付物简报前清除原始代码标识符、CSV 列名与非正式缩写。
-- 上游代码或求解器守恒探针通过，绝不免除下游后处理提取器、图表、表格或核心定量结论的直接原始数据与跨物理量交叉核验。
-- 将高风险数据或领域事实审计拆分为小型交付批次（每批派生全新 `verifier`，避免 1 名事实审计员被多名呈现视角评审员淹没）；初始审计简报中省略用户怀疑的子集，使未提及输出获得同等审查。
+- 通过 `pm_track.py view --active`（`--milestone`、`--task`、`--stats`、`--validate`）查看状态，严禁直接通读 `schedule.json`。
+- 将计划视为可修订假设：只细化当前活跃波次，保持并行任务的 `files` 作用域互不重叠（A/B 对照方案使用 `competitive_group`），共享文件通过 `deps` 串行化。
+- 通过 `pm_track.py plan --json <json|file>` 一次性配置任务（`review_lenses`、`required_metrics`、`resource_lock`、`require_adversarial`、`require_cold_review`）、指标边界（`metrics`）以及 `code_roots` / `frozen_paths`。
+- 通过 `pm_track.py spawn` 原子完成代理注册、盲审匿名暂存（`--sources`）与本地化简报生成，并将返回的 `board_pointer` 传入 `swarm{action:"add"}`。每个波次固定派生全新 `monitor-m{N}`。
+- 严格遵守按角色拆分的确定性复用边界：评审角色禁止跨任务或跨视角复用；实现者仅允许在同一波次中存在 `files` 作用域重叠或直接 `deps` 依赖时串行复用，禁止跨波次复用，触发架构挑战并解除后强制更换新实现者。
+- 简报须原样引用契约与公式定位，不得自行转述公式或索引规则；对外交付任务简报须剔除内部代码变量名、原始 CSV 列名与工程缩写。
+- 上游求解器或代码级守恒测试通过，绝不能豁免下游提取脚本、图表、表格或核心结论接受原始数据与跨观测量交叉核验。
+- 重物理或领域真值审计按算例或图组分片派审（每片配一名全新 `verifier`）；初始简报保持中性，不预先点出用户怀疑的子集，确保全部算例接受同等审视。
 
-## 2. 评审、架构挑战与合入
+## 2. 验证、评审与架构挑战
 
-- 收到 `FAIL` 时运行 `record-review --result fail`，用 `add-issue --blocking` 记录阻塞缺陷，并将第 1 轮局部修复派回 `@<author>`；修复轮复审须附带对核心定量输出的独立抽检，不得仅核对前序缺陷清单。
-- 收到实现者因假设证伪或缺失依赖上报的 `[blocked]` 时，修订任务或契约（`update-task`、`add-task`、`cancel-task`、`drop-milestone`、`set-task-status --reopen --reason`），或在怀疑需求与现实冲突时派生只读 `challenger`，切勿强推原简报。
-- 触发 `needs_arch_challenge` 或 `[blocked]` 现实冲突时派生全新 `challenger`，审阅其报告并运行 `resolve-challenge --decision <continue|replan|escalate-user>`（选 `replan` 时先更新契约或任务；选 `escalate-user` 须附 `--review-file`，并锁定 `awaiting_user_decision` 交由 `@coordinator` 上报用户）。
-- 合入前确认 `git status --short` 干净，合入提交以推进 `HEAD`，运行 `run-verify --check-files --check-code [--resource-lock <name>]`（重型构建或求解器可选）后执行 `complete-task`。
+- 通过 `pm_track.py verify --task <tid>` 运行或登记任务测试、对抗探针与 `--resource-lock` 重算力互斥锁。
+- 收到 `FAIL` 时运行 `pm_track.py gate --task <tid> --reviewer <w> --result fail`，通过 `plan` 登记阻塞问题，将首轮修复路由回 `@<author>`；修复轮须独立抽检核心定量输出，不能只盯前序缺陷。
+- 收到 `[blocked]` 时通过 `plan` 修订任务或契约，或派生全新只读 `challenger`，严禁硬推失效简报。
+- 触发 `needs_arch_challenge` 或需求与现实冲突时，派生全新 `challenger` 并执行 `pm_track.py gate --task <tid> --challenger <w> --decision <continue|replan|escalate-user> --reason <text>`：`replan` 须更换新实现者，`escalate-user`（须附 `--review-file`）立即停止绕过并升级至 `@coordinator`。
+- 结项前通过 `pm_track.py verify --task <tid> --check-files` 校验文件作用域（跨 `git`、`fs`、`none` 全模式核验 `frozen_paths` 哈希）、运行 `pm_track.py verify --check-code --diagnose`，并通过 `pm_track.py gate --task <tid> --reviewer <w> --result pass --complete` 原子结项。
 
-## 3. 清理、关闭波次与配额恢复
+## 3. 波次关闭与配额调度
 
-- 关闭波次前运行 `check-code --diagnose`，删除死代码并清理无意重复，不强行制造生硬抽象。
-- 在 `DECISIONS.md` 与 `CONTRACTS.md` 中为波次相关小节添加 `## [<mid>]` 前缀，以便 `close-milestone --id <mid> --seq <seq> --close-wave` 自动归档已关闭波次小节；自底向上销毁波次代理与 `monitor-m{N}` 并登记 `kill-worker`。
-- 切勿因配额限制销毁代理。待其进入 `waiting` 后调用 `swarm{action:"model"}` 并运行 `switch-model`。余量 `<= 5%` 时运行 `check-quota`，遇到 HTTP 429 时运行 `vendor-cooldown`；所有供应商均处于冷却期时发布附带 UTC 恢复时间的暂停通知。
+- 在 `DECISIONS.md` 与 `CONTRACTS.md` 中使用 `## [<mid>]` 标题前缀以便自动归档。
+- 自底向上销毁本波次全部代理与 `monitor-m{N}`（`swarm{action:"kill"}` + `pm_track.py spawn --worker <csv> --kill`），再运行 `pm_track.py close-wave --milestone <mid> --seq <seq>`（单调递增波次序号）完成宿主日志审计、`frozen_paths` 复核、成本回填、`archive/<mid>/schedule_slice.json` 归档及 `HANDOFF.md`、`PROGRESS.md` 渲染。
+- 严禁因配额不足销毁 `in_progress` 代理。通过 `pm_track.py probe --models-json <json> --check-quota` 检查配额；在代理 `waiting` 时通过 `swarm{action:"model"}` + `pm_track.py spawn --worker <w> --switch-model <m> --reason <text>` 切换模型，遇 429 通过 `plan`（`vendor_cooldowns`）登记冷却，全厂商耗尽时按 UTC 恢复时间暂停。

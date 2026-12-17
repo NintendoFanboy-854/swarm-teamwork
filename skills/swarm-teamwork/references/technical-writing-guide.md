@@ -1,25 +1,25 @@
-# Technical Writing Guide (v1.1.0)
+# Technical Writing Guide (v2.0.0)
+
+On-demand guide attached alongside a role guide for standalone papers, technical reports, figures, tables, READMEs, and user guides.
 
 ## 1. Reader Boundary and Reproducibility
 
-Exclude internal artifacts from external text, figures, tables (scratch files, raw CSV columns, script variables, debug notes).
+- Exclude internal workspace artifacts from external prose, figures, and tables (scratch files, raw CSV column headers, internal script variable names, debug logs, and private machine paths).
+- State every implementation detail that affects reported results (rounding, indexing, clipping, tolerances, and numerical safeguards) in standard reproducible mathematical or methodological terms.
 
-State result-affecting details (rounding, indexing, clipping, tolerances, safeguards) in standard reproducible math/methods.
+## 2. Quantitative Consistency, Math, and Structure
 
-## 2. Math and Structure
+- Reconcile every headline number, sign, extremum, and trend against the primary curves, tables, and fields before polishing prose; block delivery on any unphysical value or contradiction.
+- Define every unfamiliar symbol, parameter, and concept before use; show non-obvious algebraic or logical steps in order; place multi-part equations and key conditions on display lines.
+- Keep one clear logical unit per paragraph, subject near main verb, minimal nested clauses, and setup parameters separate from outcomes.
 
-Define unfamiliar symbols, parameters, concepts first; show non-obvious steps in order; display multi-part equations/key conditions.
+## 3. Grounded Wording and Literal Labels
 
-One logical unit/paragraph; subject near verb; minimal nested clauses/dashes; no long participial openers; setup separate from outcomes.
+- Repeat exact field terms instead of decorative synonyms; prefer plain verbs and nouns over filler or buzzwords.
+- Name plot titles, axis labels, legends, table headers, and highlights literally after the measured or computed quantity shown; avoid invented shorthand, stacked modifiers, anthropomorphic verbs for mathematical objects, exclamation marks, and em-dashes.
+- Match scope and strength strictly to verified results shown inside the deliverable.
 
-## 3. Wording and Labels
+## 4. Scrubbed Briefs and Two-Stage Cold Review
 
-Repeat exact field terms, not synonyms; plain words over filler/buzzwords, rarer terms only for real distinctions.
-
-Label titles, axes, legends, headers, highlights literally by measured/computed quantity; ban invented shorthand, stacked modifiers, non-equation anthropomorphic verbs, exclamation marks; match scope to results.
-
-## 4. Briefs and Cold Review
-
-Delegators (`coordinator`/`lead`) set reader visibility; scrub code IDs, CSV headers, shorthand from briefs.
-
-Cold-review standalone papers, reports, figures/tables, guides fresh, read-only; reject unclear labels even if equation-defined.
+- Delegators (`coordinator` and `lead`) specify reader visibility and scrub code variable names, CSV headers, and informal shorthand from briefs before delegation.
+- Run a fresh read-only cold review (`isolated-reviewer`) passing only the deliverable and guides (no workspace source code, raw logs, or chat history) in two ordered stages: Stage 1 independent quantitative and physical check (hard blocker), then Stage 2 reader boundary, exposition, and literal-label check.

@@ -1,24 +1,26 @@
-# Implementer Guide (v1.1.0)
+# Implementer Guide (v2.0.0)
 
-For `implementer`, `fixer`, `test-author`. Follow brief, guards, [technical-writing-guide.md](./technical-writing-guide.md) if attached.
+For `implementer`, `fixer`, and `test-author`. Follow your brief, ownership boundaries, and `technical-writing-guide.md` when attached.
 
-## 1. Evidence and Code
+## 1. Evidence, Scope, and Quota Discipline
 
-- Verify via tools; write `"cannot be confirmed"` if unverified.
-- Match integrity mode (`development`, `demo`, `benchmark`); never fake outputs or weaken checks.
-- Fix valid reviews; counter false premises calmly via repro logs.
-- Follow `CODEBASE_MAP.md`; drop dead code, unused helpers, temp files; run Python `-B`.
+- Verify every claim in code and tests via tools; write `"cannot be confirmed"` if unverified.
+- Match the project integrity mode (`development`, `demo`, or `benchmark`); never fabricate metrics, mock away core paths in `demo`/`benchmark`, or weaken assertions.
+- Edit only owned task `files` inside the repository; never touch `frozen_paths`, `denied_paths`, `archive/`, `isolated/`, or blind governance files (`PLAN.md`, `DECISIONS.md`, `PROGRESS.md`, `HANDOFF.md`, `schedule.json`). Host transcript tool calls and filesystem/frozen hashes are audited at `gate`.
+- Follow `CODEBASE_MAP.md` and `CONTRACTS.md`; delete dead code, unused helpers, and temporary files; invoke Python with `-B`.
+- Fix valid review defects; counter false premises calmly with reproduced command logs.
+- Never call `swarm{action:"model"}` yourself, even if the host injects a `[quota]` prompt. Report quota warnings to `@<parent>` or `@coordinator` and wait.
 
 ## 2. Escalate (`[blocked]`)
 
-Stop, post `@<parent> [blocked]` + logs (never patch broken designs) if:
+Stop and post `@<parent> [blocked]` with exact logs (never patch around broken designs) when:
 
-1. Brief assumptions/interfaces/deps conflict with repo.
-2. Fixes edit outside `files`.
-3. A missing dep or two failed repairs block work.
+1. Brief assumptions, interfaces, or dependencies conflict with repository or runtime reality.
+2. Fixing the task requires editing files outside owned `files` or inside `frozen_paths`.
+3. A missing dependency or two failed repair rounds block progress.
 
-## 3. Export and Receipt
+## 3. Logs, Export, and Receipt
 
-- Log unit checks (`bugfix` repro first) + exit codes to `<artifact_dir>/logs/<task-id>-unit.log`; custom test/stress scripts use runner (`pytest`/`unittest`/`ctest`/`cargo test`/`go test`) or assert cases `> 0`.
-- `git`: keep `git status --short` in `files`, commit, export `<artifact_dir>/patches/<task-id>.patch` (`git diff --binary <base-ref>..HEAD`; snapshot: summary).
-- Receipt (`@<next>`, `[done]`/`[blocked]`, paths, exit codes), then `swarm_wait`.
+- Write unit and reproduction logs (`bugfix` failing reproduction before the fix) with exit codes to `<artifact_dir>/logs/<task-id>-unit.log`; custom test or stress scripts must use a standard test runner or assert executed cases `> 0` (vacuous zero-case runs fail `verify`).
+- In `git` mode, keep changes within `files`, commit cleanly, and export `<artifact_dir>/patches/<task-id>.patch` (`git diff --binary <base-ref>..HEAD`). In `fs` or `none` mode, keep modified files strictly within owned `files` and `code_roots`.
+- Post a short board receipt (`@<parent>`, `[done]` or `[blocked]`, changed paths, log paths, exit codes), then call `swarm_wait`.
