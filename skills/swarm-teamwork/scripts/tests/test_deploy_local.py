@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 def _load_deploy_module():
@@ -131,6 +132,56 @@ class TestDeployLocal(unittest.TestCase):
                 (repo_root / "skills/swarm-teamwork/scripts/run_guard.cmd").read_bytes(),
             )
 
+            leftovers = [
+                p.name
+                for p in parent.iterdir()
+                if p.name.startswith(".swarm-teamwork-stage-")
+                or p.name.startswith(".swarm-teamwork-prev-")
+            ]
+            self.assertEqual(leftovers, [])
+
+    def test_apply_falls_back_to_in_place_sync_when_windows_locks_target_rename(self) -> None:
+        repo_root, _script_path, mod = _load_deploy_module()
+        rel_files = mod.collect_runtime_bundle(repo_root)
+        expected = set(rel_files)
+
+        with tempfile.TemporaryDirectory(prefix="st_deploy_inplace_") as tmp:
+            parent = Path(tmp)
+            target = parent / "swarm-teamwork"
+            obsolete_dir = target / "skills" / "swarm-teamwork" / "obsolete_dir"
+            obsolete_dir.mkdir(parents=True, exist_ok=True)
+            stale_file = obsolete_dir / "old_mod.py"
+            stale_file.write_text("# stale\n", encoding="utf-8")
+            (target / "plugin.json").write_text('{"name":"swarm-teamwork","version":"1.1.0"}\n', encoding="utf-8")
+
+            orig_rename = Path.rename
+
+            def _locked_rename(self_path: Path, new_target: Path) -> Path:
+                if self_path.resolve() == target.resolve():
+                    err = PermissionError(13, "Access is denied")
+                    err.winerror = 5
+                    raise err
+                return orig_rename(self_path, new_target)
+
+            with (
+                mock.patch.object(mod, "_IS_WINDOWS", True),
+                mock.patch.object(Path, "rename", autospec=True, side_effect=_locked_rename),
+            ):
+                strategy = mod.apply_bundle(repo_root, rel_files, target)
+
+            self.assertEqual(strategy, "in-place-sync")
+            self.assertFalse(stale_file.exists())
+            self.assertFalse(obsolete_dir.exists())
+            deployed_files = {
+                p.relative_to(target).as_posix()
+                for p in target.rglob("*")
+                if p.is_file()
+            }
+            self.assertEqual(deployed_files, expected)
+            self.assertEqual(
+                json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"],
+                "2.0.0",
+            )
             leftovers = [
                 p.name
                 for p in parent.iterdir()

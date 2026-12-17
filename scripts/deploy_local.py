@@ -15,6 +15,8 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
+_IS_WINDOWS = os.name == "nt"
+
 _RUNTIME_ROOT_FILES: tuple[str, ...] = (
     "plugin.json",
     "README.md",
@@ -186,8 +188,64 @@ def compute_target_diff(
     return sorted(would_add), sorted(would_update), sorted(would_prune), total_bytes
 
 
-def apply_bundle(repo_root: Path, rel_files: list[str], target_dir: Path) -> None:
-    """Stage the runtime bundle into a sibling directory and swap it atomically into target_dir."""
+def _sync_in_place(stage_dir: Path, rel_files: list[str], target: Path) -> None:
+    """Update target in place via atomic per-file replacement when Windows locks directory rename."""
+    target.mkdir(parents=True, exist_ok=True)
+    expected_set = set(rel_files)
+    pid = os.getpid()
+
+    # Write payload files before root manifests (hooks.json, plugin.json) so hooks never see missing targets.
+    ordered_files = sorted(
+        rel_files,
+        key=lambda rel: (1 if rel in _RUNTIME_ROOT_FILES else 0, rel),
+    )
+    for rel in ordered_files:
+        src = stage_dir / rel
+        dst = target / rel
+        src_bytes = src.read_bytes()
+        if dst.is_file() and not dst.is_symlink():
+            try:
+                if dst.read_bytes() == src_bytes:
+                    continue
+            except OSError:
+                pass
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dst = dst.parent / f".{dst.name}.tmp.{pid}"
+        try:
+            tmp_dst.write_bytes(src_bytes)
+            if dst.suffix.lower() == ".sh":
+                try:
+                    os.chmod(tmp_dst, 0o755)
+                except OSError:
+                    pass
+            os.replace(tmp_dst, dst)
+        finally:
+            if tmp_dst.exists():
+                try:
+                    tmp_dst.unlink()
+                except OSError:
+                    pass
+
+    # Prune obsolete files and empty directories bottom-up without touching the watched root directory.
+    for dirpath, dirnames, filenames in os.walk(target, topdown=False, followlinks=False):
+        cur = Path(dirpath)
+        for fname in filenames:
+            fpath = cur / fname
+            if fpath.is_symlink():
+                continue
+            rel = fpath.relative_to(target).as_posix()
+            if rel not in expected_set:
+                fpath.unlink()
+        if cur != target:
+            try:
+                if not any(cur.iterdir()):
+                    cur.rmdir()
+            except OSError:
+                pass
+
+
+def apply_bundle(repo_root: Path, rel_files: list[str], target_dir: Path) -> str:
+    """Stage the runtime bundle into a sibling directory and swap it into target_dir."""
     root = repo_root.resolve()
     target = target_dir.resolve()
     if target == root or target.is_relative_to(root) or root.is_relative_to(target):
@@ -222,7 +280,13 @@ def apply_bundle(repo_root: Path, rel_files: list[str], target_dir: Path) -> Non
 
         had_existing = target.exists()
         if had_existing:
-            target.rename(backup_dir)
+            try:
+                target.rename(backup_dir)
+            except OSError as exc:
+                if not _IS_WINDOWS or getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                _sync_in_place(stage_dir, rel_files, target)
+                return "in-place-sync"
         try:
             stage_dir.rename(target)
         except Exception:
@@ -231,6 +295,7 @@ def apply_bundle(repo_root: Path, rel_files: list[str], target_dir: Path) -> Non
             raise
         if backup_dir.exists():
             shutil.rmtree(backup_dir)
+        return "atomic-swap"
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -278,8 +343,9 @@ def main(argv: list[str] | None = None) -> int:
         would_add, would_update, would_prune, total_bytes = compute_target_diff(
             repo_root, rel_files, target_dir
         )
+        deploy_strategy: str | None = None
         if args.apply:
-            apply_bundle(repo_root, rel_files, target_dir)
+            deploy_strategy = apply_bundle(repo_root, rel_files, target_dir)
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -298,6 +364,8 @@ def main(argv: list[str] | None = None) -> int:
         "would_update": would_update,
         "would_prune": would_prune,
     }
+    if deploy_strategy is not None:
+        report["deploy_strategy"] = deploy_strategy
     print(json.dumps(report, indent=2))
     return 0
 
