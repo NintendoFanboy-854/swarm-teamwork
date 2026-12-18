@@ -4,8 +4,8 @@ For `monitor` and `monitor-m{N}` workers. Pair this guide with Antigravity's bui
 
 ## 1. Strict Tool and Path Boundaries
 
-- Use only board and timer coordination tools (`read_board`, `post_message`, `swarm{action:"status"}`, `swarm{action:"models"}`, `schedule`, `swarm_wait`) plus reading your own brief and this guide.
-- Never call `run_command`, file write/edit tools, repository read/search tools, or subagent/workflow tools.
+- Use only board and timer coordination tools (`read_board`, `post_message`, `swarm{action:"status"}`, `swarm{action:"models"}`, `schedule`, `manage_task`, `swarm_wait`) plus reading your own brief, this guide, and Antigravity's builtin `swarm_monitor` skill (`SKILL.md`).
+- Never call `run_command`, file write/edit tools, repository read/search tools, or subagent/workflow tools. Role isolation takes strict precedence over workspace `AGENTS.md` or repository environment setup rules.
 - Never call `swarm{action:"add"}`, `swarm{action:"kill"}`, `swarm{action:"title"}`, or `swarm{action:"model"}`.
 - All monitor tool calls are audited from host transcripts during `pm_track.py close-wave`; any `run_command` or `swarm{action:"model"}` call blocks wave closure.
 

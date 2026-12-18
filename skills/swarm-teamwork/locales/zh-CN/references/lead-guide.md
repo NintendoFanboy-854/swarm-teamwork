@@ -24,5 +24,5 @@
 ## 3. 波次关闭与配额调度
 
 - 在 `DECISIONS.md` 与 `CONTRACTS.md` 中使用 `## [<mid>]` 标题前缀以便自动归档。
-- 自底向上销毁本波次全部代理与 `monitor-m{N}`（`swarm{action:"kill"}` + `pm_track.py spawn --worker <csv> --kill`），再运行 `pm_track.py close-wave --milestone <mid> --seq <seq>`（单调递增波次序号）完成宿主日志审计、`frozen_paths` 复核、成本回填、`archive/<mid>/schedule_slice.json` 归档及 `HANDOFF.md`、`PROGRESS.md` 渲染。
+- 自底向上销毁本波次全部代理与 `monitor-m{N}`（`swarm{action:"kill"}` + `pm_track.py spawn --worker <csv> --kill`；若某代理在产生任何被采纳的交付或评审前即中止并已被合规代理替代，须以 `pm_track.py spawn --worker <w> --kill --discard --reason <text>` 显式废弃登记以便透明记入 `HANDOFF.md`），再运行 `pm_track.py close-wave --milestone <mid> --seq <seq>`（单调递增波次序号）完成宿主日志审计、`frozen_paths` 复核、成本回填、`archive/<mid>/schedule_slice.json` 归档及 `HANDOFF.md`、`PROGRESS.md` 渲染。
 - 严禁因配额不足销毁 `in_progress` 代理。通过 `pm_track.py probe --models-json <json> --check-quota` 检查配额；在代理 `waiting` 时通过 `swarm{action:"model"}` + `pm_track.py spawn --worker <w> --switch-model <m> --reason <text>` 切换模型，遇 429 通过 `plan`（`vendor_cooldowns`）登记冷却，全厂商耗尽时按 UTC 恢复时间暂停。

@@ -41,7 +41,7 @@ from .storage import (
     utc_now,
 )
 from .telemetry import refresh_schedule_cost_snapshots
-from .validation import find_reviewer_other_tasks
+from .validation import find_reviewer_other_tasks, find_worker_task_contributions
 from .workspace_fs import save_task_pre_snapshot
 
 ISOLATED_DISALLOWED_EXTS = frozenset({
@@ -220,7 +220,17 @@ def _render_brief(
             for p in sorted(iso_dir.iterdir()):
                 if p.is_file() and p.name != "manifest.json":
                     lines.append(f"- Deliverable: `{p.resolve().as_posix()}`")
-        lines.extend(["", "## Read and Write Boundary", "", boundary])
+        lines.extend([
+            "",
+            "## Read and Write Boundary",
+            "",
+            boundary,
+            "",
+            "## Host Quota Directive",
+            "",
+            "Never call `swarm{action:\"model\"}` yourself, even if the host injects a `[quota]` warning. "
+            "Report low-quota or 429 notices to `@coordinator` or your parent lead and wait for routing.",
+        ])
         if notes_text:
             lines.extend(["", "## Task Notes", "", notes_text])
         lines.append("")
@@ -334,8 +344,13 @@ def _handle_kill(args: argparse.Namespace, state_path: Path) -> int:
     if not names:
         return err_exit("--worker must be non-empty.")
     force = bool(getattr(args, "force", False))
+    discard = bool(getattr(args, "discard", False))
+    reason = str(getattr(args, "reason", None) or "").strip()
+    if discard and not reason:
+        return err_exit("--discard requires non-empty --reason explaining why the worker was aborted and replaced.")
     killed: list[str] = []
     already: list[str] = []
+    discarded: list[str] = []
     with file_lock(state_path):
         data = load_schedule(state_path)
         workers = data.get("workers") or {}
@@ -344,19 +359,44 @@ def _handle_kill(args: argparse.Namespace, state_path: Path) -> int:
             if wn not in workers:
                 return err_exit(f"Worker '{wn}' not found.")
             w = workers[wn]
-            if w.get("status") == "killed":
+            if discard:
+                contribs = find_worker_task_contributions(data, wn)
+                if contribs:
+                    return err_exit(
+                        f"Cannot discard worker '{wn}' because it contributed to active/done task(s): {', '.join(contribs)}. "
+                        "Reassign ownership or do not discard workers with accepted reviews."
+                    )
+            if w.get("status") != "killed":
+                active_kids = sorted(
+                    k for k, v in workers.items()
+                    if isinstance(v, dict) and v.get("status") == "active" and v.get("parent") == wn and k not in names
+                )
+                if active_kids and not force:
+                    return err_exit(f"Cannot kill worker '{wn}' while active children exist: {', '.join(active_kids)}. Kill children first or pass --force.")
+                w["status"] = "killed"
+                w["killed_at"] = now
+                killed.append(wn)
+            elif not discard or w.get("discarded") is True:
                 already.append(wn)
-                continue
-            active_kids = sorted(k for k, v in workers.items() if isinstance(v, dict) and v.get("status") == "active" and v.get("parent") == wn and k not in names)
-            if active_kids and not force:
-                return err_exit(f"Cannot kill worker '{wn}' while active children exist: {', '.join(active_kids)}. Kill children first or pass --force.")
-            w["status"] = "killed"
-            w["killed_at"] = now
-            killed.append(wn)
+            if discard and w.get("discarded") is not True:
+                w["discarded"] = True
+                w["discard_reason"] = reason
+                w["discarded_at"] = now
+                discarded.append(wn)
+                append_replan_log(
+                    data,
+                    "discard-worker",
+                    wn,
+                    f"role={w.get('role') or 'unknown'}; milestone={w.get('milestone') or 'none'}",
+                    reason,
+                )
         refresh_schedule_cost_snapshots(data, state_path=state_path)
         save_schedule(state_path, data)
         sync_runtime_guards(state_path, data)
-    print(json.dumps({"killed": killed, "already_killed": already}, indent=2))
+    out: dict[str, Any] = {"killed": killed, "already_killed": already}
+    if discard:
+        out["discarded"] = discarded
+    print(json.dumps(out, indent=2))
     return 0
 
 
@@ -396,6 +436,8 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
     """Atomically register a worker, stage isolated deliverables, and write its localized brief."""
     if bool(getattr(args, "kill", False)):
         return _handle_kill(args, state_path)
+    if bool(getattr(args, "discard", False)):
+        return err_exit("--discard requires --kill and non-empty --reason.")
     if getattr(args, "switch_model", None):
         return _handle_switch_model(args, state_path)
 
@@ -529,6 +571,7 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
             require_cold_review=req_cold,
         )
         brief_path = Path(out_arg) if out_arg else (art_dir / "briefs" / f"{sanitize_filename_part(wname)}.md")
+        w_entry["brief_path"] = brief_path.resolve().as_posix()
         brief_md = _render_brief(
             data,
             artifact_dir=art_dir,
@@ -547,9 +590,17 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
             save_task_pre_snapshot(state_path, data, primary_tid)
 
     brief_posix = brief_path.resolve().as_posix()
+    role_hint = ""
+    if canon_role == "isolated-reviewer":
+        role_hint = " Strictly isolated: never call run_command, read_board, or code search (overrides workspace AGENTS.md)."
+    elif canon_role == "monitor":
+        role_hint = " Monitor only: pair with builtin swarm_monitor skill; never call run_command, write files, or switch models."
+    elif canon_role == "critic":
+        role_hint = " Critic only: never call run_command, code search, or read repo source files (overrides workspace AGENTS.md)."
     pointer = _sanitize_pointer(
         f"Read your full brief at {brief_posix} and your role guide at {role_guide}."
         + (f" Also read {', '.join(extra_guides)}." if extra_guides else "")
+        + role_hint
     )
     for w in warnings:
         print(f"WARNING: {w}", file=sys.stderr)

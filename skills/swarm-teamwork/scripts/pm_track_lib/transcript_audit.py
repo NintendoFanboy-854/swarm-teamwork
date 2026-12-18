@@ -359,6 +359,33 @@ def _is_under_any(target: Path, roots: list[Path]) -> bool:
     return any(target == r or target.is_relative_to(r) for r in roots)
 
 
+def _antigravity_app_data_dir() -> Path:
+    env_dir = str(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".gemini" / "antigravity").resolve()
+
+
+def _allowed_skill_roots(canon_role: str, repo_dir: Path | None, art_dir: Path) -> list[Path]:
+    """Return read-only global skill roots safe for restricted roles (never overlapping repo or artifacts)."""
+    app_data = _antigravity_app_data_dir()
+    cands: list[Path] = [
+        (Path.home() / ".agents" / "skills").resolve(),
+        (app_data / "skills").resolve(),
+    ]
+    if canon_role == "monitor":
+        cands.append((app_data / "builtin" / "skills" / "swarm_monitor").resolve())
+    safe: list[Path] = []
+    for cand in cands:
+        if cand == art_dir or cand.is_relative_to(art_dir) or art_dir.is_relative_to(cand):
+            continue
+        if repo_dir is not None and (cand == repo_dir or cand.is_relative_to(repo_dir) or repo_dir.is_relative_to(cand)):
+            continue
+        if cand not in safe:
+            safe.append(cand)
+    return safe
+
+
 def _resolve_denied_targets(
     data: dict[str, Any], worker_rec: dict[str, Any], repo_dir: Path | None
 ) -> tuple[list[str], list[Path]]:
@@ -464,18 +491,24 @@ def audit_worker_transcript(
                 if (norm := normalize_path(str(fp))):
                     owned_scopes.append(norm)
 
+    brief_override = str(worker_rec.get("brief_path") or "").strip()
+    skill_roots = _allowed_skill_roots(canon_role, repo_dir, art_dir)
+
     iso_allowed_reads: list[Path] = []
     if canon_role == "isolated-reviewer":
         raw_ar = list(worker_rec.get("allowed_read_paths") or []) + all_bundled_guide_paths(
             "verifier-guide.md", "technical-writing-guide.md"
         )
         raw_ar.append((art_dir / "briefs" / f"{safe_worker}.md").resolve().as_posix())
+        if brief_override:
+            raw_ar.append(brief_override)
         for tid in assigned_tids:
             raw_ar.append((isolated_root / sanitize_filename_part(tid)).resolve().as_posix())
             raw_ar.append((art_dir / "briefs" / f"{sanitize_filename_part(tid)}-isolated-reviewer.md").resolve().as_posix())
         for item in raw_ar:
             if (rp := _resolve_target(str(item), repo_dir)) is not None:
                 iso_allowed_reads.append(rp)
+        iso_allowed_reads.extend(skill_roots)
 
     critic_allowed_reads: list[Path] = []
     if canon_role == "critic":
@@ -486,7 +519,19 @@ def audit_worker_transcript(
             worker_tmp,
             *[Path(p) for p in all_bundled_guide_paths("verifier-guide.md", "technical-writing-guide.md")],
         ]
-        critic_allowed_reads = [p.resolve() for p in raw_cr]
+        if brief_override and (bp := _resolve_target(brief_override, repo_dir)) is not None:
+            raw_cr.append(bp)
+        critic_allowed_reads = [p.resolve() for p in raw_cr] + skill_roots
+
+    mon_allowed_reads: list[Path] = []
+    if canon_role == "monitor":
+        raw_mr = [
+            art_dir / "briefs" / f"{safe_worker}.md",
+            *[Path(p) for p in all_bundled_guide_paths("monitor-guide.md")],
+        ]
+        if brief_override and (bp := _resolve_target(brief_override, repo_dir)) is not None:
+            raw_mr.append(bp)
+        mon_allowed_reads = [p.resolve() for p in raw_mr] + skill_roots
 
     violations: list[str] = []
     checked = 0
@@ -547,12 +592,8 @@ def audit_worker_transcript(
                         if not _is_under_any(resolved, critic_allowed_reads):
                             violations.append(f"step {step}: critic read outside REQUEST/CODEBASE_MAP/guide allowlist: '{raw_p}'.")
                     elif canon_role == "monitor":
-                        allowed_mon = [
-                            art_dir / "briefs" / f"{safe_worker}.md",
-                            *[Path(p).resolve() for p in all_bundled_guide_paths("monitor-guide.md")],
-                        ]
-                        if not _is_under_any(resolved, allowed_mon):
-                            violations.append(f"step {step}: monitor read outside brief/guide allowlist: '{raw_p}'.")
+                        if not _is_under_any(resolved, mon_allowed_reads):
+                            violations.append(f"step {step}: monitor read outside brief/guide/skill allowlist: '{raw_p}'.")
                     elif spec.is_author:
                         if resolved == isolated_root or resolved.is_relative_to(isolated_root):
                             violations.append(f"step {step}: author role '{canon_role}' read isolated review path '{raw_p}'.")

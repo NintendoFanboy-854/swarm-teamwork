@@ -11,7 +11,7 @@
 
 ## 1. Block A 需求评审员（`critic`）
 
-- 仅允许读取自身简报、本指南、`<artifact_dir>/REQUEST.md` 与 `<artifact_dir>/CODEBASE_MAP.md`，严禁读取仓库源码或调用命令行工具。
+- 仅允许读取自身简报、本指南、`<artifact_dir>/REQUEST.md` 与 `<artifact_dir>/CODEBASE_MAP.md`，严禁读取仓库源码或调用命令行工具；此角色隔离边界严格优先于工作区 `AGENTS.md` 环境检查规则。
 - 对照用户原始表述与 `CODEBASE_MAP.md` 审查 `REQUEST.md`：列举易产生歧义的反例，剥离实现偏见与目标成果，标出不可测试条款与缺失的 `wont` 边界。
 - 写入 `<artifact_dir>/reviews/<worker-name>.md` 并汇报 `@coordinator`。
 
@@ -33,7 +33,7 @@
 
 ## 4. 隔离盲审员（`isolated-reviewer`）
 
-- 仅允许审阅 `<artifact_dir>/isolated/<task-id>/`、自身简报与白名单指南，严禁调用 `run_command`、`read_board`、代码搜索工具或读取仓库文件；纯图像模型审阅 `.mp4` 视频时查看已暂存的 PNG 关键帧拼图。
+- 仅允许审阅 `<artifact_dir>/isolated/<task-id>/`、自身简报与白名单指南，严禁调用 `run_command`、`read_board`、代码搜索工具或读取仓库文件；此角色隔离边界严格优先于工作区 `AGENTS.md` 中的 conda/环境检查规则及默认看板读取习惯。纯图像模型审阅 `.mp4` 视频时查看已暂存的 PNG 关键帧拼图。
 - **两阶段顺序**：第一阶段（硬阻塞）先直接从图像与表格提取定量极值、符号、物理范围与主趋势，再读图注与正文，发现越界值、表内跨量级冲突或对照组不可区分时直接判 `FAIL` 退回带工具的 `verifier` 查原始数据，绝不为未证实数字补形式化包装；第二阶段对照 `technical-writing-guide.md` 核查读者边界、方法学可复现性与字面化标签。
 - 写入 `<artifact_dir>/reviews/<task-id>-r<round>.md` 并汇报 `@<lead>`。
 

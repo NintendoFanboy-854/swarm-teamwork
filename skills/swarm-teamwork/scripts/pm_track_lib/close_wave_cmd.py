@@ -11,7 +11,7 @@ import shutil
 import sys
 from typing import Any
 
-from .roles import is_monitor_worker
+from .roles import ROLE_SPECS, canonicalize_role, is_monitor_worker
 from .storage import (
     atomic_write_text,
     emit_jit_hints,
@@ -42,13 +42,93 @@ from .telemetry import (
     refresh_schedule_cost_snapshots,
 )
 from .transcript_audit import audit_worker_transcript, discover_swarm_members
-from .validation import is_passing_verification, validate_schedule
+from .validation import (
+    find_worker_task_contributions,
+    is_passing_verification,
+    load_archived_records,
+    validate_schedule,
+)
 from .workspace_fs import verify_frozen_baseline
 
 _WAVE_H2_RE = re.compile(
     r"^##\s+(?:\[([A-Za-z0-9_-]+)\]|Wave\s+([A-Za-z0-9_-]+)\b|([A-Za-z0-9_-]+)\s*:)",
     re.IGNORECASE,
 )
+
+
+def _check_discarded_worker_exemption(
+    data: dict[str, Any], worker_name: str, worker_rec: dict[str, Any], mid: str
+) -> str | None:
+    """Verify fail-closed preconditions before exempting a discarded worker from wave-close audit blocking."""
+    if worker_rec.get("status") != "killed":
+        return "discarded worker must have status 'killed'"
+    if not str(worker_rec.get("discard_reason") or "").strip():
+        return "discarded worker is missing non-empty discard_reason"
+    contribs = find_worker_task_contributions(data, worker_name)
+    if contribs:
+        return f"discarded worker still referenced in active/done task(s): {', '.join(contribs)}"
+
+    canon_role = canonicalize_role(str(worker_rec.get("role") or ""), worker_name=worker_name)
+    spec = ROLE_SPECS.get(canon_role or "")
+    if spec is None:
+        return f"unknown worker role '{worker_rec.get('role')}'"
+
+    workers = data.get("workers") if isinstance(data.get("workers"), dict) else {}
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
+
+    def _is_clean_worker(name: str) -> bool:
+        clean = str(name or "").strip()
+        if not clean or clean == worker_name:
+            return False
+        rec = workers.get(clean)
+        return not (isinstance(rec, dict) and rec.get("discarded") is True)
+
+    if spec.requires_task:
+        for tid in worker_rec.get("assigned_tasks") or []:
+            t = tasks.get(str(tid))
+            if not isinstance(t, dict) or is_task_inactive(t):
+                continue
+            if spec.is_author:
+                if not _is_clean_worker(str(t.get("owner_worker") or "")):
+                    return f"task '{tid}' lacks a clean replacement owner_worker"
+            elif canon_role == "isolated-reviewer":
+                revs = t.get("reviews") or []
+                if not any(
+                    isinstance(r, dict)
+                    and r.get("result") == "pass"
+                    and r.get("reviewer_isolated") is True
+                    and _is_clean_worker(str(r.get("reviewer") or ""))
+                    for r in revs
+                ):
+                    return f"task '{tid}' lacks a clean passing isolated-reviewer replacement"
+            elif canon_role == "challenger":
+                if t.get("needs_arch_challenge") is True:
+                    return f"task '{tid}' still has unresolved architecture challenge"
+            elif spec.is_reviewer:
+                revs = t.get("reviews") or []
+                if not any(
+                    isinstance(r, dict)
+                    and r.get("result") == "pass"
+                    and _is_clean_worker(str(r.get("reviewer") or ""))
+                    for r in revs
+                ):
+                    return f"task '{tid}' lacks a clean passing reviewer replacement"
+        return None
+
+    has_replacement = False
+    for own, ow in workers.items():
+        if own == worker_name or not isinstance(ow, dict) or ow.get("discarded") is True:
+            continue
+        ow_role = canonicalize_role(str(ow.get("role") or ""), worker_name=own)
+        if ow_role != canon_role:
+            continue
+        ow_ms = str(ow.get("milestone") or "").strip()
+        if ow_ms == mid or (canon_role == "monitor" and is_monitor_worker(own, ow) and ow_ms in ("", mid)):
+            has_replacement = True
+            break
+    if not has_replacement:
+        return f"wave '{mid}' lacks a clean non-discarded '{canon_role}' replacement"
+    return None
 
 
 def _list_linked_worktrees(repo_dir: str | Path, ssh_host: str | None = None) -> list[str]:
@@ -283,6 +363,22 @@ def render_handoff_markdown(
         for v, cd in sorted(active_cds.items()):
             lines.append(f"- `{v}`: until `{cd.get('expires_at') or cd.get('until')}` ({cd.get('reason', '')})")
 
+    arch_workers, _, _ = load_archived_records(state_path=state_path)
+    discarded_rows: dict[str, dict[str, Any]] = {}
+    for src_w in (arch_workers, data.get("workers") or {}):
+        if isinstance(src_w, dict):
+            for wn, wr in src_w.items():
+                if isinstance(wr, dict) and wr.get("discarded") is True:
+                    discarded_rows[str(wn)] = wr
+    if discarded_rows:
+        lines.extend(["", "## Discarded Workers", ""])
+        for wn, wr in sorted(discarded_rows.items()):
+            viols = wr.get("discard_audit_violations") or []
+            lines.append(
+                f"- `{wn}` (`{wr.get('role', 'unknown')}`, milestone `{wr.get('milestone') or '-'}`): "
+                f"{wr.get('discard_reason', '')} (audit_violations={len(viols)})"
+            )
+
     lines.append("")
     return "\n".join(lines)
 
@@ -342,9 +438,11 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
         if active_wave_w:
             return err_exit(f"Cannot close milestone '{mid}': active wave worker(s) still running: {', '.join(active_wave_w)}.")
 
-        # Ground Truth A: audit wave non-task workers (monitor, explorer, critic, lead, final-auditor)
+        # Ground Truth A: audit wave workers (task and non-task) with explicit fail-closed discard handling
         disc, broot = discover_swarm_members(data, state_path=state_path, transcript_dir=tr_dir)
         transcript_audits: list[dict[str, Any]] = []
+        discarded_audits: list[dict[str, Any]] = []
+        discard_warnings: list[str] = []
         audit_failures: list[str] = []
         for wn, w in sorted(workers.items()):
             if not isinstance(w, dict):
@@ -355,8 +453,30 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
                     discovered_members=disc, brain_root=broot, require_transcript=req_tr,
                 )
                 transcript_audits.append(ares)
-                if ares["status"] == "failed":
+                if w.get("discarded") is True:
+                    w["discard_audit_violations"] = list(ares["violations"])
+                    if ares["status"] == "failed":
+                        exempt_err = _check_discarded_worker_exemption(data, wn, w, mid)
+                        if exempt_err is None:
+                            ares["status"] = "discarded_exempted"
+                            ares["discard_reason"] = str(w.get("discard_reason") or "")
+                            discard_warnings.append(
+                                f"[discarded-worker] '{wn}' ({ares['role']}) exempted with {len(ares['violations'])} "
+                                f"transcript violation(s); reason: {ares['discard_reason']}"
+                            )
+                        else:
+                            audit_failures.append(
+                                f"{wn}: discarded exemption rejected ({exempt_err}); "
+                                f"violations: {'; '.join(ares['violations'])}"
+                            )
+                    discarded_audits.append(ares)
+                elif ares["status"] == "failed":
                     audit_failures.extend(f"{wn}: {v}" for v in ares["violations"])
+                    if not find_worker_task_contributions(data, wn):
+                        audit_failures.append(
+                            f"{wn}: if aborted and cleanly replaced before contributing, retire via "
+                            f"'pm_track.py spawn --worker {wn} --kill --discard --reason <text>'."
+                        )
         if audit_failures:
             return err_exit("Wave close blocked by host transcript violations:\n" + "\n".join(f"  - {v}" for v in audit_failures))
 
@@ -396,6 +516,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
             state_path=state_path,
             transcript_dir=tr_dir,
         )
+        val_warns = [*discard_warnings, *val_warns]
         if val_errs:
             for e in val_errs:
                 print(f"Error: {e}", file=sys.stderr)
@@ -418,6 +539,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
         "progress_path": render_out.resolve().as_posix(),
         "catalog_updated": cat_path.as_posix(),
         "transcript_audits_count": len(transcript_audits),
+        "discarded_workers_audited": discarded_audits,
         "warnings": val_warns,
     }, indent=2))
     emit_jit_hints(data, context="close-wave", stream=sys.stderr)

@@ -4,8 +4,8 @@
 
 ## 1. 严格工具与路径边界
 
-- 仅允许使用看板与定时器协调工具（`read_board`、`post_message`、`swarm{action:"status"}`、`swarm{action:"models"}`、`schedule`、`swarm_wait`），以及读取自身简报与本指南。
-- 严禁调用 `run_command`、文件写入/编辑工具、仓库读取/搜索工具或子代理/工作流工具。
+- 仅允许使用看板与定时器协调工具（`read_board`、`post_message`、`swarm{action:"status"}`、`swarm{action:"models"}`、`schedule`、`manage_task`、`swarm_wait`），以及读取自身简报、本指南与 Antigravity 内置 `swarm_monitor` 技能（`SKILL.md`）。
+- 严禁调用 `run_command`、文件写入/编辑工具、仓库读取/搜索工具或子代理/工作流工具。角色隔离边界严格优先于工作区 `AGENTS.md` 或仓库环境检查规则。
 - 严禁调用 `swarm{action:"add"}`、`swarm{action:"kill"}`、`swarm{action:"title"}` 或 `swarm{action:"model"}`。
 - 全部监控员工具调用会在 `pm_track.py close-wave` 时通过宿主日志审计；任何 `run_command` 或 `swarm{action:"model"}` 调用都将阻塞波次关闭。
 

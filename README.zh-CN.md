@@ -56,10 +56,10 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 | :--- | :--- |
 | `probe` | 默认零副作用的环境探测、Python 路径缓存（`--write-python-path`）、顶层钩子自检（`--verify-hooks`）、schema v5 校验（`--check-schema`）及模型目录与配额同步（`--sync-models`、`--check-quota`）。除非显式指定 `--vcs git`，绝不调用 `git`。 |
 | `plan` | 单一原子声明式 JSON 事务（`--json`），统一完成初始化（`init`）、信源、指标边界、需求增改删（含因果 DAG 返工影响分析与 `--dry-run`）、里程碑（`user_check`、`confirm_before_activate`、`confirm_intent`）、`lock_request`（含带授权用户消息序号 `user_seq` 审计的 `amend_goal`）、任务、问题与 `vendor_cooldowns`。 |
-| `spawn` | 原子完成代理注册（`--tier` 由 `--parent` 确定性推导）、角色复用与厂商冷却校验、`isolated-reviewer` 匿名交付物暂存（含视觉与 `.mp4` 关键帧拼图校验）、本地化简报生成与单行 `board_pointer` 输出，以及 `--switch-model` 与批量 `--kill`。 |
+| `spawn` | 原子完成代理注册（`--tier` 由 `--parent` 确定性推导）、角色复用与厂商冷却校验、`isolated-reviewer` 匿名交付物暂存（含视觉与 `.mp4` 关键帧拼图校验）、本地化简报生成与单行 `board_pointer` 输出，以及 `--switch-model`、批量 `--kill` 与零贡献中止代理的 `--kill --discard --reason` 审计登记。 |
 | `verify` | 执行或登记任务测试与对抗探针，支持主机级 `--resource-lock` 重算力互斥锁、空洞零用例输出拦截、指标边界核验、`code_roots`/`frozen_paths`/Git 文件核验（`--check-files`），以及独立或任务级 `--check-code [--diagnose]` AST 诊断（支持本地与 `--ssh-host` 流式扫描）。 |
 | `gate` | 双地面真值提交门禁：按 `ROLE_SPECS` 审计代理宿主日志，并核验 `code_roots`/Git 作用域（`--check-files`）与常驻 `frozen_paths` `SHA-256`；记录多视角评审、裁决架构挑战（`continue`、`replan`、`escalate-user`）并原子完成任务结项（`--complete`）。 |
-| `close-wave` | 强制校验波次代理与 `monitor` 已销毁轮换，审计非任务波次代理宿主日志并复核 `frozen_paths`，回填 DAG 成本（`pass0`、`local_rework`、`escaped_rework`）与 `model-catalog.json` 经验统计，将已关波次归档压缩至 `archive/<milestone>/schedule_slice.json`，支持最终完工核验（`--check-completion`），并生成 `HANDOFF.md` 与 `PROGRESS.md`。 |
+| `close-wave` | 强制校验波次代理与 `monitor` 已销毁轮换，审计波次代理宿主日志（含 `--discard` 代理的闭环替代校验）并复核 `frozen_paths`，回填 DAG 成本（`pass0`、`local_rework`、`escaped_rework`）与 `model-catalog.json` 经验统计，将已关波次归档压缩至 `archive/<milestone>/schedule_slice.json`，支持最终完工核验（`--check-completion`），并生成 `HANDOFF.md` 与 `PROGRESS.md`。 |
 | `view` | 渐进式只读查询（`--active`、`--all`、`--milestone`、`--task`）、模型经验统计（`--stats`）与全量不变量核验（`--validate [--check-completion]`）。 |
 
 ## 安装方式

@@ -114,6 +114,8 @@ def _handle_challenge(args: argparse.Namespace, state_path: Path) -> int:
 
         workers = data.get("workers") or {}
         c_rec = workers.get(challenger) if isinstance(workers.get(challenger), dict) else {"role": "challenger", "assigned_tasks": [tid]}
+        if c_rec.get("discarded") is True:
+            return err_exit(f"Challenger '{challenger}' was marked discarded and cannot resolve task '{tid}'.")
         disc, broot = discover_swarm_members(data, state_path=state_path, transcript_dir=tr_dir)
         audit_res = audit_worker_transcript(
             challenger, c_rec, data, state_path=state_path, transcript_dir=tr_dir,
@@ -203,6 +205,8 @@ def cmd_gate(args: argparse.Namespace, state_path: Path) -> int:
         # Ground Truth A: Host transcript tool_calls audit for reviewer (and author on pass/complete)
         disc, broot = discover_swarm_members(data, state_path=state_path, transcript_dir=tr_dir)
         rev_rec = workers.get(reviewer) if isinstance(workers.get(reviewer), dict) else {"role": "verifier", "assigned_tasks": [tid]}
+        if rev_rec.get("discarded") is True:
+            return err_exit(f"Reviewer '{reviewer}' was marked discarded and cannot gate task '{tid}'.")
         audits: list[dict[str, Any]] = []
         rev_audit = audit_worker_transcript(
             reviewer, rev_rec, data, state_path=state_path, transcript_dir=tr_dir,
@@ -214,6 +218,8 @@ def cmd_gate(args: argparse.Namespace, state_path: Path) -> int:
 
         if result == "pass" and owner:
             own_rec = workers.get(owner) if isinstance(workers.get(owner), dict) else {"role": "implementer", "assigned_tasks": [tid]}
+            if own_rec.get("discarded") is True:
+                return err_exit(f"Author '{owner}' was marked discarded and cannot pass gate for task '{tid}'.")
             own_audit = audit_worker_transcript(
                 owner, own_rec, data, state_path=state_path, transcript_dir=tr_dir,
                 discovered_members=disc, brain_root=broot, require_transcript=req_tr,

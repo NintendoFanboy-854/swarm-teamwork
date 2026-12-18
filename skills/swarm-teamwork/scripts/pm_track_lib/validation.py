@@ -269,6 +269,26 @@ def check_reviewer_reuse(
     return None
 
 
+def find_worker_task_contributions(data: dict[str, Any], worker_name: str) -> list[str]:
+    """Return active/done task references where worker_name acted as owner, reviewer, or challenger."""
+    clean_w = str(worker_name or "").strip()
+    if not clean_w:
+        return []
+    milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+    dropped_ms = {mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_dropped(m)}
+    hits: list[str] = []
+    for tid, t in sorted((data.get("tasks") or {}).items()):
+        if not isinstance(t, dict) or is_task_inactive(t) or t.get("milestone") in dropped_ms:
+            continue
+        if str(t.get("owner_worker") or "").strip() == clean_w:
+            hits.append(f"{tid} (owner_worker)")
+        if any(isinstance(r, dict) and str(r.get("reviewer") or "").strip() == clean_w for r in (t.get("reviews") or [])):
+            hits.append(f"{tid} (review)")
+        if any(isinstance(cr, dict) and str(cr.get("challenger") or "").strip() == clean_w for cr in (t.get("challenge_reviews") or [])):
+            hits.append(f"{tid} (challenge)")
+    return hits
+
+
 def find_challenged_owners(task: dict[str, Any]) -> set[str]:
     return {
         str(cr.get("challenged_owner") or "").strip()
@@ -291,6 +311,9 @@ def check_author_reuse_transition(
     ms_id = str(task.get("milestone") or "").strip()
     if not owner:
         return None
+    owner_rec = (data.get("workers") or {}).get(owner)
+    if isinstance(owner_rec, dict) and owner_rec.get("discarded") is True:
+        return f"Worker '{owner}' was marked discarded and cannot own or complete task '{tid}'."
     if owner in find_challenged_owners(task):
         return (
             f"Task '{tid}' resolved an architecture challenge while owned by '{owner}'. "
@@ -494,8 +517,15 @@ def check_task_done_requirements(
             fail_round = reviews[last_fail_idx].get("round", req_cnt)
             errors.append(f"Task '{tid}' lacks a passing verification run recorded after failed review round {fail_round}.")
 
+    workers_map = data.get("workers") if isinstance(data.get("workers"), dict) else {}
+    if owner and isinstance(workers_map.get(owner), dict) and workers_map[owner].get("discarded") is True:
+        errors.append(f"Task '{tid}' owner_worker '{owner}' was marked discarded.")
+
     def _valid_pass(r: Any) -> bool:
-        return isinstance(r, dict) and r.get("result") == "pass" and isinstance(r.get("reviewer"), str) and bool(r["reviewer"].strip()) and r["reviewer"] != owner
+        if not (isinstance(r, dict) and r.get("result") == "pass" and isinstance(r.get("reviewer"), str) and bool(r["reviewer"].strip()) and r["reviewer"] != owner):
+            return False
+        rev_rec = workers_map.get(r["reviewer"].strip())
+        return not (isinstance(rev_rec, dict) and rev_rec.get("discarded") is True)
 
     valid_pass_reviews = [r for r in reviews if _valid_pass(r)]
     if not valid_pass_reviews:

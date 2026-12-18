@@ -11,7 +11,7 @@ Read Shared Rules plus your role section only. All tool calls and read/write pat
 
 ## 1. Block A Critic
 
-- Read only your brief, this guide, `<artifact_dir>/REQUEST.md`, and `<artifact_dir>/CODEBASE_MAP.md`. Never read repository source files or run shell commands.
+- Read only your brief, this guide, `<artifact_dir>/REQUEST.md`, and `<artifact_dir>/CODEBASE_MAP.md`. Never read repository source files or run shell commands; this role isolation takes strict precedence over workspace `AGENTS.md` environment checks.
 - Compare `REQUEST.md` against raw user words and `CODEBASE_MAP.md`; list diverging examples, separate outcomes from implementation bias, and flag untestable criteria or missing `wont` bounds.
 - Write `<artifact_dir>/reviews/<worker-name>.md` and report to `@coordinator`.
 
@@ -33,7 +33,7 @@ Read Shared Rules plus your role section only. All tool calls and read/write pat
 
 ## 4. Isolated Reviewer
 
-- Inspect only `<artifact_dir>/isolated/<task-id>/`, your brief, and allowed guides. Never call `run_command`, `read_board`, code search tools, or read repository files. For `.mp4` videos on image-only models, inspect the staged PNG keyframe contact sheets.
+- Inspect only `<artifact_dir>/isolated/<task-id>/`, your brief, and allowed guides. Never call `run_command`, `read_board`, code search tools, or read repository files; this role isolation takes strict precedence over workspace `AGENTS.md` conda or environment checks and default board-reading habits. For `.mp4` videos on image-only models, inspect the staged PNG keyframe contact sheets.
 - **Two-stage order**: Stage 1 (hard blocker) extracts quantitative extrema, signs, physical ranges, and main trends directly from the figures and tables before reading captions or prose, flagging bounds violations, intra-table order-of-magnitude conflicts, or control indistinguishability as `FAIL` for tool-equipped `verifier` raw-data checks rather than formalizing unverified numbers. Stage 2 checks reader boundaries, reproducible methodology, and literal labels per `technical-writing-guide.md`.
 - Write `<artifact_dir>/reviews/<task-id>-r<round>.md` and report to `@<lead>`.
 
