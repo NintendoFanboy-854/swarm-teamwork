@@ -381,8 +381,50 @@ def find_challenged_owners(task: dict[str, Any]) -> set[str]:
     return {
         str(cr.get("challenged_owner") or "").strip()
         for cr in (task.get("challenge_reviews") or [])
-        if isinstance(cr, dict)
+        if isinstance(cr, dict) and str(cr.get("decision") or "").strip().lower() == "replan"
     } - {""}
+
+
+def infer_next_review_round(task: dict[str, Any], lens: str) -> int:
+    """Infer 1-based review round for a specific lens so parallel lenses in one round share a round number."""
+    clean_lens = str(lens or "general").strip() or "general"
+    prior_same_lens = sum(
+        1
+        for r in (task.get("reviews") or [])
+        if isinstance(r, dict) and (str(r.get("lens") or "general").strip() or "general") == clean_lens
+    )
+    return prior_same_lens + 1
+
+
+def compute_consecutive_rejection_rounds(task: dict[str, Any]) -> int:
+    """Count consecutive failed review rounds grouped by round number, independent of within-round recording order."""
+    reviews = task.get("reviews") or []
+    start_idx = int(task["reopened_at_review_count"]) if is_exact_int(task.get("reopened_at_review_count")) else 0
+    for cr in task.get("challenge_reviews") or []:
+        if isinstance(cr, dict) and is_exact_int(cr.get("after_review_count")):
+            start_idx = max(start_idx, int(cr["after_review_count"]))
+    recent = [r for r in reviews[start_idx:] if isinstance(r, dict)]
+    if not recent:
+        return 0
+    req_lenses = {str(x).strip() for x in (task.get("review_lenses") or []) if str(x).strip()}
+    by_round: dict[int, list[dict[str, Any]]] = {}
+    for idx, r in enumerate(recent, start=1):
+        rn = int(r["round"]) if is_exact_int(r.get("round")) and int(r["round"]) > 0 else idx
+        by_round.setdefault(rn, []).append(r)
+    consec = 0
+    for rn in sorted(by_round):
+        rlist = by_round[rn]
+        if any(str(r.get("result") or "").strip().lower() == "fail" for r in rlist):
+            consec += 1
+        else:
+            passed = {
+                (str(r.get("lens") or "general").strip() or "general")
+                for r in rlist
+                if str(r.get("result") or "").strip().lower() == "pass"
+            }
+            if not req_lenses or req_lenses.issubset(passed):
+                consec = 0
+    return consec
 
 
 def _tasks_share_file_scope(task_a: dict[str, Any], task_b: dict[str, Any]) -> bool:
@@ -599,11 +641,20 @@ def check_task_done_requirements(
 
     reviews = task.get("reviews") or []
     last_fail_idx = max((i for i, r in enumerate(reviews) if isinstance(r, dict) and r.get("result") == "fail"), default=None)
+    post_fail_r_start = 0
     if last_fail_idx is not None:
         req_cnt = last_fail_idx + 1
-        if not any(is_passing_verification(v) and is_exact_int(v.get("after_review_count")) and v["after_review_count"] >= req_cnt for v in verifications):
+        passing_post_fail = [
+            int(v["after_review_count"])
+            for v in verifications
+            if is_passing_verification(v) and is_exact_int(v.get("after_review_count")) and int(v["after_review_count"]) >= req_cnt
+        ]
+        if not passing_post_fail:
             fail_round = reviews[last_fail_idx].get("round", req_cnt)
             errors.append(f"Task '{tid}' lacks a passing verification run recorded after failed review round {fail_round}.")
+            post_fail_r_start = req_cnt
+        else:
+            post_fail_r_start = min(passing_post_fail)
 
     workers_map = data.get("workers") if isinstance(data.get("workers"), dict) else {}
     if owner and isinstance(workers_map.get(owner), dict) and workers_map[owner].get("discarded") is True:
@@ -628,7 +679,7 @@ def check_task_done_requirements(
     if is_exact_int(min_r) and not any(_valid_pass(r) for r in reviews[min_r:]):
         errors.append(f"Task '{tid}' was reopened and lacks a fresh passing independent review after reopen.")
 
-    fresh_start = max(min_r if is_exact_int(min_r) else 0, (last_fail_idx + 1) if last_fail_idx is not None else 0)
+    fresh_start = max(min_r if is_exact_int(min_r) else 0, post_fail_r_start)
     fresh_reviews = [r for r in reviews[fresh_start:] if _valid_pass(r)]
 
     req_lenses = [str(x).strip() for x in (task.get("review_lenses") or []) if str(x).strip()]

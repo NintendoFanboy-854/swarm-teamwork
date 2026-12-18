@@ -1,4 +1,4 @@
-# Technical Writing Guide (v2.1.1)
+# Technical Writing Guide (v2.1.2)
 
 On-demand guide attached alongside a role guide for standalone papers, technical reports, figures, tables, READMEs, and user guides.
 
@@ -9,7 +9,7 @@ On-demand guide attached alongside a role guide for standalone papers, technical
 
 ## 2. Quantitative Consistency, Math, and Structure
 
-- Reconcile every headline number, sign, extremum, and trend against the primary curves, tables, and fields before polishing prose; block delivery on any unphysical value or contradiction.
+- Reconcile every headline number, sign, extremum, and trend against the exact plotted observable definition (never mixing a subset with a total) and primary curves, tables, and fields before polishing prose; block delivery on any unphysical value, contradiction, or undefined acronym.
 - Define every unfamiliar symbol, parameter, and concept before use; show non-obvious algebraic or logical steps in order; place multi-part equations and key conditions on display lines.
 - Keep one clear logical unit per paragraph, subject near main verb, minimal nested clauses, and setup parameters separate from outcomes.
 
@@ -18,6 +18,7 @@ On-demand guide attached alongside a role guide for standalone papers, technical
 - Repeat exact field terms instead of decorative synonyms; prefer plain verbs and nouns over filler or buzzwords.
 - Name plot titles, axis labels, legends, table headers, and highlights literally after the measured or computed quantity shown; avoid invented shorthand, stacked modifiers, anthropomorphic verbs for mathematical objects, exclamation marks, and em-dashes.
 - Match scope and strength strictly to verified results shown inside the deliverable.
+- Learn from exemplar papers by auditing the scientific causal chain (where prior models fail, how the new derivation resolves that mechanism, what each test case probes, and where approximations break down), never by turning surface footprints (abstract word counts, caption sentence counts, or page-to-figure ratios) into mechanical quotas.
 
 ## 4. Scrubbed Briefs and Two-Stage Cold Review
 

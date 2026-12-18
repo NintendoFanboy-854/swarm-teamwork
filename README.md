@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Swarm Teamwork is an Antigravity plugin for structured multi-agent software engineering and scientific computing across 1 to 3 worker tiers: Tier 1 (`coordinator` to leaf workers), Tier 2 (`coordinator` to wave leads to leaf workers), and Tier 3 (`coordinator` to `program-lead` to wave leads to leaf workers).
 
-Version `2.1.1` uses `schema_version` 5, consolidates the CLI into 7 lifecycle transaction commands (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`), shrinks `PreToolUse` to a fast top-level coordinator startup gate, and enforces worker read/write and blind-review isolation at commit and wave-close gates using two ground-truth sources: host transcript `tool_calls` audits and filesystem/Git checks with an always-on `frozen_paths` SHA-256 baseline.
+Version `2.1.2` uses `schema_version` 5, consolidates the CLI into 7 lifecycle transaction commands (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`), shrinks `PreToolUse` to a fast top-level coordinator startup gate, and enforces worker read/write and blind-review isolation at commit and wave-close gates using two ground-truth sources: host transcript `tool_calls` audits and filesystem/Git checks with an always-on `frozen_paths` SHA-256 baseline.
 
 ## Positioning and Boundaries
 
@@ -32,7 +32,7 @@ Version `2.1.1` uses `schema_version` 5, consolidates the CLI into 7 lifecycle t
 
 ## Schema v5 Upgrade Note
 
-Version `2.1.1` uses `schema_version` 5 and drops backward compatibility with `schema_version` 4 and earlier state files (`schedule.json`, `model-catalog.json`, `runtime-guards.json`). Initialize new work cleanly with `pm_track.py plan --json <init_json>` and verify files with `pm_track.py probe --check-schema`.
+Version `2.1.2` uses `schema_version` 5 and drops backward compatibility with `schema_version` 4 and earlier state files (`schedule.json`, `model-catalog.json`, `runtime-guards.json`). Initialize new work cleanly with `pm_track.py plan --json <init_json>` and verify files with `pm_track.py probe --check-schema`.
 
 ## What Is Included
 

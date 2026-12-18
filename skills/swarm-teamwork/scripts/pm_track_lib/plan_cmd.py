@@ -55,7 +55,63 @@ from .validation import (
     compute_dag_ancestors,
     validate_schedule,
 )
-from .workspace_fs import capture_frozen_baseline, save_task_pre_snapshot
+from .workspace_fs import capture_frozen_baseline, get_task_snapshot_path, save_task_pre_snapshot
+
+_ALLOWED_PLAN_KEYS = frozenset({
+    "init",
+    "baseline_cmd",
+    "wip_limits",
+    "sources",
+    "metrics",
+    "milestones",
+    "requirements",
+    "lock_request",
+    "tasks",
+    "issues",
+    "vendor_cooldowns",
+})
+_ALLOWED_INIT_KEYS = frozenset({
+    "allow_overwrite",
+    "project",
+    "depth",
+    "wip_author",
+    "wip_review",
+    "integrity_mode",
+    "vcs",
+    "locale",
+    "frozen_paths",
+    "code_roots",
+    "denied_paths",
+    "blocked_domains",
+    "layer_order",
+    "repo_dir",
+    "ssh_host",
+    "baseline_cmd",
+})
+_ALLOWED_TASK_KEYS = frozenset({
+    "op",
+    "id",
+    "milestone",
+    "title",
+    "kind",
+    "reqs",
+    "sources",
+    "resource_lock",
+    "files",
+    "owner",
+    "owner_worker",
+    "status",
+    "deps",
+    "competitive_group",
+    "review_lenses",
+    "required_metrics",
+    "require_adversarial",
+    "require_cold_review",
+    "reason",
+    "replaced_by",
+    "clear_user_decision",
+    "user_seq",
+})
 
 
 def _s(val: Any) -> str:
@@ -127,6 +183,12 @@ def _compute_req_impact(data: dict[str, Any], req_id: str) -> dict[str, list[str
 def _apply_init(init_cfg: Any, state_path: Path, errors: list[str]) -> dict[str, Any] | None:
     if not isinstance(init_cfg, dict):
         errors.append("'init' must be a JSON object.")
+        return None
+    if (unknown_init := sorted(k for k in init_cfg if k not in _ALLOWED_INIT_KEYS)):
+        errors.append(
+            f"Unknown key(s) in 'init': {', '.join(unknown_init)}. "
+            f"Allowed keys: {', '.join(sorted(_ALLOWED_INIT_KEYS))}."
+        )
         return None
     if state_path.exists() and not bool(init_cfg.get("allow_overwrite", False)):
         errors.append(f"State file '{state_path.as_posix()}' already exists; set init.allow_overwrite=true to replace it.")
@@ -258,7 +320,13 @@ def _apply_metrics(data: dict[str, Any], items: list[dict[str, Any]], now: str, 
 
 
 def _apply_requirements(
-    data: dict[str, Any], items: list[dict[str, Any]], state_path: Path, now: str, errors: list[str], impact_reports: list[dict[str, Any]]
+    data: dict[str, Any],
+    items: list[dict[str, Any]],
+    state_path: Path,
+    now: str,
+    errors: list[str],
+    impact_reports: list[dict[str, Any]],
+    reopened_snap_tids: list[str],
 ) -> int:
     reqs = data.setdefault("requirements", {})
     sources = data.get("sources") or {}
@@ -331,6 +399,7 @@ def _apply_requirements(
                     if t.get("completed_model"):
                         t["last_completed_model"] = t["completed_model"]
                     t["updated_at"] = now
+                    reopened_snap_tids.append(tid)
                     ms = (data.get("milestones") or {}).get(str(t.get("milestone") or ""))
                     if isinstance(ms, dict) and is_milestone_closed(ms):
                         ms["status"] = "active"
@@ -525,7 +594,12 @@ def _apply_lock_request(data: dict[str, Any], cfg: Any, now: str, errors: list[s
 
 
 def _apply_tasks(
-    data: dict[str, Any], items: list[dict[str, Any]], now: str, errors: list[str], pre_snap_tids: list[str]
+    data: dict[str, Any],
+    items: list[dict[str, Any]],
+    now: str,
+    errors: list[str],
+    pre_snap_tids: list[str],
+    reopened_snap_tids: list[str],
 ) -> int:
     tasks = data.setdefault("tasks", {})
     milestones = data.get("milestones") or {}
@@ -533,6 +607,15 @@ def _apply_tasks(
     sources = data.get("sources") or {}
     cnt = 0
     for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            errors.append(f"tasks[{idx}] must be a JSON object.")
+            continue
+        if (unknown_t := sorted(k for k in it if k not in _ALLOWED_TASK_KEYS)):
+            errors.append(
+                f"tasks[{idx}] has unknown key(s): {', '.join(unknown_t)}. "
+                f"Allowed keys: {', '.join(sorted(_ALLOWED_TASK_KEYS))}."
+            )
+            continue
         tid = _s(it.get("id"))
         op = _s(it.get("op") or ("update" if tid in tasks else "add")).lower()
         if not tid:
@@ -625,6 +708,7 @@ def _apply_tasks(
                 if t.get("completed_model"):
                     t["last_completed_model"] = t["completed_model"]
                 t["updated_at"] = now
+                reopened_snap_tids.append(tid)
                 append_replan_log(data, "reopen-task", tid, f"reopen_count={t['reopen_count']}", reason)
             else:
                 if it.get("title"):
@@ -641,6 +725,8 @@ def _apply_tasks(
                 for bfield in ("require_adversarial", "require_cold_review"):
                     if bfield in it:
                         t[bfield] = bool(it[bfield])
+                if "competitive_group" in it:
+                    t["competitive_group"] = _s(it["competitive_group"]) or None
                 if "resource_lock" in it:
                     rl = _s(it["resource_lock"]) or None
                     if rl is not None and not is_valid_resource_lock_name(rl):
@@ -754,6 +840,11 @@ def cmd_plan(args: argparse.Namespace, state_path: Path) -> int:
         return err_exit(f"Invalid JSON in --json: {exc}")
     if not isinstance(plan, dict):
         return err_exit("--json payload must be a JSON object.")
+    if (unknown_top := sorted(k for k in plan if k not in _ALLOWED_PLAN_KEYS)):
+        return err_exit(
+            f"Unknown top-level key(s) in plan JSON: {', '.join(unknown_top)}. "
+            f"Allowed keys: {', '.join(sorted(_ALLOWED_PLAN_KEYS))}."
+        )
 
     render_out = _s(getattr(args, "render_out", None)) or None
     if render_out and is_protected_output_path(Path(render_out)) and Path(render_out).name.lower() != "progress.md":
@@ -764,6 +855,7 @@ def cmd_plan(args: argparse.Namespace, state_path: Path) -> int:
     errors: list[str] = []
     impact_reports: list[dict[str, Any]] = []
     pre_snap_tids: list[str] = []
+    reopened_snap_tids: list[str] = []
 
     with file_lock(state_path):
         if "init" in plan:
@@ -815,9 +907,11 @@ def cmd_plan(args: argparse.Namespace, state_path: Path) -> int:
             "sources": _apply_sources(candidate, plan.get("sources") or [], state_path, now, errors),
             "metrics": _apply_metrics(candidate, plan.get("metrics") or [], now, errors),
             "milestones": _apply_milestones(candidate, plan.get("milestones") or [], now, errors),
-            "requirements": _apply_requirements(candidate, plan.get("requirements") or [], state_path, now, errors, impact_reports),
+            "requirements": _apply_requirements(
+                candidate, plan.get("requirements") or [], state_path, now, errors, impact_reports, reopened_snap_tids
+            ),
             "lock_request": _apply_lock_request(candidate, plan["lock_request"], now, errors) if "lock_request" in plan else False,
-            "tasks": _apply_tasks(candidate, plan.get("tasks") or [], now, errors, pre_snap_tids),
+            "tasks": _apply_tasks(candidate, plan.get("tasks") or [], now, errors, pre_snap_tids, reopened_snap_tids),
             "issues": _apply_issues(candidate, plan.get("issues") or [], now, errors),
             "vendor_cooldowns": _apply_cooldowns(candidate, plan.get("vendor_cooldowns") or [], now, errors),
             "requirement_impacts": impact_reports,
@@ -840,6 +934,10 @@ def cmd_plan(args: argparse.Namespace, state_path: Path) -> int:
                 markdown = get_progress_renderer()(candidate)
             save_schedule(state_path, candidate)
             sync_runtime_guards(state_path, candidate)
+            for rtid in reopened_snap_tids:
+                snap_p = get_task_snapshot_path(state_path, rtid)
+                if snap_p.is_file():
+                    snap_p.unlink()
             for tid in pre_snap_tids:
                 save_task_pre_snapshot(state_path, candidate, tid)
             if render_out and markdown is not None:

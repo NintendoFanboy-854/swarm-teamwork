@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "swarm-teamwork",
   "displayName": "Swarm Teamwork",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "Coordinate 1 to 3 tiers of Antigravity swarm workers with schema_version 5 state, 7 lifecycle CLI commands, minimal top-level PreToolUse startup gates, and dual ground-truth transcript and filesystem commit verification.",
   "logo": "assets/logo.svg",
   "author": "kestrel-works",

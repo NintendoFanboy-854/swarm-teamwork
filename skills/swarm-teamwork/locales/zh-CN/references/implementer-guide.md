@@ -1,4 +1,4 @@
-# 实现者指南（v2.1.1）
+# 实现者指南（v2.1.2）
 
 适用于 `implementer`、`fixer` 与 `test-author`。严格遵守任务简报、路径边界以及附加的 `technical-writing-guide.md`。
 
@@ -8,7 +8,7 @@
 - 匹配项目完整性模式（`development`、`demo` 或 `benchmark`），严禁伪造指标、在 `demo`/`benchmark` 中用 mock 绕过核心路径或削弱断言。
 - 仓库内仅允许修改所属任务的 `files` 作用域；严禁触碰 `frozen_paths`、`denied_paths`、`archive/`、`isolated/` 与盲区治理文档（`PLAN.md`、`DECISIONS.md`、`PROGRESS.md`、`HANDOFF.md`、`schedule.json`）。宿主日志工具调用记录与磁盘/冻结文件哈希将在 `gate` 阶段强制审计。
 - 遵循 `CODEBASE_MAP.md` 与 `CONTRACTS.md`，删除死代码、未引用辅助函数与临时文件，运行 Python 固定加 `-B`。
-- 修复有效评审缺陷；遇到错误前提时用可复现命令日志冷静反驳。
+- 修复有效评审缺陷；覆盖已验证产物前先对照原始文件与数据复核每一条评审指控（包括冷审报告），遇到错误前提时用可复现命令日志冷静反驳。
 - 严禁自行调用 `swarm{action:"model"}`，即使宿主注入 `[quota]` 提示也不得自切模型；应向 `@<parent>` 或 `@coordinator` 上报并等待调度。
 
 ## 2. 阻塞升级（`[blocked]`）

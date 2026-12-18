@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swarm Teamwork v2.1.1 lifecycle CLI (7 commands, Python 3.10+ stdlib only)."""
+"""Swarm Teamwork v2.1.2 lifecycle CLI (7 commands, Python 3.10+ stdlib only)."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="pm_track.py",
-        description="Swarm Teamwork v2.1.1 lifecycle CLI: probe, plan, spawn, verify, gate, close-wave, view.",
+        description="Swarm Teamwork v2.1.2 lifecycle CLI: probe, plan, spawn, verify, gate, close-wave, view.",
         allow_abbrev=False,
     )
     parser.add_argument("-f", "--file", default="schedule.json", help="Path to schedule.json state file.")
@@ -88,9 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--task", default=None, help="Assigned task ID (or comma-separated IDs).")
     p_spawn.add_argument("--milestone", default=None, help="Milestone ID.")
     p_spawn.add_argument("--bind-owner", action="store_true", help="Bind this worker as owner_worker on the primary --task.")
-    p_spawn.add_argument("--sources", default=None, help="Comma-separated deliverable files to anonymize for isolated-reviewer.")
-    p_spawn.add_argument("--extra-allow-read", default=None, help="Extra comma-separated read paths for isolated-reviewer.")
-    p_spawn.add_argument("--deny-read", default=None, help="Extra comma-separated denied read paths for this worker.")
+    p_spawn.add_argument("--sources", action="append", default=None, help="Deliverable file path(s) to anonymize for isolated-reviewer (repeatable, JSON array, or comma-separated).")
+    p_spawn.add_argument("--extra-allow-read", action="append", default=None, help="Extra read path(s) for isolated-reviewer (repeatable, JSON array, or comma-separated).")
+    p_spawn.add_argument("--deny-read", action="append", default=None, help="Extra denied read path(s) for this worker (repeatable, JSON array, or comma-separated).")
     p_spawn.add_argument("--external-deliverable", action="store_true", help="Attach technical-writing-guide.md to the brief.")
     p_spawn.add_argument("--base", default=None, help="Optional git base ref for the brief.")
     p_spawn.add_argument("--notes", default=None, help="Task notes text or UTF-8 file path.")

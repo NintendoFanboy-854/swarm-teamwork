@@ -14,6 +14,8 @@ from .storage import (
     atomic_write_text,
     compute_file_sha256,
     is_glob_pattern,
+    is_milestone_dropped,
+    is_task_inactive,
     normalize_path,
     path_matches_scope,
     run_git_cmd,
@@ -360,12 +362,15 @@ def get_task_snapshot_path(state_path: Path, task_id: str) -> Path:
 
 
 def save_task_pre_snapshot(
-    state_path: Path, data: dict[str, Any], task_id: str
+    state_path: Path, data: dict[str, Any], task_id: str, *, overwrite: bool = False
 ) -> Path | None:
     vcs = str(data.get("vcs") or "git").strip().lower()
     raw_repo = str(data.get("repo_dir") or "").strip()
     if vcs != "fs" or not raw_repo:
         return None
+    snap_path = get_task_snapshot_path(state_path, task_id)
+    if not overwrite and snap_path.is_file():
+        return snap_path
     repo_path = Path(raw_repo)
     if not repo_path.is_dir():
         raise OSError(f"Repository directory does not exist: {repo_path}")
@@ -374,7 +379,6 @@ def save_task_pre_snapshot(
     files = capture_code_roots_snapshot(
         repo_path, code_roots=code_roots, artifact_dir=state_path.resolve().parent, denied_paths=denied
     )
-    snap_path = get_task_snapshot_path(state_path, task_id)
     payload = {
         "task": task_id,
         "repo_dir": repo_path.resolve().as_posix(),
@@ -551,6 +555,56 @@ def _parse_git_status_z(raw: bytes) -> list[str]:
     return paths
 
 
+def _validate_patch_has_diff_content(raw: bytes) -> str | None:
+    lines = [line.rstrip(b"\r") for line in raw.split(b"\n")]
+    has_header = False
+    has_body = False
+    for idx, line in enumerate(lines):
+        if line.startswith(b"diff --git ") or (
+            line.startswith(b"--- ") and idx + 1 < len(lines) and lines[idx + 1].startswith(b"+++ ")
+        ):
+            has_header = True
+        if (
+            _HUNK_HEADER_RE.match(line)
+            or line == b"GIT binary patch"
+            or line.startswith((b"Binary files ", b"rename to ", b"copy to ", b"new file mode ", b"deleted file mode "))
+        ):
+            has_body = True
+    if has_header and not has_body:
+        return "patch file contains file headers without diff hunks or binary/mode records (synthetic header-only patches are rejected)"
+    return None
+
+
+def _collect_concurrent_sibling_scopes(
+    data: dict[str, Any], task_id: str, pre_captured_at: str
+) -> list[str]:
+    milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+    dropped_ms = {mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_dropped(m)}
+    scopes: list[str] = []
+    seen: set[str] = set()
+    for other_id, other in sorted((data.get("tasks") or {}).items()):
+        if other_id == task_id or not isinstance(other, dict) or is_task_inactive(other) or other.get("milestone") in dropped_ms:
+            continue
+        st = str(other.get("status") or "todo").strip().lower()
+        started = (
+            st in ("in_progress", "in_review", "blocked", "done")
+            or bool(str(other.get("owner_worker") or "").strip())
+            or bool(other.get("verifications"))
+            or bool(other.get("reviews"))
+        )
+        if not started:
+            continue
+        if st == "done" and pre_captured_at:
+            other_updated = str(other.get("updated_at") or "").strip()
+            if other_updated and other_updated < pre_captured_at:
+                continue
+        for raw_f in other.get("files") or []:
+            if (norm := normalize_path(str(raw_f))) and norm not in seen:
+                seen.add(norm)
+                scopes.append(norm)
+    return scopes
+
+
 def check_task_file_scope(
     data: dict[str, Any],
     *,
@@ -575,15 +629,29 @@ def check_task_file_scope(
     if baseline_viols:
         return False, "[pm_track --check-files] FAILED (frozen_paths baseline):\n" + "\n".join(f"  - {v}" for v in baseline_viols)
 
-    raw_paths: list[str] = []
+    patch_touched: list[str] = []
     if patch_file is not None:
         pp = Path(patch_file)
         if not pp.is_file():
             return False, f"[pm_track --check-files] FAILED: patch file not found: {patch_file}"
-        raw_paths = parse_patch_header_paths(pp.read_bytes())
-    elif vcs_mode == "none":
+        patch_bytes = pp.read_bytes()
+        if (perr := _validate_patch_has_diff_content(patch_bytes)) is not None:
+            return False, f"[pm_track --check-files] FAILED: {perr}."
+        patch_touched = sorted({norm for p in parse_patch_header_paths(patch_bytes) if (norm := normalize_path(p))})
+        patch_frozen = find_frozen_violations(patch_touched, frozen_paths)
+        if patch_frozen:
+            return False, "[pm_track --check-files] FAILED: modified frozen_paths: " + ", ".join(patch_frozen)
+        if allowed_scopes:
+            patch_oos = [p for p in patch_touched if not any(path_matches_scope(p, sc) for sc in allowed_scopes)]
+            if patch_oos:
+                return False, "[pm_track --check-files] FAILED: modified files outside task scope: " + ", ".join(patch_oos)
+        if vcs_mode != "fs":
+            return True, f"[pm_track --check-files] PASSED: {len(patch_touched)} touched file(s) within scope and frozen_paths intact."
+
+    if vcs_mode == "none":
         return True, "[pm_track --check-files] PASSED: frozen_paths baseline intact (vcs=none)."
-    elif vcs_mode == "fs":
+
+    if vcs_mode == "fs":
         if state_path is None or not task_id:
             return False, "[pm_track --check-files] FAILED: vcs=fs requires state_path and task_id."
         pre_path = get_task_snapshot_path(state_path, task_id)
@@ -593,33 +661,53 @@ def check_task_file_scope(
                 "Spawn an author or transition the task to in_progress first."
             )
         try:
-            raw_paths = diff_task_snapshot(
+            pre_meta = json.loads(pre_path.read_text(encoding="utf-8"))
+            pre_captured_at = str(pre_meta.get("captured_at") or "").strip() if isinstance(pre_meta, dict) else ""
+            raw_disk = diff_task_snapshot(
                 pre_path, Path(str(repo_dir)), code_roots=code_roots, artifact_dir=art_dir, denied_paths=denied_paths
             )
         except (OSError, ValueError) as exc:
             return False, f"[pm_track --check-files] FAILED: code_roots diff failed: {exc}"
+        disk_touched = sorted({norm for p in raw_disk if (norm := normalize_path(p))})
+        disk_frozen = find_frozen_violations(disk_touched, frozen_paths)
+        if disk_frozen:
+            return False, "[pm_track --check-files] FAILED: modified frozen_paths: " + ", ".join(disk_frozen)
+        if allowed_scopes:
+            sibling_scopes = _collect_concurrent_sibling_scopes(data, task_id, pre_captured_at)
+            own_touched = [p for p in disk_touched if any(path_matches_scope(p, sc) for sc in allowed_scopes)]
+            sibling_excluded = [
+                p for p in disk_touched
+                if p not in own_touched and any(path_matches_scope(p, sc) for sc in sibling_scopes)
+            ]
+            out_of_scope = [p for p in disk_touched if p not in own_touched and p not in sibling_excluded]
+            if out_of_scope:
+                return False, "[pm_track --check-files] FAILED: modified files outside task scope: " + ", ".join(out_of_scope)
+            sib_note = f" ({len(sibling_excluded)} concurrent sibling file(s) excluded)" if sibling_excluded else ""
+            return True, f"[pm_track --check-files] PASSED: {len(own_touched)} touched file(s) within scope{sib_note} and frozen_paths intact."
+        return True, f"[pm_track --check-files] PASSED: {len(disk_touched)} touched file(s) within scope and frozen_paths intact."
+
+    raw_paths: list[str] = []
+    req_bin = "ssh" if host else "git"
+    if shutil.which(req_bin) is None:
+        return False, f"[pm_track --check-files] FAILED: {req_bin} executable not found on PATH."
+    rev = run_git_cmd(repo_dir, ["rev-parse", "--show-toplevel"], ssh_host=host)
+    if rev.returncode != 0:
+        return False, f"[pm_track --check-files] FAILED: not a git repository: {repo_dir}"
+    if commit_sha:
+        diff_args = ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit_sha]
+    elif base_ref:
+        diff_args = ["diff", "--name-only", "-z", f"{base_ref}..HEAD"]
     else:
-        req_bin = "ssh" if host else "git"
-        if shutil.which(req_bin) is None:
-            return False, f"[pm_track --check-files] FAILED: {req_bin} executable not found on PATH."
-        rev = run_git_cmd(repo_dir, ["rev-parse", "--show-toplevel"], ssh_host=host)
-        if rev.returncode != 0:
-            return False, f"[pm_track --check-files] FAILED: not a git repository: {repo_dir}"
-        if commit_sha:
-            diff_args = ["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit_sha]
-        elif base_ref:
-            diff_args = ["diff", "--name-only", "-z", f"{base_ref}..HEAD"]
-        else:
-            diff_args = []
-        if diff_args:
-            dp = run_git_cmd(repo_dir, diff_args, ssh_host=host)
-            if dp.returncode != 0:
-                return False, f"[pm_track --check-files] FAILED: git diff failed: {dp.stderr.decode('utf-8', errors='replace').strip()}"
-            raw_paths.extend(t.decode("utf-8", errors="replace") for t in (dp.stdout or b"").split(b"\x00") if t)
-        if not commit_sha:
-            st = run_git_cmd(repo_dir, ["status", "--porcelain=v1", "-z"], ssh_host=host)
-            if st.returncode == 0:
-                raw_paths.extend(_parse_git_status_z(st.stdout or b""))
+        diff_args = []
+    if diff_args:
+        dp = run_git_cmd(repo_dir, diff_args, ssh_host=host)
+        if dp.returncode != 0:
+            return False, f"[pm_track --check-files] FAILED: git diff failed: {dp.stderr.decode('utf-8', errors='replace').strip()}"
+        raw_paths.extend(t.decode("utf-8", errors="replace") for t in (dp.stdout or b"").split(b"\x00") if t)
+    if not commit_sha:
+        st = run_git_cmd(repo_dir, ["status", "--porcelain=v1", "-z"], ssh_host=host)
+        if st.returncode == 0:
+            raw_paths.extend(_parse_git_status_z(st.stdout or b""))
 
     touched = sorted({norm for p in raw_paths if (norm := normalize_path(p))})
     frozen_hits = find_frozen_violations(touched, frozen_paths)

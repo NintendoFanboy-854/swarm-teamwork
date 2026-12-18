@@ -247,6 +247,14 @@ def _build_scope_view(data: dict[str, Any], target_mids: list[str]) -> dict[str,
         for v, cd in sorted((data.get("vendor_cooldowns") or {}).items())
         if isinstance(cd, dict) and is_cooldown_active(cd, now)
     }
+    quotas_checked_at = max(
+        (
+            str(v.get("updated_at") or "").strip()
+            for v in (data.get("vendor_quotas") or {}).values()
+            if isinstance(v, dict) and str(v.get("updated_at") or "").strip()
+        ),
+        default=None,
+    )
     return {
         "project": str(data.get("project") or ""),
         "locale": str(data.get("locale") or "en"),
@@ -296,6 +304,7 @@ def _build_scope_view(data: dict[str, Any], target_mids: list[str]) -> dict[str,
         ],
         "metrics": _collect_metrics_summary(data),
         "active_cooldowns": cooldowns,
+        "quotas_checked_at": quotas_checked_at,
     }
 
 
@@ -335,6 +344,8 @@ def _format_scope_text(payload: dict[str, Any]) -> str:
     lines.append(f"Active workers ({len(payload['active_workers'])}): " + (", ".join(f"{w['name']}({w['role']},{w['model']})" for w in payload["active_workers"]) or "none"))
     if payload["active_cooldowns"]:
         lines.append("Active cooldowns: " + ", ".join(f"{v} until {c['until']}" for v, c in payload["active_cooldowns"].items()))
+    if payload.get("quotas_checked_at"):
+        lines.append(f"Quota snapshot (static, last probe): {payload['quotas_checked_at']}")
     if payload["open_issues"]:
         lines.append(f"Open issues ({len(payload['open_issues'])}): " + ", ".join(f"{i['id']}({i['kind']})" for i in payload["open_issues"]))
     return "\n".join(lines)

@@ -1,4 +1,4 @@
-# Implementer Guide (v2.1.1)
+# Implementer Guide (v2.1.2)
 
 For `implementer`, `fixer`, and `test-author`. Follow your brief, ownership boundaries, and `technical-writing-guide.md` when attached.
 
@@ -8,7 +8,7 @@ For `implementer`, `fixer`, and `test-author`. Follow your brief, ownership boun
 - Match the project integrity mode (`development`, `demo`, or `benchmark`); never fabricate metrics, mock away core paths in `demo`/`benchmark`, or weaken assertions.
 - Edit only owned task `files` inside the repository; never touch `frozen_paths`, `denied_paths`, `archive/`, `isolated/`, or blind governance files (`PLAN.md`, `DECISIONS.md`, `PROGRESS.md`, `HANDOFF.md`, `schedule.json`). Host transcript tool calls and filesystem/frozen hashes are audited at `gate`.
 - Follow `CODEBASE_MAP.md` and `CONTRACTS.md`; delete dead code, unused helpers, and temporary files; invoke Python with `-B`.
-- Fix valid review defects; counter false premises calmly with reproduced command logs.
+- Fix valid review defects; verify every reviewer claim (including from cold reviews) against primary source files and data before overwriting verified artifacts, and counter false premises calmly with reproduced command logs.
 - Never call `swarm{action:"model"}` yourself, even if the host injects a `[quota]` prompt. Report quota warnings to `@<parent>` or `@coordinator` and wait.
 
 ## 2. Escalate (`[blocked]`)

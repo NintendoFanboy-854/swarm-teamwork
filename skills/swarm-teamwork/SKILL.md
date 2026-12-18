@@ -6,7 +6,7 @@ description: >-
 disable-model-invocation: true
 ---
 
-# Swarm Teamwork Coordinator (v2.1.1)
+# Swarm Teamwork Coordinator (v2.1.2)
 
 Live-model workers (`schema_version` 5; clean init only, zero legacy migration; `pm_track.py --help`: `probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`).
 

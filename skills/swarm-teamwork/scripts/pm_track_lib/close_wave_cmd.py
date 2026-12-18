@@ -191,6 +191,15 @@ def _list_linked_worktrees(repo_dir: str | Path, ssh_host: str | None = None) ->
 def _archive_doc_wave_sections(art_dir: Path, mid: str, archive_dir: Path) -> list[str]:
     archived: list[str] = []
     safe_ms = sanitize_filename_part(mid)
+    mid_low = mid.lower()
+
+    def _matches_mid(line: str) -> bool:
+        m = _WAVE_H2_RE.match(line)
+        if not m:
+            return False
+        raw_m = (m.group(1) or m.group(2) or m.group(3) or "").lower()
+        return raw_m == mid_low
+
     for doc_name in ("DECISIONS.md", "CONTRACTS.md"):
         doc_path = art_dir / doc_name
         if not doc_path.is_file():
@@ -207,10 +216,14 @@ def _archive_doc_wave_sections(art_dir: Path, mid: str, archive_dir: Path) -> li
                 out_lines.append(ln)
                 idx += 1
                 continue
-            if not in_fence and (m := _WAVE_H2_RE.match(ln)):
-                raw_m = (m.group(1) or m.group(2) or m.group(3) or "").lower()
-                if raw_m == mid.lower():
-                    sec = [ln]
+            if not in_fence and _matches_mid(ln):
+                group_titles: list[str] = []
+                while idx < len(lines) and _matches_mid(lines[idx]):
+                    head_ln = lines[idx]
+                    title_clean = head_ln.lstrip("#").strip()
+                    if title_clean:
+                        group_titles.append(title_clean)
+                    sec = [head_ln]
                     sec_fence = False
                     idx += 1
                     while idx < len(lines):
@@ -222,8 +235,20 @@ def _archive_doc_wave_sections(art_dir: Path, mid: str, archive_dir: Path) -> li
                         sec.append(nxt)
                         idx += 1
                     extracted.append("".join(sec).strip())
-                    out_lines.append(f"> Archived {mid} section to archive/{safe_ms}/{doc_name}.\n\n")
-                    continue
+                    peek = idx
+                    while peek < len(lines) and lines[peek].strip() == "":
+                        peek += 1
+                    if peek < len(lines) and _matches_mid(lines[peek]):
+                        idx = peek
+                    else:
+                        idx = peek
+                        break
+                if len(group_titles) == 1:
+                    out_lines.append(f"> Archived {group_titles[0]} to archive/{safe_ms}/{doc_name}.\n\n")
+                else:
+                    titles_str = "; ".join(group_titles)
+                    out_lines.append(f"> Archived {mid} sections ({titles_str}) to archive/{safe_ms}/{doc_name}.\n\n")
+                continue
             out_lines.append(ln)
             idx += 1
         if extracted:

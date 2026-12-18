@@ -224,6 +224,7 @@ def build_verify_log_record(
     ssh_host_arg: str | None,
     adversarial: bool,
     probe_kind: str | None,
+    diagnose: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Validate an existing verification log file and build a verification record."""
     lp = Path(verify_log_raw)
@@ -265,15 +266,17 @@ def build_verify_log_record(
             exit_code = 1
 
     code_passed: bool | None = None
+    code_res: dict[str, Any] | None = None
     if check_code:
         layers = list(((data.get("code_rules") or {}).get("layer_order")) or [])
-        cres = run_code_check(
+        code_res = run_code_check(
             eff_repo, layer_order=layers, ssh_host=eff_ssh,
             ignore_paths=[state_path.resolve().parent, *(data.get("denied_paths") or [])],
+            diagnose=diagnose,
             skip_git=(str(data.get("vcs") or "git").lower() != "git"),
         )
-        code_passed = bool(cres["passed"])
-        reports.append(str(cres["report"]))
+        code_passed = bool(code_res["passed"])
+        reports.append(str(code_res["report"]))
         if not code_passed:
             exit_code = 1
 
@@ -310,6 +313,12 @@ def build_verify_log_record(
         rec["file_check_passed"] = file_passed
     if code_passed is not None:
         rec["code_check_passed"] = code_passed
+        if isinstance(code_res, dict):
+            rec["repo_mass"] = code_res.get("repo_mass")
+            rec["duplicate_blocks_count"] = len(code_res.get("duplicate_blocks") or [])
+            rec["unreferenced_symbols_count"] = len(code_res.get("unreferenced_symbols") or [])
+            if diagnose:
+                rec["diagnose"] = code_res.get("diagnose")
     if metric_passed is not None:
         rec["metric_check_passed"] = metric_passed
         rec["metrics"] = parsed_metrics
@@ -415,7 +424,9 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
     adversarial = bool(getattr(args, "adversarial", False)) or (raw_pk is not None)
     repro_fail = bool(getattr(args, "repro_fail", False))
     check_files = bool(getattr(args, "check_files", False))
-    check_code = bool(getattr(args, "check_code", False))
+    diagnose_flag = bool(getattr(args, "diagnose", False))
+    check_code = bool(getattr(args, "check_code", False)) or diagnose_flag
+    save_baseline = bool(getattr(args, "save_baseline", False))
     metrics_arg = getattr(args, "metrics", None)
     if not any((cmd_arg, use_baseline, vlog_arg, check_files, check_code, metrics_arg)):
         return err_exit("verify --task requires at least one of --cmd, --baseline, --verify-log, --check-files, --check-code, or --metrics.")
@@ -454,9 +465,13 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
                 base_ref=getattr(args, "base", None), patch_file=getattr(args, "patch_file", None),
                 commit_sha=getattr(args, "commit", None), repo_dir_arg=getattr(args, "repo_dir", None),
                 ssh_host_arg=getattr(args, "ssh_host", None), adversarial=adversarial, probe_kind=raw_pk,
+                diagnose=diagnose_flag,
             )
             if emsg or rec is None:
                 return err_exit(emsg or "Verification log check failed.")
+            if save_baseline and isinstance(rec.get("repo_mass"), dict):
+                data.setdefault("code_rules", {})["repo_baseline"] = dict(rec["repo_mass"])
+                rec["baseline_saved"] = True
             task.setdefault("verifications", []).append(rec)
             task["updated_at"] = rec["timestamp"]
             if int(rec["exit_code"]) != 0 and not repro_fail and int(task.get("reopen_count", 0)) >= 1:
@@ -480,6 +495,7 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
     reports: list[str] = []
     file_passed: bool | None = None
     code_passed: bool | None = None
+    code_res: dict[str, Any] | None = None
     eff_repo = str(getattr(args, "repo_dir", None) or "").strip() or str(snap.get("repo_dir") or "").strip() or eff_cwd or str(Path.cwd())
     eff_ssh = (str(getattr(args, "ssh_host", None) or "").strip() or str(snap.get("ssh_host") or "").strip()) or None
 
@@ -507,13 +523,14 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
 
         if check_code:
             layers = list(((snap.get("code_rules") or {}).get("layer_order")) or [])
-            cres = run_code_check(
+            code_res = run_code_check(
                 eff_repo, layer_order=layers, ssh_host=eff_ssh,
                 ignore_paths=[state_path.resolve().parent, *(snap.get("denied_paths") or [])],
+                diagnose=diagnose_flag,
                 skip_git=(str(snap.get("vcs") or "git").lower() != "git"),
             )
-            code_passed = bool(cres["passed"])
-            reports.append(str(cres["report"]))
+            code_passed = bool(code_res["passed"])
+            reports.append(str(code_res["report"]))
 
     metric_passed: bool | None = None
     if parsed_metrics is not None:
@@ -549,6 +566,12 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
         rec["file_check_passed"] = file_passed
     if code_passed is not None:
         rec["code_check_passed"] = code_passed
+        if isinstance(code_res, dict):
+            rec["repo_mass"] = code_res.get("repo_mass")
+            rec["duplicate_blocks_count"] = len(code_res.get("duplicate_blocks") or [])
+            rec["unreferenced_symbols_count"] = len(code_res.get("unreferenced_symbols") or [])
+            if diagnose_flag:
+                rec["diagnose"] = code_res.get("diagnose")
     if metric_passed is not None:
         rec["metric_check_passed"] = metric_passed
         rec["metrics"] = parsed_metrics
@@ -573,6 +596,9 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
         if (om := str(((data.get("workers") or {}).get(owner) or {}).get("model") or "").strip()):
             rec["owner_model"] = om
         rec["after_review_count"] = len(task.get("reviews") or [])
+        if save_baseline and isinstance(rec.get("repo_mass"), dict):
+            data.setdefault("code_rules", {})["repo_baseline"] = dict(rec["repo_mass"])
+            rec["baseline_saved"] = True
         task.setdefault("verifications", []).append(rec)
         task["updated_at"] = now
         if int(exit_code) != 0 and not repro_fail and int(task.get("reopen_count", 0)) >= 1:

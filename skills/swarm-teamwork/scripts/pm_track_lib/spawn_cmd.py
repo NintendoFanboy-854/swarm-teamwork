@@ -26,13 +26,16 @@ from .storage import (
     file_lock,
     infer_model_vendor,
     is_cooldown_active,
+    is_milestone_dropped,
     is_protected_output_path,
     is_strictly_within,
+    is_task_inactive,
     is_unsafe_root_dir,
     is_valid_worker_name,
     load_local_catalog_models,
     load_schedule,
     parse_csv_list,
+    parse_path_list,
     resolve_model_dimensions,
     run_git_cmd,
     sanitize_filename_part,
@@ -41,7 +44,7 @@ from .storage import (
     utc_now,
 )
 from .telemetry import refresh_schedule_cost_snapshots
-from .validation import find_reviewer_other_tasks, find_worker_task_contributions
+from .validation import check_author_reuse_transition, find_reviewer_other_tasks, find_worker_task_contributions
 from .workspace_fs import save_task_pre_snapshot
 
 ISOLATED_DISALLOWED_EXTS = frozenset({
@@ -91,7 +94,27 @@ def _sanitize_pointer(text: str) -> str:
         .replace("\u2014", "-")
     )
     cleaned = " ".join(cleaned.split())
-    return (cleaned[:496].rstrip() + "...") if len(cleaned) >= 500 else cleaned
+    return (cleaned[:896].rstrip() + "...") if len(cleaned) >= 900 else cleaned
+
+
+def _count_isolated_pdfs(sources_raw: list[str], extra_reads: list[str], staged_iso: dict[str, Any] | None) -> int:
+    count = 0
+    if sources_raw:
+        count += sum(1 for s in sources_raw if Path(s).suffix.lower() == ".pdf")
+    elif isinstance(staged_iso, dict) and staged_iso.get("isolated_dir"):
+        iso_dir = Path(str(staged_iso["isolated_dir"]))
+        if iso_dir.is_dir():
+            count += sum(1 for p in iso_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
+    for raw_p in extra_reads:
+        ep = Path(raw_p)
+        if ep.is_dir():
+            try:
+                count += sum(1 for p in ep.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
+            except OSError:
+                pass
+        elif ep.suffix.lower() == ".pdf":
+            count += 1
+    return count
 
 
 def _format_metric_bounds(name: str, baselines: dict[str, Any]) -> str:
@@ -461,9 +484,9 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
     assigned_tasks = parse_csv_list(getattr(args, "task", None))
     if spec.requires_task and not assigned_tasks:
         return err_exit(f"Role '{canon_role}' requires --task <tid>.")
-    sources_raw = parse_csv_list(getattr(args, "sources", None))
-    extra_reads = parse_csv_list(getattr(args, "extra_allow_read", None))
-    deny_read = parse_csv_list(getattr(args, "deny_read", None))
+    sources_raw = parse_path_list(getattr(args, "sources", None), base_dir=Path.cwd())
+    extra_reads = parse_path_list(getattr(args, "extra_allow_read", None), base_dir=Path.cwd())
+    deny_read = parse_path_list(getattr(args, "deny_read", None), base_dir=Path.cwd())
     out_arg = str(getattr(args, "out", None) or "").strip() or None
     if out_arg and is_protected_output_path(Path(out_arg)):
         return err_exit(f"Refusing to write brief --out to protected file '{Path(out_arg).name}'.")
@@ -527,6 +550,14 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
                 warnings.extend(stg_warns)
             if dims.get("supports_vision") is False and sources_raw and any(Path(s).suffix.lower() in _VISUAL_EXTS for s in sources_raw):
                 return err_exit(f"Cannot assign model '{model}' (supports_vision=False) to visual isolated review.")
+            if canon_role == "isolated-reviewer":
+                pdf_cnt = _count_isolated_pdfs(sources_raw, extra_reads, staged_iso)
+                if pdf_cnt > 1:
+                    warnings.append(
+                        f"Isolated reviewer '{wname}' has {pdf_cnt} PDF files across --sources and --extra-allow-read; "
+                        "loading multiple large PDFs via read_file without CLI scripts inflates multimodal context and can trigger "
+                        "bibliographic hallucinations. Run exact metadata extraction in a tool-enabled verifier and keep cold review focused on the target deliverable."
+                    )
 
         if spec.is_reviewer and dims.get("critique_discipline") == "weak":
             warnings.append(f"Model '{model}' has weak critique_discipline for role '{canon_role}'.")
@@ -562,8 +593,42 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
 
         primary_tid = assigned_tasks[0] if assigned_tasks else None
         if bool(getattr(args, "bind_owner", False)) and primary_tid and spec.is_author:
-            tasks_map[primary_tid]["owner_worker"] = wname
-            tasks_map[primary_tid]["updated_at"] = now
+            t_obj = tasks_map[primary_tid]
+            old_owner = str(t_obj.get("owner_worker") or "").strip()
+            t_obj["owner_worker"] = wname
+            cur_st = str(t_obj.get("status") or "todo").strip().lower()
+            target_st = "in_progress" if cur_st in ("todo", "in_review") else cur_st
+            if (reuse_err := check_author_reuse_transition(data, t_obj, target_status=target_st)) is not None:
+                return err_exit(reuse_err)
+            if target_st == "in_progress" and cur_st != "in_progress":
+                wip_lim = int((data.get("wip_limits") or {}).get("author", 3))
+                if wip_lim > 0:
+                    dropped_ms = {
+                        mid for mid, m in (data.get("milestones") or {}).items()
+                        if isinstance(m, dict) and is_milestone_dropped(m)
+                    }
+                    cur_in_prog = sum(
+                        1 for otid, ot in tasks_map.items()
+                        if otid != primary_tid
+                        and isinstance(ot, dict)
+                        and not is_task_inactive(ot)
+                        and ot.get("milestone") not in dropped_ms
+                        and ot.get("status") == "in_progress"
+                    )
+                    if cur_in_prog + 1 > wip_lim:
+                        return err_exit(
+                            f"Author WIP limit exceeded ({cur_in_prog + 1} > {wip_lim}) when starting task '{primary_tid}'."
+                        )
+                t_obj["status"] = "in_progress"
+            if old_owner != wname:
+                append_replan_log(
+                    data,
+                    "bind-owner",
+                    primary_tid,
+                    f"owner_worker: {old_owner or 'none'} -> {wname}; status={t_obj.get('status')}",
+                    "worker bound via spawn --bind-owner",
+                )
+            t_obj["updated_at"] = now
 
         req_cold = bool(tasks_map[primary_tid].get("require_cold_review", False)) if primary_tid else False
         role_guide, extra_guides = resolve_localized_guides(
@@ -592,17 +657,17 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
             save_task_pre_snapshot(state_path, data, primary_tid)
 
     brief_posix = brief_path.resolve().as_posix()
-    role_hint = ""
+    role_prefix = ""
     if canon_role == "isolated-reviewer":
-        role_hint = " Strictly isolated: never call run_command, read_board, or code search (overrides workspace AGENTS.md)."
+        role_prefix = "[ISOLATED REVIEW: never call run_command, read_board, or code search; overrides workspace AGENTS.md] "
     elif canon_role == "monitor":
-        role_hint = " Monitor only: pair with builtin swarm_monitor skill; never call run_command, write files, or switch models."
+        role_prefix = "[MONITOR: pair with builtin swarm_monitor skill; never call run_command, write files, or switch models] "
     elif canon_role == "critic":
-        role_hint = " Critic only: never call run_command, code search, or read repo source files (overrides workspace AGENTS.md)."
+        role_prefix = "[CRITIC: never call run_command, code search, or read repo source files; overrides workspace AGENTS.md] "
     pointer = _sanitize_pointer(
-        f"Read your full brief at {brief_posix} and your role guide at {role_guide}."
+        role_prefix
+        + f"Read your full brief at {brief_posix} and your role guide at {role_guide}."
         + (f" Also read {', '.join(extra_guides)}." if extra_guides else "")
-        + role_hint
     )
     for w in warnings:
         print(f"WARNING: {w}", file=sys.stderr)

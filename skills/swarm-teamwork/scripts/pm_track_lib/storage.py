@@ -392,6 +392,64 @@ def parse_csv_list(raw: str | list[str] | None, normalize_paths: bool = False) -
     return result
 
 
+def parse_path_list(raw: str | list[str] | None, *, base_dir: Path | None = None) -> list[str]:
+    """Parse repeatable, JSON-array, or comma-separated paths while preserving existing filenames with commas."""
+    if not raw:
+        return []
+    chunks: list[str] = []
+    raw_items = raw if isinstance(raw, list) else [str(raw)]
+    for item in raw_items:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                arr = json.loads(s)
+                if isinstance(arr, list):
+                    chunks.extend(str(x).strip() for x in arr if str(x).strip())
+                    continue
+            except json.JSONDecodeError:
+                pass
+        chunks.append(s)
+
+    def _exists(cand_str: str) -> bool:
+        p = Path(cand_str)
+        if not p.is_absolute() and base_dir is not None:
+            p = base_dir / p
+        try:
+            return p.exists()
+        except OSError:
+            return False
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for chunk in chunks:
+        if "," not in chunk or _exists(chunk):
+            if chunk not in seen:
+                seen.add(chunk)
+                result.append(chunk)
+            continue
+        segs = chunk.split(",")
+        idx, n = 0, len(segs)
+        while idx < n:
+            matched_end: int | None = None
+            for end in range(n, idx + 1, -1):
+                joined = ",".join(segs[idx:end]).strip()
+                if joined and _exists(joined):
+                    matched_end = end
+                    break
+            if matched_end is not None:
+                chosen = ",".join(segs[idx:matched_end]).strip()
+                idx = matched_end
+            else:
+                chosen = segs[idx].strip()
+                idx += 1
+            if chosen and chosen not in seen:
+                seen.add(chosen)
+                result.append(chosen)
+    return result
+
+
 def is_valid_worker_name(name: str) -> bool:
     if not isinstance(name, str):
         return False

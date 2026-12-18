@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .roles import canonicalize_role
+from .roles import ROLE_SPECS, canonicalize_role
 from .storage import (
     VALID_PROBE_KINDS,
     append_replan_log,
@@ -35,13 +35,67 @@ from .validation import (
     check_author_reuse_transition,
     check_reviewer_reuse,
     check_task_done_requirements,
+    compute_consecutive_rejection_rounds,
     evaluate_metrics,
     find_reviewer_other_tasks,
+    infer_next_review_round,
     is_passing_verification,
     parse_metrics_input,
 )
 from .verify_cmd import build_verify_log_record, run_code_check
 from .workspace_fs import check_task_file_scope, resolve_git_commit
+
+_COMPLETE_ONLY_ATTRS = (
+    ("commit", "--commit"),
+    ("verify_log", "--verify-log"),
+    ("probe_log", "--probe-log"),
+    ("probe_kind", "--probe-kind"),
+    ("metrics", "--metrics"),
+    ("check_files", "--check-files"),
+    ("check_code", "--check-code"),
+    ("patch_file", "--patch-file"),
+    ("base", "--base"),
+    ("skip_file_check", "--skip-file-check"),
+    ("allow_stale_base", "--allow-stale-base"),
+    ("repro_checked", "--repro-checked"),
+)
+
+
+def _reject_complete_only_flags(args: argparse.Namespace, mode_label: str) -> str | None:
+    bad = [flag for attr, flag in _COMPLETE_ONLY_ATTRS if bool(getattr(args, attr, None))]
+    if bad:
+        return f"Flag(s) {', '.join(bad)} are only valid with --complete (not in {mode_label} mode)."
+    return None
+
+
+def _collect_task_workers_to_kill(data: dict[str, Any], tid: str, owner: str, reviewer: str) -> list[str]:
+    targets: list[str] = []
+    for cand in (owner, reviewer):
+        if cand and cand not in targets:
+            targets.append(cand)
+    tasks_map = data.get("tasks") or {}
+    dropped = {m for m, r in (data.get("milestones") or {}).items() if isinstance(r, dict) and is_milestone_dropped(r)}
+    for wn, w in sorted((data.get("workers") or {}).items()):
+        if wn in targets or not isinstance(w, dict) or w.get("status") != "active":
+            continue
+        w_canon = canonicalize_role(str(w.get("role") or ""), worker_name=wn)
+        spec = ROLE_SPECS.get(w_canon or "")
+        if spec is None or not spec.requires_task:
+            continue
+        assigned = [str(x) for x in (w.get("assigned_tasks") or []) if str(x).strip()]
+        if tid not in assigned:
+            continue
+        other_active = [
+            otid for otid in assigned
+            if otid != tid
+            and isinstance(tasks_map.get(otid), dict)
+            and not is_task_inactive(tasks_map[otid])
+            and tasks_map[otid].get("status") != "done"
+            and tasks_map[otid].get("milestone") not in dropped
+        ]
+        if not other_active:
+            targets.append(wn)
+    return targets
 
 
 def _check_stale_base(args: argparse.Namespace, data: dict[str, Any], task: dict[str, Any]) -> tuple[str | None, tuple[str, str, str] | None]:
@@ -89,6 +143,10 @@ def _try_kill_worker(data: dict[str, Any], task_id: str, wname: str, now: str) -
 
 
 def _handle_challenge(args: argparse.Namespace, state_path: Path) -> int:
+    if bool(getattr(args, "complete", False)):
+        return err_exit("--complete cannot be combined with --challenger / --decision.")
+    if (bad_msg := _reject_complete_only_flags(args, "challenge")) is not None:
+        return err_exit(bad_msg)
     tid = str(args.task or "").strip()
     challenger = str(args.challenger or "").strip()
     decision = str(args.decision or "").strip().lower()
@@ -98,6 +156,12 @@ def _handle_challenge(args: argparse.Namespace, state_path: Path) -> int:
     review_file = str(getattr(args, "review_file", None) or "").strip() or None
     if decision == "escalate-user" and not review_file:
         return err_exit("--decision escalate-user requires --review-file <path> pointing to the challenger evidence.")
+    seq_arg = getattr(args, "seq", None)
+    if seq_arg is not None and seq_arg < 0:
+        return err_exit("--seq must be non-negative.")
+    render_out = str(getattr(args, "render_out", None) or "").strip() or None
+    if render_out and is_protected_output_path(Path(render_out)) and Path(render_out).name.lower() != "progress.md":
+        return err_exit(f"Refusing to write --out to protected file '{Path(render_out).name}'.")
     tr_dir = getattr(args, "transcript_dir", None)
     req_tr = bool(getattr(args, "require_transcript", False))
 
@@ -105,6 +169,9 @@ def _handle_challenge(args: argparse.Namespace, state_path: Path) -> int:
         data = load_schedule(state_path)
         if tid not in (data.get("tasks") or {}):
             return err_exit(f"Task '{tid}' not found.")
+        cur_seq = int(data.get("last_milestone_seq", 0))
+        if seq_arg is not None and seq_arg < cur_seq:
+            return err_exit(f"--seq {seq_arg} cannot be less than current last_milestone_seq ({cur_seq}).")
         task = data["tasks"][tid]
         owner = str(task.get("owner_worker") or "").strip()
         if challenger == owner:
@@ -132,20 +199,47 @@ def _handle_challenge(args: argparse.Namespace, state_path: Path) -> int:
             "decision": decision,
             "reason": reason,
             "review_file": review_file,
+            "after_review_count": len(task.get("reviews") or []),
             "timestamp": now,
         })
         task["needs_arch_challenge"] = False
-        if decision == "escalate-user":
+        if decision == "continue":
+            task["rejection_rounds"] = 0
+        elif decision == "escalate-user":
             task["awaiting_user_decision"] = True
             task["status"] = "blocked"
         elif decision == "replan":
             task["status"] = "todo"
         task["updated_at"] = now
         append_replan_log(data, "resolve-challenge", tid, f"decision={decision}; challenger={challenger}", reason)
+
+        killed_workers: list[str] = []
+        if bool(getattr(args, "kill_worker", False)):
+            k_ok, _, k_err = _try_kill_worker(data, tid, challenger, now)
+            if k_err:
+                return err_exit(k_err)
+            if k_ok:
+                killed_workers.append(challenger)
+
+        if seq_arg is not None:
+            record_seq_snapshot(data, seq_arg)
+        refresh_schedule_cost_snapshots(data, state_path=state_path, transcript_dir=tr_dir)
+        md = get_progress_renderer()(data) if render_out else None
         save_schedule(state_path, data)
         sync_runtime_guards(state_path, data)
+        if render_out and md is not None:
+            atomic_write_text(Path(render_out), md)
 
-    print(json.dumps({"task": tid, "challenger": challenger, "decision": decision, "awaiting_user_decision": bool(task.get("awaiting_user_decision", False)), "transcript_audit": audit_res}, indent=2))
+    print(json.dumps({
+        "task": tid,
+        "challenger": challenger,
+        "decision": decision,
+        "status": task.get("status"),
+        "awaiting_user_decision": bool(task.get("awaiting_user_decision", False)),
+        "killed_workers": killed_workers,
+        "transcript_audit": audit_res,
+        "rendered_to": Path(render_out).as_posix() if render_out else None,
+    }, indent=2))
     emit_jit_hints(data, context="gate", stream=sys.stderr)
     return 0
 
@@ -164,6 +258,8 @@ def cmd_gate(args: argparse.Namespace, state_path: Path) -> int:
     complete = bool(getattr(args, "complete", False))
     if complete and result != "pass":
         return err_exit("--complete requires --result pass.")
+    if not complete and (bad_msg := _reject_complete_only_flags(args, "non-complete review")) is not None:
+        return err_exit(bad_msg)
     seq_arg = getattr(args, "seq", None)
     if seq_arg is not None and seq_arg < 0:
         return err_exit("--seq must be non-negative.")
@@ -230,7 +326,7 @@ def cmd_gate(args: argparse.Namespace, state_path: Path) -> int:
 
         now = utc_now()
         reviews = task.setdefault("reviews", [])
-        round_num = args.round if getattr(args, "round", None) is not None else len(reviews) + 1
+        round_num = int(args.round) if getattr(args, "round", None) is not None else infer_next_review_round(task, lens)
         rev_canon = canonicalize_role(str(rev_rec.get("role") or ""), worker_name=reviewer)
         is_isolated = bool(rev_rec.get("isolated_review")) or rev_canon == "isolated-reviewer"
         rev_entry: dict[str, Any] = {
@@ -250,23 +346,59 @@ def cmd_gate(args: argparse.Namespace, state_path: Path) -> int:
             rev_entry["reviewer_isolated"] = True
 
         if not complete:
+            cur_seq = int(data.get("last_milestone_seq", 0))
+            if seq_arg is not None and seq_arg < cur_seq:
+                return err_exit(f"--seq {seq_arg} cannot be less than current last_milestone_seq ({cur_seq}).")
             reviews.append(rev_entry)
-            task["rejection_rounds"] = int(task.get("rejection_rounds", 0)) + 1 if result == "fail" else 0
+            rej = compute_consecutive_rejection_rounds(task)
+            task["rejection_rounds"] = rej
+            reset_idx = int(task.get("reopened_at_review_count", 0))
+            for cr in task.get("challenge_reviews") or []:
+                if isinstance(cr, dict) and isinstance(cr.get("after_review_count"), int):
+                    reset_idx = max(reset_idx, int(cr["after_review_count"]))
+            round_has_fail = any(
+                isinstance(r, dict) and int(r.get("round", 0)) == int(round_num) and r.get("result") == "fail"
+                for r in reviews[reset_idx:]
+            )
+            if result == "fail" or round_has_fail:
+                if task.get("status") in ("todo", "in_review"):
+                    task["status"] = "in_progress"
+            elif task.get("status") in ("todo", "in_progress"):
+                task["status"] = "in_review"
             task["updated_at"] = now
-            rej = int(task["rejection_rounds"])
-            if result == "fail":
+            if result == "fail" and not task.get("needs_arch_challenge"):
                 if rej >= 2:
                     task["needs_arch_challenge"] = True
                     append_replan_log(data, "arch-challenge-triggered", tid, f"rejection_rounds={rej}", "consecutive review rejections reached 2")
                 elif int(task.get("reopen_count", 0)) >= 1:
                     task["needs_arch_challenge"] = True
                     append_replan_log(data, "arch-challenge-triggered", tid, f"reopen_count={task.get('reopen_count')}", "reopened task failed review")
+
+            killed_workers: list[str] = []
+            if bool(getattr(args, "kill_worker", False)):
+                k_ok, _, k_err = _try_kill_worker(data, tid, reviewer, now)
+                if k_err:
+                    return err_exit(k_err)
+                if k_ok:
+                    killed_workers.append(reviewer)
+
+            if seq_arg is not None:
+                record_seq_snapshot(data, seq_arg)
+            refresh_schedule_cost_snapshots(data, state_path=state_path, transcript_dir=tr_dir)
+            md = get_progress_renderer()(data) if render_out else None
             save_schedule(state_path, data)
+            sync_runtime_guards(state_path, data)
+            if render_out and md is not None:
+                atomic_write_text(Path(render_out), md)
+
             print(json.dumps({
-                "task": tid, "reviewer": reviewer, "result": result, "lens": lens, "round": int(round_num),
-                "completed": False, "consecutive_rejection_rounds": rej,
+                "task": tid, "status": task.get("status"), "reviewer": reviewer, "result": result,
+                "lens": lens, "round": int(round_num), "completed": False,
+                "consecutive_rejection_rounds": rej,
                 "needs_arch_challenge": bool(task.get("needs_arch_challenge", False)),
+                "killed_workers": killed_workers,
                 "transcript_audits": audits,
+                "rendered_to": Path(render_out).as_posix() if render_out else None,
             }, indent=2))
             emit_jit_hints(data, context="gate", stream=sys.stderr)
             return 0
@@ -374,9 +506,7 @@ def cmd_gate(args: argparse.Namespace, state_path: Path) -> int:
 
         killed_workers: list[str] = []
         if bool(getattr(args, "kill_worker", False)):
-            for target_w in (owner, reviewer):
-                if not target_w:
-                    continue
+            for target_w in _collect_task_workers_to_kill(data, tid, owner, reviewer):
                 k_ok, _, k_err = _try_kill_worker(data, tid, target_w, now)
                 if k_err:
                     return err_exit(k_err)
