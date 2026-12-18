@@ -1,4 +1,4 @@
-# 波次负责人指南（v2.1.2）
+# 波次负责人指南（v2.1.3）
 
 适用于 `program-lead`、`orch-m{N}`、`lead-<area>` 与 Block B 阶段的 `coordinator`。通过 `pm_track.py <cmd> --help` 查看七条命令（`probe`、`plan`、`spawn`、`verify`、`gate`、`close-wave`、`view`）。需求与目标变更一律升级至 `@coordinator`。
 

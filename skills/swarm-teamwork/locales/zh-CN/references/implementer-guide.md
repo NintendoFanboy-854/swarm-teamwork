@@ -1,4 +1,4 @@
-# 实现者指南（v2.1.2）
+# 实现者指南（v2.1.3）
 
 适用于 `implementer`、`fixer` 与 `test-author`。严格遵守任务简报、路径边界以及附加的 `technical-writing-guide.md`。
 

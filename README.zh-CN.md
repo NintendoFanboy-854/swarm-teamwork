@@ -4,7 +4,7 @@
 
 Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）的迭代软件工程与科研计算编排插件，支持按项目规模在 1 至 3 层代理结构间切换：第 1 层（`coordinator` 直连叶节点代理）、第 2 层（`coordinator` 到波次负责人再到叶节点代理）以及第 3 层（`coordinator` 到 `program-lead` 再到波次负责人与叶节点代理）。
 
-`2.1.2` 版本采用 `schema_version` 5，将 CLI 全面收敛为 7 条生命周期事务命令（`probe`、`plan`、`spawn`、`verify`、`gate`、`close-wave`、`view`），将 `PreToolUse` 收缩为极简顶层主控启动门禁，并将子代理读写隔离与盲审边界全部下沉至提交门禁与波次关闭门禁的双地面真值核验：宿主分块日志 `tool_calls` 审计，以及带跨全模式常驻 `frozen_paths` `SHA-256` 基线的磁盘/Git 核验。
+`2.1.3` 版本采用 `schema_version` 5，将 CLI 全面收敛为 7 条生命周期事务命令（`probe`、`plan`、`spawn`、`verify`、`gate`、`close-wave`、`view`），将 `PreToolUse` 收缩为极简顶层主控启动门禁，并将子代理读写隔离与盲审边界全部下沉至提交门禁与波次关闭门禁的双地面真值核验：宿主分块日志 `tool_calls` 审计，以及带跨全模式常驻 `frozen_paths` `SHA-256` 基线的磁盘/Git 核验。
 
 ## 定位与边界
 
@@ -32,7 +32,7 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 
 ## Schema v5 升级说明
 
-`2.1.2` 版本采用 `schema_version` 5，不保留对 `schema_version` 4 及更早版本状态文件（`schedule.json`、`model-catalog.json`、`runtime-guards.json`）的向后兼容层。新项目请通过 `pm_track.py plan --json <init_json>` 干净初始化，并通过 `pm_track.py probe --check-schema` 校验。
+`2.1.3` 版本采用 `schema_version` 5，不保留对 `schema_version` 4 及更早版本状态文件（`schedule.json`、`model-catalog.json`、`runtime-guards.json`）的向后兼容层。新项目请通过 `pm_track.py plan --json <init_json>` 干净初始化，并通过 `pm_track.py probe --check-schema` 校验。
 
 ## 包含内容
 

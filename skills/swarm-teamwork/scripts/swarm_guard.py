@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal top-level PreToolUse startup and swarm lifecycle gate for swarm-teamwork v2.1.2."""
+"""Minimal top-level PreToolUse startup and swarm lifecycle gate for swarm-teamwork v2.1.3."""
 
 from __future__ import annotations
 

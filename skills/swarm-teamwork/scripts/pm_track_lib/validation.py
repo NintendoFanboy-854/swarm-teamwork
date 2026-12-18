@@ -19,6 +19,7 @@ from .storage import (
     infer_model_vendor,
     is_cooldown_active,
     is_exact_int,
+    is_milestone_active,
     is_milestone_closed,
     is_milestone_dropped,
     is_num,
@@ -133,17 +134,13 @@ def compute_dag_layers(task_ids: list[str], deps_map: dict[str, list[str]]) -> l
 
 
 def compute_ready_tasks(data: dict[str, Any], target_mids: list[str] | None = None) -> list[dict[str, Any]]:
-    """Return todo tasks in target/active milestones whose active dependencies are all done."""
+    """Return todo tasks in active (optionally targeted) milestones whose active dependencies are all done."""
     milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
     tasks = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
     dropped_ms = {mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_dropped(m)}
-    if target_mids is None:
-        mset = {
-            mid for mid, m in milestones.items()
-            if isinstance(m, dict) and not is_milestone_closed(m) and not is_milestone_dropped(m)
-        }
-    else:
-        mset = set(target_mids) - dropped_ms
+    mset = {mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_active(m)}
+    if target_mids is not None:
+        mset &= set(target_mids)
 
     active_tids = sorted(
         tid for tid, t in tasks.items()

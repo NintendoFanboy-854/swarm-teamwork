@@ -514,9 +514,13 @@ def cmd_spawn(args: argparse.Namespace, state_path: Path) -> int:
             return err_exit(f"Derived tier {tier} (parent '{parent}') exceeds schedule depth {max_depth}.")
 
         tasks_map = data.get("tasks") or {}
+        milestones_map = data.get("milestones") or {}
         for tid in assigned_tasks:
             if tid not in tasks_map:
                 return err_exit(f"Assigned task '{tid}' not found.")
+            t_ms = milestones_map.get(str(tasks_map[tid].get("milestone") or ""))
+            if isinstance(t_ms, dict) and is_milestone_dropped(t_ms):
+                return err_exit(f"Assigned task '{tid}' belongs to dropped milestone '{t_ms.get('id')}'.")
             if spec.is_reviewer:
                 if (other := find_reviewer_other_tasks(data, wname, tid, state_path=state_path)):
                     return err_exit(f"Reviewer '{wname}' already reviewed other task(s): {', '.join(other)}.")

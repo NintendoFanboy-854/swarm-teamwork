@@ -1,4 +1,4 @@
-# Implementer Guide (v2.1.2)
+# Implementer Guide (v2.1.3)
 
 For `implementer`, `fixer`, and `test-author`. Follow your brief, ownership boundaries, and `technical-writing-guide.md` when attached.
 

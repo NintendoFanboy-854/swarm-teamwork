@@ -1,4 +1,4 @@
-# Wave Monitor Guide (v2.1.2)
+# Wave Monitor Guide (v2.1.3)
 
 For `monitor` and `monitor-m{N}` workers. Pair this guide with Antigravity's builtin `swarm_monitor` skill. Every wave uses a fresh monitor that is destroyed before `close-wave`.
 

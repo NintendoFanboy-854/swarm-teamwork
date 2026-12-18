@@ -75,7 +75,7 @@ def _detect_system_locale() -> str:
 
 
 def _probe_pypi(url: str = _DEFAULT_PYPI_URL, timeout: float = 3.0) -> dict[str, Any]:
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "swarm-teamwork/2.1.2"})
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "swarm-teamwork/2.1.3"})
     t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

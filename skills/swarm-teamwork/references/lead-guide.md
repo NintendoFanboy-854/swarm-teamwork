@@ -1,4 +1,4 @@
-# Wave Lead Guide (v2.1.2)
+# Wave Lead Guide (v2.1.3)
 
 For `program-lead`, `orch-m{N}`, `lead-<area>`, and Block B `coordinator`. Run `pm_track.py <cmd> --help` (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`). Escalate requirement or goal edits to `@coordinator`.
 

@@ -13,6 +13,7 @@ from .storage import (
     file_lock,
     format_md_code,
     is_cooldown_active,
+    is_milestone_active,
     is_milestone_closed,
     is_milestone_dropped,
     is_task_inactive,
@@ -236,9 +237,11 @@ def _build_scope_view(data: dict[str, Any], target_mids: list[str]) -> dict[str,
         tid for tid, t in tasks.items()
         if isinstance(t, dict) and t.get("milestone") in tset and not is_task_inactive(t)
     )
-    scoped_set = set(scoped_tids)
-    scoped_deps = {tid: [d for d in (tasks[tid].get("deps") or []) if d in scoped_set] for tid in scoped_tids}
-    layers_raw = compute_dag_layers(scoped_tids, scoped_deps)
+    active_mids = {m for m in tset if isinstance(milestones.get(m), dict) and is_milestone_active(milestones[m])}
+    exec_tids = [tid for tid in scoped_tids if tasks[tid].get("milestone") in active_mids]
+    exec_set = set(exec_tids)
+    exec_deps = {tid: [d for d in (tasks[tid].get("deps") or []) if d in exec_set] for tid in exec_tids}
+    layers_raw = compute_dag_layers(exec_tids, exec_deps)
     parallel_layers = [{"layer": idx, "tasks": layer} for idx, layer in enumerate(layers_raw)]
     ready_tasks = compute_ready_tasks(data, target_mids=target_mids)
     wip = data.get("wip_limits") if isinstance(data.get("wip_limits"), dict) else {"author": 3, "review": 2}

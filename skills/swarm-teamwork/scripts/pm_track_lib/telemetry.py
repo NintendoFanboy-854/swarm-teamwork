@@ -648,7 +648,7 @@ def merge_catalog_model_stats(
 
 
 def _fetch_json_url(url: str, timeout: float = 10.0) -> Any | None:
-    req = urllib.request.Request(url, headers={"User-Agent": "swarm-teamwork/2.1.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "swarm-teamwork/2.1.3"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))

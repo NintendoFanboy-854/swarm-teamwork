@@ -1,4 +1,4 @@
-# Verifier, Challenger, and Auditor Guide (v2.1.2)
+# Verifier, Challenger, and Auditor Guide (v2.1.3)
 
 Read Shared Rules plus your role section only. All tool calls and read/write paths are audited from host transcripts at `gate` and `close-wave`.
 

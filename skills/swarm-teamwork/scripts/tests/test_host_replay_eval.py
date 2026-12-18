@@ -305,6 +305,48 @@ class TestHostReplayEval(BaseV2TestCase):
         self.assertEqual(p_wip_ok.returncode, 0, msg=p_wip_ok.stderr)
         self.assertEqual(json.loads(p_wip_ok.stdout)["wip_limits"], {"author": 4, "review": 3})
 
+    def test_planned_milestone_tasks_are_not_ready_or_layered_until_activated(self) -> None:
+        p_init = self.run_plan({
+            "init": {"project": "rolling", "depth": 1, "vcs": "none"},
+            "milestones": [
+                {"id": "M1", "title": "Now", "active": True},
+                {"id": "M2", "title": "Later"},
+                {"id": "M3", "title": "Abandoned"},
+            ],
+            "requirements": [{"id": "REQ-1", "kind": "must", "title": "Core"}],
+            "tasks": [
+                {"id": "T1", "milestone": "M1", "title": "Current wave", "reqs": ["REQ-1"]},
+                {"id": "T2", "milestone": "M2", "title": "Future A", "reqs": ["REQ-1"]},
+                {"id": "T3", "milestone": "M2", "title": "Future B", "reqs": ["REQ-1"]},
+                {"id": "T4", "milestone": "M3", "title": "Dropped work", "reqs": ["REQ-1"]},
+            ],
+        })
+        self.assertEqual(p_init.returncode, 0, msg=p_init.stderr)
+        self.assertNotIn("ready to swarm", p_init.stderr)
+
+        v_open = json.loads(self.run_cli("view", "--active", "--json").stdout)
+        self.assertEqual([m["id"] for m in v_open["milestones"]], ["M1", "M2", "M3"])
+        self.assertEqual([r["id"] for r in v_open["ready_tasks"]], ["T1"])
+        self.assertEqual(v_open["parallel_layers"], [{"layer": 0, "tasks": ["T1"]}])
+
+        v_m2 = json.loads(self.run_cli("view", "--milestone", "M2", "--json").stdout)
+        self.assertEqual(v_m2["ready_tasks"], [])
+        self.assertEqual(v_m2["parallel_layers"], [])
+
+        p_act = self.run_plan({"milestones": [
+            {"id": "M2", "op": "activate", "reason": "M1 accepted"},
+            {"id": "M3", "op": "drop", "reason": "out of scope"},
+        ]})
+        self.assertEqual(p_act.returncode, 0, msg=p_act.stderr)
+        self.assertIn("ready to swarm in parallel now (T1, T2, T3)", p_act.stderr)
+        v_act = json.loads(self.run_cli("view", "--active", "--json").stdout)
+        self.assertEqual([r["id"] for r in v_act["ready_tasks"]], ["T1", "T2", "T3"])
+
+        # Tasks of a dropped milestone cannot be assigned
+        sp = self.run_cli("spawn", "--worker", "impl-4", "--role", "implementer", "--model", "gemini-2.5-pro", "--task", "T4", "--bind-owner")
+        self.assertEqual(sp.returncode, 1)
+        self.assertIn("dropped milestone 'M3'", sp.stderr)
+
     def test_fs_parallel_sibling_scope_snapshot_preservation_and_patch_hunk_enforcement(self) -> None:
         src = self.repo / "src"
         src.mkdir(parents=True, exist_ok=True)

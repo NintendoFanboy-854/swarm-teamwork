@@ -476,6 +476,11 @@ def is_milestone_dropped(milestone: dict[str, Any]) -> bool:
     return str(milestone.get("status", "")).lower() in DROPPED_MILESTONE_STATUSES
 
 
+def is_milestone_active(milestone: dict[str, Any]) -> bool:
+    """Only 'active' milestones are executable; 'planned' milestones are not yet started."""
+    return str(milestone.get("status", "")).lower() == "active" and not is_milestone_closed(milestone)
+
+
 def is_task_inactive(task: dict[str, Any]) -> bool:
     return task.get("status") in INACTIVE_TASK_STATUSES
 
@@ -841,10 +846,7 @@ def emit_jit_hints(
             )
 
     if context in ("plan", "gate"):
-        active_ms = {
-            mid for mid, ms in milestones.items()
-            if isinstance(ms, dict) and not is_milestone_closed(ms) and not is_milestone_dropped(ms)
-        }
+        active_ms = {mid for mid, ms in milestones.items() if isinstance(ms, dict) and is_milestone_active(ms)}
         wip = data.get("wip_limits") if isinstance(data.get("wip_limits"), dict) else {}
         wip_a = int(wip.get("author", 3))
         in_prog = sum(
