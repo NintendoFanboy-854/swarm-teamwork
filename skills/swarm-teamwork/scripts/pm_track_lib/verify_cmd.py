@@ -322,13 +322,87 @@ def build_verify_log_record(
     return rec, ("\n".join(reports) if reports else None), None
 
 
+def _handle_standalone_baseline(args: argparse.Namespace, state_path: Path) -> int:
+    if not state_path.is_file():
+        return err_exit(f"State file not found: {state_path}. Cannot run --baseline without schedule.json.")
+    timeout_val = float(getattr(args, "timeout", 300.0))
+    lock_timeout = float(getattr(args, "lock_timeout", 1800.0))
+    if timeout_val < 0 or lock_timeout < 0:
+        return err_exit("--timeout and --lock-timeout must be non-negative.")
+    cli_lock = str(getattr(args, "resource_lock", None) or "").strip() or None
+    if cli_lock is not None and not is_valid_resource_lock_name(cli_lock):
+        return err_exit(f"Invalid --resource-lock '{cli_lock}'.")
+
+    with file_lock(state_path):
+        snap = load_schedule(state_path)
+    bcmd = str(snap.get("baseline_cmd") or "").strip()
+    if not bcmd:
+        return err_exit("No baseline_cmd registered in schedule.json. Set baseline_cmd via 'pm_track.py plan'.")
+
+    eff_cwd = str(getattr(args, "cwd", None) or "").strip() or str(snap.get("repo_dir") or "").strip() or None
+    log_dir = Path(str(getattr(args, "log_dir", None) or (state_path.resolve().parent / "logs")))
+    label = str(getattr(args, "label", None) or "baseline").strip() or "baseline"
+    if label == "test":
+        label = "baseline"
+
+    lock_wait_sec: float | None = None
+    with contextlib.ExitStack() as stack:
+        if cli_lock:
+            tw0 = time.monotonic()
+            try:
+                stack.enter_context(file_lock(get_resource_lock_path(cli_lock), timeout_sec=lock_timeout))
+            except TimeoutError:
+                return err_exit(f"Timed out after {lock_timeout:g}s waiting for resource lock '{cli_lock}'.")
+            lock_wait_sec = round(max(0.0, time.monotonic() - tw0), 3)
+        t0 = time.monotonic()
+        raw_out, exit_code, timed_out = _run_shell_with_timeout(bcmd, eff_cwd, timeout_val)
+        dur_sec = round(max(0.0, time.monotonic() - t0), 3)
+
+    vac_rejected = False
+    if exit_code == 0:
+        if (vac_hit := detect_vacuous_probe_output(raw_out.decode("utf-8", errors="replace"))) is not None:
+            vac_rejected = True
+            exit_code = 1
+            raw_out += f"\nVerification cannot pass with zero executed cases (matched '{vac_hit}').\n".encode("utf-8")
+
+    log_file = _allocate_log_file(log_dir, "project", label)
+    log_file.write_bytes(raw_out)
+    out: dict[str, Any] = {
+        "baseline": True,
+        "label": label,
+        "cmd": bcmd,
+        "exit_code": int(exit_code),
+        "log_path": log_file.resolve().as_posix(),
+        "log_sha256": hashlib.sha256(raw_out).hexdigest(),
+        "timestamp": utc_now(),
+        "duration_sec": dur_sec,
+    }
+    if timed_out:
+        out["timed_out"] = True
+    if vac_rejected:
+        out["vacuous_probe_rejected"] = True
+    if cli_lock:
+        out["resource_lock"] = cli_lock
+        out["lock_wait_sec"] = lock_wait_sec
+    print(json.dumps(out, indent=2))
+    return int(exit_code)
+
+
 def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
-    """Run or log task verifications/probes with resource locks, or run standalone AST code checks."""
+    """Run or log task verifications/probes with resource locks, or run standalone baseline/AST checks."""
+    use_baseline = bool(getattr(args, "baseline", False))
+    cmd_arg = getattr(args, "cmd", None)
+    vlog_arg = getattr(args, "verify_log", None)
+    if use_baseline and (cmd_arg or vlog_arg):
+        return err_exit("--baseline cannot be combined with --cmd or --verify-log.")
+
     tid = str(getattr(args, "task", None) or "").strip()
     if not tid:
+        if use_baseline:
+            return _handle_standalone_baseline(args, state_path)
         if bool(getattr(args, "check_code", False)) or bool(getattr(args, "diagnose", False)):
             return _handle_standalone_code_check(args, state_path)
-        return err_exit("Specify --task <tid> for task verification, or --check-code [--diagnose] for repository checks.")
+        return err_exit("Specify --task <tid> for task verification, --baseline, or --check-code [--diagnose] for repository checks.")
 
     timeout_val = float(getattr(args, "timeout", 300.0))
     lock_timeout = float(getattr(args, "lock_timeout", 1800.0))
@@ -340,13 +414,11 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
         return err_exit(f"Invalid --probe-kind '{raw_pk}'.")
     adversarial = bool(getattr(args, "adversarial", False)) or (raw_pk is not None)
     repro_fail = bool(getattr(args, "repro_fail", False))
-    cmd_arg = getattr(args, "cmd", None)
-    vlog_arg = getattr(args, "verify_log", None)
     check_files = bool(getattr(args, "check_files", False))
     check_code = bool(getattr(args, "check_code", False))
     metrics_arg = getattr(args, "metrics", None)
-    if not any((cmd_arg, vlog_arg, check_files, check_code, metrics_arg)):
-        return err_exit("verify --task requires at least one of --cmd, --verify-log, --check-files, --check-code, or --metrics.")
+    if not any((cmd_arg, use_baseline, vlog_arg, check_files, check_code, metrics_arg)):
+        return err_exit("verify --task requires at least one of --cmd, --baseline, --verify-log, --check-files, --check-code, or --metrics.")
 
     cli_lock = str(getattr(args, "resource_lock", None) or "").strip() or None
     if cli_lock is not None and not is_valid_resource_lock_name(cli_lock):
@@ -360,10 +432,17 @@ def cmd_verify(args: argparse.Namespace, state_path: Path) -> int:
         allowed_scopes = [norm for f in (task_snap.get("files") or []) if (norm := normalize_path(str(f)))]
         task_lock = str(task_snap.get("resource_lock") or "").strip() or None
 
+    if use_baseline:
+        cmd_arg = str(snap.get("baseline_cmd") or "").strip()
+        if not cmd_arg:
+            return err_exit("No baseline_cmd registered in schedule.json. Set baseline_cmd via 'pm_track.py plan'.")
+
     eff_lock = cli_lock or task_lock
-    eff_cwd = str(getattr(args, "cwd", None) or "").strip() or None
+    eff_cwd = str(getattr(args, "cwd", None) or "").strip() or (str(snap.get("repo_dir") or "").strip() or None if use_baseline else None)
     log_dir = Path(str(getattr(args, "log_dir", None) or (state_path.resolve().parent / "logs")))
     label = str(getattr(args, "label", None) or "test").strip() or "test"
+    if use_baseline and label == "test":
+        label = "baseline"
 
     if vlog_arg:
         with file_lock(state_path):

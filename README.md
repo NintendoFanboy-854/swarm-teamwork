@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Swarm Teamwork is an Antigravity plugin for structured multi-agent software engineering and scientific computing across 1 to 3 worker tiers: Tier 1 (`coordinator` to leaf workers), Tier 2 (`coordinator` to wave leads to leaf workers), and Tier 3 (`coordinator` to `program-lead` to wave leads to leaf workers).
 
-Version `2.0.0` introduces `schema_version` 5, consolidates the CLI into 7 lifecycle transaction commands (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`), shrinks `PreToolUse` to a fast top-level coordinator startup gate, and enforces worker read/write and blind-review isolation at commit and wave-close gates using two ground-truth sources: host transcript `tool_calls` audits and filesystem/Git checks with an always-on `frozen_paths` SHA-256 baseline.
+Version `2.1.0` uses `schema_version` 5, consolidates the CLI into 7 lifecycle transaction commands (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`), shrinks `PreToolUse` to a fast top-level coordinator startup gate, and enforces worker read/write and blind-review isolation at commit and wave-close gates using two ground-truth sources: host transcript `tool_calls` audits and filesystem/Git checks with an always-on `frozen_paths` SHA-256 baseline.
 
 ## Positioning and Boundaries
 
@@ -32,7 +32,7 @@ Version `2.0.0` introduces `schema_version` 5, consolidates the CLI into 7 lifec
 
 ## Schema v5 Upgrade Note
 
-Version `2.0.0` uses `schema_version` 5 and drops backward compatibility with `schema_version` 4 and earlier state files (`schedule.json`, `model-catalog.json`, `runtime-guards.json`). Initialize new work cleanly with `pm_track.py plan --json <init_json>` and verify files with `pm_track.py probe --check-schema`.
+Version `2.1.0` uses `schema_version` 5 and drops backward compatibility with `schema_version` 4 and earlier state files (`schedule.json`, `model-catalog.json`, `runtime-guards.json`). Initialize new work cleanly with `pm_track.py plan --json <init_json>` and verify files with `pm_track.py probe --check-schema`.
 
 ## What Is Included
 
@@ -46,7 +46,7 @@ Version `2.0.0` uses `schema_version` 5 and drops backward compatibility with `s
   - [technical-writing-guide.md](skills/swarm-teamwork/references/technical-writing-guide.md): On-demand guide for external papers, reports, figures, tables, and user guides covering reader boundaries, reproducible methodology, display math, literal labels, and fresh two-stage cold review.
 - `skills/swarm-teamwork/scripts/pm_track.py` and `skills/swarm-teamwork/scripts/pm_track_lib/`: Python 3.10+ standard library CLI exposing 7 lifecycle commands backed by a single closed 12-role `ROLE_SPECS` table, chunked host transcript auditor, `code_roots`/`frozen_paths` engine, AST/brace code scanner, and DAG cost telemetry.
 - `hooks.json`, `run_guard.cmd`, `run_guard.sh`, and `swarm_guard.py`: Minimal fail-closed top-level `PreToolUse` startup gate verified by `pm_track.py probe --verify-hooks`.
-- Unit test suite in `skills/swarm-teamwork/scripts/tests/`: Modular `unittest` coverage across all 7 commands, hook probes, transcript audits, `code_roots`/`frozen_paths`, and local deployment.
+- Unit test suite in `skills/swarm-teamwork/scripts/tests/`: Modular `unittest` coverage across all 7 commands, hook probes, sanitized real-host chunked transcript replay evals, `code_roots`/`frozen_paths`, and local deployment.
 
 ## CLI Commands (7 Lifecycle Transactions)
 
@@ -55,11 +55,11 @@ Run `python -B skills/swarm-teamwork/scripts/pm_track.py <command> --help` for e
 | Command | Core Responsibility |
 | :--- | :--- |
 | `probe` | Zero-side-effect environment probe, Python path cache (`--write-python-path`), top-level hook self-test (`--verify-hooks`), schema v5 check (`--check-schema`), and model catalog/quota sync (`--sync-models`, `--check-quota`). Never calls `git` unless `--vcs git` is passed. |
-| `plan` | Single atomic declarative JSON transaction (`--json`) for initialization (`init`), sources, metric bounds, requirements (with causal DAG rework impact and `--dry-run`), milestones (`user_check`, `confirm_before_activate`, `confirm_intent`), `lock_request` (with audited `amend_goal` and authorizing `user_seq` message sequence number), tasks, issues, and `vendor_cooldowns`. |
+| `plan` | Single atomic declarative JSON transaction (`--json`) for initialization (`init`), optional `baseline_cmd`, sources, metric bounds, requirements (with causal DAG rework impact and `--dry-run`), milestones (`user_check`, `confirm_before_activate`, `confirm_intent`), `lock_request` (with audited `amend_goal` and authorizing `user_seq` message sequence number), tasks, issues, and `vendor_cooldowns`. |
 | `spawn` | Atomic worker registration (deterministic `--tier` derived from `--parent`), role reuse and cooldown checks, anonymized `isolated-reviewer` staging (with visual and `.mp4` keyframe sheet checks), localized brief generation emitting a single-line `board_pointer`, plus `--switch-model`, batch `--kill`, and auditable zero-contribution `--kill --discard --reason`. |
-| `verify` | Task verification and adversarial probes with machine-wide `--resource-lock` mutexes, vacuous zero-case output rejection, metric evaluation, `code_roots`/`frozen_paths`/Git file checks (`--check-files`), and standalone or task-level `--check-code [--diagnose]` AST scanning (local or streamed over `--ssh-host`). |
+| `verify` | Task verification, registered `--baseline` checks (standalone or per-task), and adversarial probes with machine-wide `--resource-lock` mutexes, vacuous zero-case output rejection, metric evaluation, `code_roots`/`frozen_paths`/Git file checks (`--check-files`), and standalone or task-level `--check-code [--diagnose]` AST scanning (local or streamed over `--ssh-host`). |
 | `gate` | Dual ground-truth commit gate: audits worker host transcripts against `ROLE_SPECS` and verifies `code_roots`/Git scope (`--check-files`) plus always-on `frozen_paths` SHA-256; records multi-lens reviews, resolves architecture challenges (`continue`, `replan`, `escalate-user`), and atomically completes tasks (`--complete`). |
-| `close-wave` | Enforces wave worker and `monitor` retirement, audits wave worker transcripts (with fail-closed replacement checks for `--discard` workers) and `frozen_paths`, backfills DAG cost (`pass0`, `local_rework`, `escaped_rework`) and `model-catalog.json` stats, compacts closed waves to `archive/<milestone>/schedule_slice.json`, supports final project verification (`--check-completion`), and renders `HANDOFF.md` and `PROGRESS.md`. |
+| `close-wave` | Enforces wave worker and `monitor` retirement, audits wave worker transcripts (with fail-closed replacement checks for `--discard` workers) and `frozen_paths`, backfills DAG cost (`pass0`, `local_rework`, `escaped_rework`) and `model-catalog.json` stats, emits non-blocking structural entropy drift and `> 25%` orchestration overhead advisories, compacts closed waves to `archive/<milestone>/schedule_slice.json`, supports final project verification (`--check-completion`), and renders `HANDOFF.md` and `PROGRESS.md`. |
 | `view` | Progressive read-only inspection (`--active`, `--all`, `--milestone`, `--task`), empirical model stats (`--stats`), and full invariant validation (`--validate [--check-completion]`). |
 
 ## Installation

@@ -1,4 +1,4 @@
-# Wave Lead Guide (v2.0.0)
+# Wave Lead Guide (v2.1.0)
 
 For `program-lead`, `orch-m{N}`, `lead-<area>`, and Block B `coordinator`. Run `pm_track.py <cmd> --help` (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`). Escalate requirement or goal edits to `@coordinator`.
 
@@ -6,7 +6,7 @@ For `program-lead`, `orch-m{N}`, `lead-<area>`, and Block B `coordinator`. Run `
 
 - Inspect state with `pm_track.py view --active` (`--milestone`, `--task`, `--stats`, `--validate`), not by reading `schedule.json` directly.
 - Treat plans as revisable hypotheses: detail only the active wave, keep parallel `files` disjoint (`competitive_group` for A/B variants), and serialize shared files with `deps`.
-- Use `pm_track.py plan --json <json|file>` to configure tasks (`review_lenses`, `required_metrics`, `resource_lock`, `require_adversarial`, `require_cold_review`), metric bounds (`metrics`), and `code_roots` / `frozen_paths`.
+- Use `pm_track.py plan --json <json|file>` to configure tasks (`review_lenses`, `required_metrics`, `resource_lock`, `require_adversarial`, `require_cold_review`), metric bounds (`metrics`), optional `baseline_cmd`, and `code_roots` / `frozen_paths`.
 - Register workers, stage isolated blind-review deliverables (`--sources`), and generate localized briefs in one atomic call via `pm_track.py spawn`; pass the returned `board_pointer` to `swarm{action:"add"}`. Spawn a fresh `monitor-m{N}` for every wave.
 - Respect deterministic role reuse boundaries: zero cross-task or cross-lens reviewer reuse; authors may be reused serially within the same wave only on overlapping `files` or direct `deps` and never across waves or after an architecture challenge.
 - Cite contract and equation locators verbatim rather than paraphrasing formulas or indexing; scrub internal code identifiers, raw CSV column headers, and shorthand from external deliverable briefs.
@@ -15,7 +15,7 @@ For `program-lead`, `orch-m{N}`, `lead-<area>`, and Block B `coordinator`. Run `
 
 ## 2. Verification, Reviews, and Challenges
 
-- Run or register task tests, adversarial probes, and `--resource-lock` serialized builds/solvers via `pm_track.py verify --task <tid>`.
+- Run or register task tests, registered baseline checks (`--baseline`), adversarial probes, and `--resource-lock` serialized builds/solvers via `pm_track.py verify --task <tid>`.
 - On `FAIL`, run `pm_track.py gate --task <tid> --reviewer <w> --result fail`, log a blocking issue via `plan`, and route Round 1 fixes to `@<author>`. Fix rounds must independently spot-check headline quantitative outputs, not only prior defects.
 - On `[blocked]`, revise tasks or contracts via `plan` or spawn a fresh read-only `challenger` rather than forcing the original brief.
 - On `needs_arch_challenge` or reality conflicts, spawn a fresh `challenger` and run `pm_track.py gate --task <tid> --challenger <w> --decision <continue|replan|escalate-user> --reason <text>`. On `replan`, assign a fresh fixer; on `escalate-user` (requires `--review-file`), stop workarounds and escalate to `@coordinator`.

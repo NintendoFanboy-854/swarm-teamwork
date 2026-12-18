@@ -196,6 +196,8 @@ def _apply_init(init_cfg: Any, state_path: Path, errors: list[str]) -> dict[str,
         data["repo_dir"] = rd
     if (sh := _s(init_cfg.get("ssh_host"))):
         data["ssh_host"] = sh
+    if (bc := _s(init_cfg.get("baseline_cmd"))):
+        data["baseline_cmd"] = bc
     if layers:
         data["code_rules"] = {"layer_order": layers}
     if frozen and data.get("repo_dir"):
@@ -773,8 +775,20 @@ def cmd_plan(args: argparse.Namespace, state_path: Path) -> int:
                 return err_exit(f"State file not found: {state_path}. Include an 'init' section to initialize it.")
             candidate = copy.deepcopy(load_schedule(state_path))
 
+        if "baseline_cmd" in plan:
+            raw_bc = plan.get("baseline_cmd")
+            if raw_bc is None or _s(raw_bc) == "":
+                candidate.pop("baseline_cmd", None)
+                append_replan_log(candidate, "update-baseline-cmd", "project", "cleared", "baseline_cmd cleared")
+            elif isinstance(raw_bc, str):
+                candidate["baseline_cmd"] = _s(raw_bc)
+                append_replan_log(candidate, "update-baseline-cmd", "project", candidate["baseline_cmd"], "baseline_cmd updated")
+            else:
+                errors.append("baseline_cmd must be a string or null.")
+
         summary = {
             "initialized": "init" in plan,
+            "baseline_cmd": candidate.get("baseline_cmd"),
             "sources": _apply_sources(candidate, plan.get("sources") or [], state_path, now, errors),
             "metrics": _apply_metrics(candidate, plan.get("metrics") or [], now, errors),
             "milestones": _apply_milestones(candidate, plan.get("milestones") or [], now, errors),

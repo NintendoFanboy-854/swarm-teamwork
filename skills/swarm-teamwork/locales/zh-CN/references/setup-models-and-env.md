@@ -1,4 +1,4 @@
-# 模型与环境探测指南（v2.0.0）
+# 模型与环境探测指南（v2.1.0）
 
 适用于 Block A 阶段的 `coordinator` 与 `explorer`。凡属事实均须先通过工具核实，无法证实则明确写 `"cannot be confirmed"`。
 

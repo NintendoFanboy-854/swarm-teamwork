@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swarm Teamwork v2.0.0 lifecycle CLI (7 commands, Python 3.10+ stdlib only)."""
+"""Swarm Teamwork v2.1.0 lifecycle CLI (7 commands, Python 3.10+ stdlib only)."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="pm_track.py",
-        description="Swarm Teamwork v2.0.0 lifecycle CLI: probe, plan, spawn, verify, gate, close-wave, view.",
+        description="Swarm Teamwork v2.1.0 lifecycle CLI: probe, plan, spawn, verify, gate, close-wave, view.",
         allow_abbrev=False,
     )
     parser.add_argument("-f", "--file", default="schedule.json", help="Path to schedule.json state file.")
@@ -108,6 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", parents=[file_parent], help="Run or log task verifications, adversarial probes, or whole-repo AST checks.")
     p_verify.add_argument("--task", default=None, help="Task ID to verify (omit for standalone --check-code).")
     p_verify.add_argument("--cmd", default=None, help="Shell verification command to execute and log.")
+    p_verify.add_argument("--baseline", action="store_true", help="Run the registered schedule baseline_cmd (standalone or for --task).")
     p_verify.add_argument("--verify-log", default=None, help="Existing non-empty verification log file to register.")
     p_verify.add_argument("--label", default="test", help="Verification label (default: test).")
     p_verify.add_argument("--cwd", default=None, help="Working directory for --cmd.")

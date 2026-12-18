@@ -178,9 +178,10 @@ class TestDeployLocal(unittest.TestCase):
                 if p.is_file()
             }
             self.assertEqual(deployed_files, expected)
+            expected_version = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"]
             self.assertEqual(
                 json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"],
-                "2.0.0",
+                expected_version,
             )
             leftovers = [
                 p.name

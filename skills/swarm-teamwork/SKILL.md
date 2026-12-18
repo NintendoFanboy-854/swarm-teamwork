@@ -6,7 +6,7 @@ description: >-
 disable-model-invocation: true
 ---
 
-# Swarm Teamwork Coordinator (v2.0.0)
+# Swarm Teamwork Coordinator (v2.1.0)
 
 Live-model workers (`schema_version` 5; clean init only, zero legacy migration; `pm_track.py --help`: `probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`).
 
@@ -42,7 +42,7 @@ Closed 12-role `ROLE_SPECS` map to 6 literal guides (choose `locale: "en"` or `"
 Read `setup-models-and-env.md` on every call (including `[skip-interview]`):
 
 0. **Python 3.10+**: `run_guard.cmd`/`.sh` fails closed if missing; stop and ask on an empty `/swarm-teamwork`.
-1. **Probe and Init**: Run `pm_track.py probe --verify-hooks --check-schema --write-python-path --locale <auto|en|zh-CN>` (add `--vcs git` only for Git repos; never invokes `git` by default). Initialize `schedule.json` via `pm_track.py plan --json <init_json>` (configure `vcs: git|fs|none`, `code_roots`, `frozen_paths`, `denied_paths`, `locale`) before spawning any `explorer` or `critic`.
+1. **Probe and Init**: Run `pm_track.py probe --verify-hooks --check-schema --write-python-path --locale <auto|en|zh-CN>` (add `--vcs git` only for Git repos; never invokes `git` by default). Initialize `schedule.json` via `pm_track.py plan --json <init_json>` (configure `vcs: git|fs|none`, `code_roots`, `frozen_paths`, `denied_paths`, optional `baseline_cmd`, `locale`) before spawning any `explorer` or `critic`.
 2. **Models**: Call `swarm{action:"models", all:true}` + `pm_track.py probe --models-json <json> --sync-models`, inspect the repository read-only (registered `explorer` if needed), and defer model and effort confirmation to Checkpoint 1.
 3. **Intent**: Top-level `coordinator` runs a single-hop decision-tree interview (no subagent asks the user); skip only on `[skip-interview]`. Never ask repository-verifiable facts; ask 1 question per turn via `ask_question` with a recommended default until aligned.
    - Pin 4 boundaries: (1) falsifiable acceptance criteria and multi-dimensional metric bounds (`metrics` / `required_metrics`), (2) untouchable assets and forbidden dirs (`frozen_paths` / `denied_paths` / `code_roots`), (3) error and out-of-bounds failure behavior, (4) optional sample or pre-wave pauses (`user_check` / `confirm_before_activate`). Multi-task (not `[skip-interview]`): draft `REQUEST.md` and spawn registered read-only `critic`.
@@ -54,7 +54,7 @@ See `lead-guide.md`:
 
 1. **Plan**: Treat plans as revisable hypotheses (detail only the active wave, keep later milestones coarse). Update, reopen, or prune via `pm_track.py plan --json ...` after `M0`, blockers, or wave closes.
 2. **Spawn**: Register worker, stage isolated deliverables if applicable, and emit localized brief + `board_pointer` in one call via `pm_track.py spawn`; spawn via `swarm{action:"add"}` using `board_pointer`, set `title`, print `open_board`, and `swarm_wait`. Always spawn a fresh `monitor-m{N}` per wave.
-3. **Verify and Gate**: Run tests, adversarial probes, `--resource-lock` serialized compute, and AST diagnostics via `pm_track.py verify`. Record reviews, resolve challenges, and complete tasks via `pm_track.py gate` (enforces host transcript audit, `code_roots`/Git diff, always-on `frozen_paths` SHA-256, and orthogonal `review_lenses`).
+3. **Verify and Gate**: Run tests, registered baseline checks (`--baseline`), adversarial probes, `--resource-lock` serialized compute, and AST diagnostics via `pm_track.py verify`. Record reviews, resolve challenges, and complete tasks via `pm_track.py gate` (enforces host transcript audit, `code_roots`/Git diff, always-on `frozen_paths` SHA-256, and orthogonal `review_lenses`).
 4. **Changes and Reality Conflicts**: Only `coordinator` runs `lock_request` (`amend_goal` with authorizing user message sequence `user_seq`), requirement updates, or `clear_user_decision` (unlocking an `escalate-user` conflict after user decision with `user_seq`). On `needs_arch_challenge` or `blocked` reality conflicts, spawn a fresh `challenger` and run `pm_track.py gate --task <tid> --challenger <w> --decision <continue|replan|escalate-user> --reason <text>` (passing `--review-file <path>` for `escalate-user`). On `escalate-user`, stop workarounds and present reproduced evidence and options to the user.
 5. **Close Wave**: Destroy wave workers and `monitor-m{N}` bottom up (`swarm{action:"kill"}` + `spawn --worker <csv> --kill`; for aborted zero-contribution workers replaced cleanly, use `spawn --worker <w> --kill --discard --reason <text>`), then run `pm_track.py close-wave --milestone <mid> --seq <seq>` (monotonic wave sequence number) to audit wave transcripts, check `frozen_paths`, archive `archive/<mid>/schedule_slice.json`, backfill DAG cost and model stats, and write `HANDOFF.md` and `PROGRESS.md`.
 

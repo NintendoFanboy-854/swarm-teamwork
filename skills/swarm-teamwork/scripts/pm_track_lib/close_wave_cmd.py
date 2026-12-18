@@ -48,7 +48,10 @@ from .validation import (
     load_archived_records,
     validate_schedule,
 )
+from .verify_cmd import run_code_check
 from .workspace_fs import verify_frozen_baseline
+
+_OVERHEAD_WARN_THRESHOLD_PCT = 25.0
 
 _WAVE_H2_RE = re.compile(
     r"^##\s+(?:\[([A-Za-z0-9_-]+)\]|Wave\s+([A-Za-z0-9_-]+)\b|([A-Za-z0-9_-]+)\s*:)",
@@ -129,6 +132,56 @@ def _check_discarded_worker_exemption(
     if not has_replacement:
         return f"wave '{mid}' lacks a clean non-discarded '{canon_role}' replacement"
     return None
+
+
+def _evaluate_wave_entropy(data: dict[str, Any], art_dir: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    """Compare current repo_mass and structural checks against saved repo_baseline without blocking wave close."""
+    repo_dir = str(data.get("repo_dir") or "").strip()
+    rules = data.get("code_rules") if isinstance(data.get("code_rules"), dict) else None
+    base = rules.get("repo_baseline") if isinstance(rules, dict) and isinstance(rules.get("repo_baseline"), dict) else None
+    if not repo_dir or base is None:
+        return None, []
+    layers = [str(x).strip() for x in (rules.get("layer_order") or []) if str(x).strip()] if isinstance(rules, dict) else []
+    res = run_code_check(
+        repo_dir,
+        layer_order=layers,
+        ssh_host=data.get("ssh_host"),
+        ignore_paths=[art_dir, *(data.get("denied_paths") or [])],
+        skip_git=(str(data.get("vcs") or "git").strip().lower() != "git"),
+    )
+    mass = res.get("repo_mass") if isinstance(res.get("repo_mass"), dict) else {}
+    base_lines = int(base.get("source_lines") or 0)
+    cur_lines = int(mass.get("source_lines") or 0)
+    delta_lines = cur_lines - base_lines
+    delta_pct = round(100.0 * delta_lines / base_lines, 1) if base_lines > 0 else 0.0
+    dup_cnt = len(res.get("duplicate_blocks") or [])
+    unref_cnt = len(res.get("unreferenced_symbols") or [])
+    viol_cnt = len(res.get("violations") or [])
+    report: dict[str, Any] = {
+        "baseline_source_lines": base_lines,
+        "current_source_lines": cur_lines,
+        "delta_source_lines": delta_lines,
+        "delta_source_pct": delta_pct,
+        "duplicate_blocks_count": dup_cnt,
+        "unreferenced_symbols_count": unref_cnt,
+        "violations_count": viol_cnt,
+        "passed": bool(res.get("passed")),
+    }
+    warns: list[str] = []
+    if base_lines > 0 and delta_lines >= 100 and delta_pct > 20.0:
+        warns.append(
+            f"[entropy] Source lines grew by +{delta_lines} ({delta_pct}% over saved baseline {base_lines}); "
+            "review for dead code or structural consolidation."
+        )
+    if dup_cnt > 0:
+        warns.append(f"[entropy] AST scan detected {dup_cnt} duplicate code block(s); run 'pm_track.py verify --check-code --diagnose'.")
+    if unref_cnt > 0:
+        warns.append(f"[entropy] AST scan detected {unref_cnt} unreferenced symbol(s); run 'pm_track.py verify --check-code --diagnose'.")
+    if viol_cnt > 0:
+        warns.append(f"[entropy] AST scan reported {viol_cnt} structural/layer violation(s); run 'pm_track.py verify --check-code --diagnose'.")
+    if isinstance(rules, dict):
+        rules["last_wave_entropy"] = report
+    return report, warns
 
 
 def _list_linked_worktrees(repo_dir: str | Path, ssh_host: str | None = None) -> list[str]:
@@ -335,6 +388,13 @@ def render_handoff_markdown(
             "",
             f"- Total tokens: input=`{tot['input_tokens']}`, cache_read=`{tot['cache_read_tokens']}` ({tel['cache_read_pct']}%), output=`{tot['output_tokens']}`, turns=`{tot['turns']}`, verify_sec=`{tot['verify_sec']}`",
             f"- Orchestration overhead share: `{tel['overhead_token_share_pct']}%`",
+        ])
+        if float(tel.get("overhead_token_share_pct") or 0.0) > _OVERHEAD_WARN_THRESHOLD_PCT:
+            lines.append(
+                f"- Overhead advisory: orchestration share `{tel['overhead_token_share_pct']}%` exceeds "
+                f"`{_OVERHEAD_WARN_THRESHOLD_PCT:g}%`; consider flatter tier depth (`depth=1`) or fewer concurrent workers on small/serial waves."
+            )
+        lines.extend([
             "",
             "| Task | Pass0 Active Tok | Local Rework Tok | Escaped Rework Tok | Rework Ratio | Verify Sec |",
             "| --- | --- | --- | --- | --- | --- |",
@@ -378,6 +438,20 @@ def render_handoff_markdown(
                 f"- `{wn}` (`{wr.get('role', 'unknown')}`, milestone `{wr.get('milestone') or '-'}`): "
                 f"{wr.get('discard_reason', '')} (audit_violations={len(viols)})"
             )
+
+    last_entropy = ((data.get("code_rules") or {}).get("last_wave_entropy")) if isinstance(data.get("code_rules"), dict) else None
+    if isinstance(last_entropy, dict):
+        sign = "+" if int(last_entropy.get("delta_source_lines", 0)) >= 0 else ""
+        lines.extend([
+            "",
+            "## Structural Entropy Summary",
+            "",
+            f"- Source lines: `{last_entropy.get('current_source_lines', 0)}` "
+            f"({sign}{last_entropy.get('delta_source_lines', 0)} / {sign}{last_entropy.get('delta_source_pct', 0)}% vs baseline `{last_entropy.get('baseline_source_lines', 0)}`)",
+            f"- Duplicates: `{last_entropy.get('duplicate_blocks_count', 0)}` | "
+            f"Unreferenced symbols: `{last_entropy.get('unreferenced_symbols_count', 0)}` | "
+            f"Violations: `{last_entropy.get('violations_count', 0)}`",
+        ])
 
     lines.append("")
     return "\n".join(lines)
@@ -497,7 +571,14 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
         ms["active"] = False
         ms["closed_at"] = now
         record_seq_snapshot(data, seq)
-        refresh_schedule_cost_snapshots(data, state_path=state_path, transcript_dir=tr_dir)
+        tel = refresh_schedule_cost_snapshots(data, state_path=state_path, transcript_dir=tr_dir)
+        overhead_warnings: list[str] = []
+        if tel.get("has_cost_data") and float(tel.get("overhead_token_share_pct") or 0.0) > _OVERHEAD_WARN_THRESHOLD_PCT:
+            overhead_warnings.append(
+                f"[overhead] Orchestration overhead share is {tel['overhead_token_share_pct']}% "
+                f"(> {_OVERHEAD_WARN_THRESHOLD_PCT:g}% threshold); consider flatter tier depth (depth=1) or reduced parallelism for small/serial waves."
+            )
+        entropy_report, entropy_warnings = _evaluate_wave_entropy(data, art_dir)
 
         stats, _ = compute_model_stats(data, transcript_dir=tr_dir, state_path=state_path)
         cat_arg = getattr(args, "catalog", None)
@@ -516,7 +597,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
             state_path=state_path,
             transcript_dir=tr_dir,
         )
-        val_warns = [*discard_warnings, *val_warns]
+        val_warns = [*discard_warnings, *overhead_warnings, *entropy_warnings, *val_warns]
         if val_errs:
             for e in val_errs:
                 print(f"Error: {e}", file=sys.stderr)
@@ -529,7 +610,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
         atomic_write_text(handoff_out, handoff_md)
         atomic_write_text(render_out, progress_md)
 
-    print(json.dumps({
+    out_payload: dict[str, Any] = {
         "milestone": mid,
         "status": "closed",
         "seq": seq,
@@ -541,6 +622,9 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
         "transcript_audits_count": len(transcript_audits),
         "discarded_workers_audited": discarded_audits,
         "warnings": val_warns,
-    }, indent=2))
+    }
+    if entropy_report is not None:
+        out_payload["entropy_report"] = entropy_report
+    print(json.dumps(out_payload, indent=2))
     emit_jit_hints(data, context="close-wave", stream=sys.stderr)
     return 0

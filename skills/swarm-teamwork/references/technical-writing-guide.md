@@ -1,4 +1,4 @@
-# Technical Writing Guide (v2.0.0)
+# Technical Writing Guide (v2.1.0)
 
 On-demand guide attached alongside a role guide for standalone papers, technical reports, figures, tables, READMEs, and user guides.
 

@@ -1,4 +1,4 @@
-# 波次负责人指南（v2.0.0）
+# 波次负责人指南（v2.1.0）
 
 适用于 `program-lead`、`orch-m{N}`、`lead-<area>` 与 Block B 阶段的 `coordinator`。通过 `pm_track.py <cmd> --help` 查看七条命令（`probe`、`plan`、`spawn`、`verify`、`gate`、`close-wave`、`view`）。需求与目标变更一律升级至 `@coordinator`。
 
@@ -6,7 +6,7 @@
 
 - 通过 `pm_track.py view --active`（`--milestone`、`--task`、`--stats`、`--validate`）查看状态，严禁直接通读 `schedule.json`。
 - 将计划视为可修订假设：只细化当前活跃波次，保持并行任务的 `files` 作用域互不重叠（A/B 对照方案使用 `competitive_group`），共享文件通过 `deps` 串行化。
-- 通过 `pm_track.py plan --json <json|file>` 一次性配置任务（`review_lenses`、`required_metrics`、`resource_lock`、`require_adversarial`、`require_cold_review`）、指标边界（`metrics`）以及 `code_roots` / `frozen_paths`。
+- 通过 `pm_track.py plan --json <json|file>` 一次性配置任务（`review_lenses`、`required_metrics`、`resource_lock`、`require_adversarial`、`require_cold_review`）、指标边界（`metrics`）、可选 `baseline_cmd` 以及 `code_roots` / `frozen_paths`。
 - 通过 `pm_track.py spawn` 原子完成代理注册、盲审匿名暂存（`--sources`）与本地化简报生成，并将返回的 `board_pointer` 传入 `swarm{action:"add"}`。每个波次固定派生全新 `monitor-m{N}`。
 - 严格遵守按角色拆分的确定性复用边界：评审角色禁止跨任务或跨视角复用；实现者仅允许在同一波次中存在 `files` 作用域重叠或直接 `deps` 依赖时串行复用，禁止跨波次复用，触发架构挑战并解除后强制更换新实现者。
 - 简报须原样引用契约与公式定位，不得自行转述公式或索引规则；对外交付任务简报须剔除内部代码变量名、原始 CSV 列名与工程缩写。
@@ -15,7 +15,7 @@
 
 ## 2. 验证、评审与架构挑战
 
-- 通过 `pm_track.py verify --task <tid>` 运行或登记任务测试、对抗探针与 `--resource-lock` 重算力互斥锁。
+- 通过 `pm_track.py verify --task <tid>` 运行或登记任务测试、已登记基线命令（`--baseline`）、对抗探针与 `--resource-lock` 重算力互斥锁。
 - 收到 `FAIL` 时运行 `pm_track.py gate --task <tid> --reviewer <w> --result fail`，通过 `plan` 登记阻塞问题，将首轮修复路由回 `@<author>`；修复轮须独立抽检核心定量输出，不能只盯前序缺陷。
 - 收到 `[blocked]` 时通过 `plan` 修订任务或契约，或派生全新只读 `challenger`，严禁硬推失效简报。
 - 触发 `needs_arch_challenge` 或需求与现实冲突时，派生全新 `challenger` 并执行 `pm_track.py gate --task <tid> --challenger <w> --decision <continue|replan|escalate-user> --reason <text>`：`replan` 须更换新实现者，`escalate-user`（须附 `--review-file`）立即停止绕过并升级至 `@coordinator`。

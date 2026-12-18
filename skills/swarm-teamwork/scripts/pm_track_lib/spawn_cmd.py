@@ -263,6 +263,8 @@ def _render_brief(
         lines.append(f"- Base Ref: `{eff_base}`" if eff_base else "- Base Ref: unset")
     if repo_dir:
         lines.append(f"- Repository Directory: `{repo_dir}`")
+    if not spec.forbid_repo_reads and (bcmd := str(data.get("baseline_cmd") or "").strip()):
+        lines.append(f"- Baseline Command: `{bcmd}`")
     lines.extend([
         f"- Integrity Mode: `{integrity_mode}` ({integrity_rule})",
         f"- Role Guide: `{role_guide}`",

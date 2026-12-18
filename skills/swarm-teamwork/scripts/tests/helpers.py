@@ -1,4 +1,4 @@
-"""Shared isolated test harness helpers for swarm-teamwork v2.0.0 tests."""
+"""Shared isolated test harness helpers for swarm-teamwork v2.1.0 tests."""
 
 from __future__ import annotations
 
