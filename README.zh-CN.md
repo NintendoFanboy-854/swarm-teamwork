@@ -4,7 +4,7 @@
 
 Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）的迭代软件工程与科研计算编排插件，支持按项目规模在 1 至 3 层代理结构间切换：第 1 层（`coordinator` 直连叶节点代理）、第 2 层（`coordinator` 到波次负责人再到叶节点代理）以及第 3 层（`coordinator` 到 `program-lead` 再到波次负责人与叶节点代理）。
 
-`2.1.0` 版本采用 `schema_version` 5，将 CLI 全面收敛为 7 条生命周期事务命令（`probe`、`plan`、`spawn`、`verify`、`gate`、`close-wave`、`view`），将 `PreToolUse` 收缩为极简顶层主控启动门禁，并将子代理读写隔离与盲审边界全部下沉至提交门禁与波次关闭门禁的双地面真值核验：宿主分块日志 `tool_calls` 审计，以及带跨全模式常驻 `frozen_paths` `SHA-256` 基线的磁盘/Git 核验。
+`2.1.1` 版本采用 `schema_version` 5，将 CLI 全面收敛为 7 条生命周期事务命令（`probe`、`plan`、`spawn`、`verify`、`gate`、`close-wave`、`view`），将 `PreToolUse` 收缩为极简顶层主控启动门禁，并将子代理读写隔离与盲审边界全部下沉至提交门禁与波次关闭门禁的双地面真值核验：宿主分块日志 `tool_calls` 审计，以及带跨全模式常驻 `frozen_paths` `SHA-256` 基线的磁盘/Git 核验。
 
 ## 定位与边界
 
@@ -32,7 +32,7 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 
 ## Schema v5 升级说明
 
-`2.1.0` 版本采用 `schema_version` 5，不保留对 `schema_version` 4 及更早版本状态文件（`schedule.json`、`model-catalog.json`、`runtime-guards.json`）的向后兼容层。新项目请通过 `pm_track.py plan --json <init_json>` 干净初始化，并通过 `pm_track.py probe --check-schema` 校验。
+`2.1.1` 版本采用 `schema_version` 5，不保留对 `schema_version` 4 及更早版本状态文件（`schedule.json`、`model-catalog.json`、`runtime-guards.json`）的向后兼容层。新项目请通过 `pm_track.py plan --json <init_json>` 干净初始化，并通过 `pm_track.py probe --check-schema` 校验。
 
 ## 包含内容
 
@@ -55,12 +55,12 @@ Swarm Teamwork 是一个面向 Google Antigravity 原生多代理（`swarm`）�
 | 命令 | 核心职责 |
 | :--- | :--- |
 | `probe` | 默认零副作用的环境探测、Python 路径缓存（`--write-python-path`）、顶层钩子自检（`--verify-hooks`）、schema v5 校验（`--check-schema`）及模型目录与配额同步（`--sync-models`、`--check-quota`）。除非显式指定 `--vcs git`，绝不调用 `git`。 |
-| `plan` | 单一原子声明式 JSON 事务（`--json`），统一完成初始化（`init`）、可选 `baseline_cmd`、信源、指标边界、需求增改删（含因果 DAG 返工影响分析与 `--dry-run`）、里程碑（`user_check`、`confirm_before_activate`、`confirm_intent`）、`lock_request`（含带授权用户消息序号 `user_seq` 审计的 `amend_goal`）、任务、问题与 `vendor_cooldowns`。 |
+| `plan` | 单一原子声明式 JSON 事务（`--json`），统一完成初始化（`init`）、可选 `baseline_cmd` 与运行期 `wip_limits`、信源、指标边界、需求增改删（含因果 DAG 返工影响分析与 `--dry-run`）、里程碑（`user_check`、`confirm_before_activate`、`confirm_intent`）、`lock_request`（含带授权用户消息序号 `user_seq` 审计的 `amend_goal`）、任务、问题与 `vendor_cooldowns`。 |
 | `spawn` | 原子完成代理注册（`--tier` 由 `--parent` 确定性推导）、角色复用与厂商冷却校验、`isolated-reviewer` 匿名交付物暂存（含视觉与 `.mp4` 关键帧拼图校验）、本地化简报生成与单行 `board_pointer` 输出，以及 `--switch-model`、批量 `--kill` 与零贡献中止代理的 `--kill --discard --reason` 审计登记。 |
 | `verify` | 执行或登记任务测试、已登记基线命令（`--baseline`，支持独立或任务级执行）与对抗探针，支持主机级 `--resource-lock` 重算力互斥锁、空洞零用例输出拦截、指标边界核验、`code_roots`/`frozen_paths`/Git 文件核验（`--check-files`），以及独立或任务级 `--check-code [--diagnose]` AST 诊断（支持本地与 `--ssh-host` 流式扫描）。 |
 | `gate` | 双地面真值提交门禁：按 `ROLE_SPECS` 审计代理宿主日志，并核验 `code_roots`/Git 作用域（`--check-files`）与常驻 `frozen_paths` `SHA-256`；记录多视角评审、裁决架构挑战（`continue`、`replan`、`escalate-user`）并原子完成任务结项（`--complete`）。 |
-| `close-wave` | 强制校验波次代理与 `monitor` 已销毁轮换，审计波次代理宿主日志（含 `--discard` 代理的闭环替代校验）并复核 `frozen_paths`，回填 DAG 成本（`pass0`、`local_rework`、`escaped_rework`）与 `model-catalog.json` 经验统计，输出非阻塞结构熵增漂移与编排占比 `> 25%` 告警，将已关波次归档压缩至 `archive/<milestone>/schedule_slice.json`，支持最终完工核验（`--check-completion`），并生成 `HANDOFF.md` 与 `PROGRESS.md`。 |
-| `view` | 渐进式只读查询（`--active`、`--all`、`--milestone`、`--task`）、模型经验统计（`--stats`）与全量不变量核验（`--validate [--check-completion]`）。 |
+| `close-wave` | 强制校验波次代理与 `monitor` 已销毁轮换，审计波次代理宿主日志（含 `--discard` 代理的闭环替代校验）并复核 `frozen_paths`，回填 DAG 成本（`pass0`、`local_rework`、`escaped_rework`）与 `model-catalog.json` 经验统计，对照已存基线报告结构熵检查结果，将已关波次归档压缩至 `archive/<milestone>/schedule_slice.json`，支持最终完工核验（`--check-completion`），并生成 `HANDOFF.md` 与 `PROGRESS.md`。 |
+| `view` | 渐进式只读查询（`--active`、`--all`、`--milestone`、`--task`），输出 `ready_tasks` 与拓扑 `parallel_layers`、模型经验统计（`--stats`）以及全量不变量核验（`--validate [--check-completion]`）。 |
 
 ## 安装方式
 

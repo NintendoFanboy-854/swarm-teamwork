@@ -22,6 +22,8 @@ from .storage import (
 from .telemetry import compute_model_stats
 from .validation import (
     compute_dag_blocking,
+    compute_dag_layers,
+    compute_ready_tasks,
     detect_cycles_kahn,
     evaluate_metrics,
     validate_schedule,
@@ -139,7 +141,16 @@ def render_progress_markdown(data: dict[str, Any]) -> str:
     for tid in topo:
         for dep in deps_map[tid]:
             lines.append(f"  {_mermaid_node_id(dep)} --> {_mermaid_node_id(tid)}")
-    lines.extend(["```", "", "## Tasks", "", "| ID | Milestone | Status | Owner | Blocks | Lenses | Title |", "| --- | --- | --- | --- | --- | --- | --- |"])
+    ready_now = compute_ready_tasks(data)
+    layers_now = compute_dag_layers(active_tids, deps_map)
+    lines.extend(["```", "", "## Tasks", ""])
+    if ready_now:
+        lines.append("- Ready to swarm now: " + ", ".join(format_md_code(r["id"]) for r in ready_now))
+    if layers_now:
+        lines.append("- Parallel DAG layers: " + " -> ".join(f"L{idx}[{', '.join(layer)}]" for idx, layer in enumerate(layers_now)))
+    if ready_now or layers_now:
+        lines.append("")
+    lines.extend(["| ID | Milestone | Status | Owner | Blocks | Lenses | Title |", "| --- | --- | --- | --- | --- | --- | --- |"])
     for tid in topo:
         t = tasks[tid]
         blk_cnt, _ = blocking.get(tid, (0, 0))
@@ -221,6 +232,16 @@ def _build_scope_view(data: dict[str, Any], target_mids: list[str]) -> dict[str,
     anchor = data.get("request_anchor") if isinstance(data.get("request_anchor"), dict) else {}
     now = utc_now()
     tset = set(target_mids)
+    scoped_tids = sorted(
+        tid for tid, t in tasks.items()
+        if isinstance(t, dict) and t.get("milestone") in tset and not is_task_inactive(t)
+    )
+    scoped_set = set(scoped_tids)
+    scoped_deps = {tid: [d for d in (tasks[tid].get("deps") or []) if d in scoped_set] for tid in scoped_tids}
+    layers_raw = compute_dag_layers(scoped_tids, scoped_deps)
+    parallel_layers = [{"layer": idx, "tasks": layer} for idx, layer in enumerate(layers_raw)]
+    ready_tasks = compute_ready_tasks(data, target_mids=target_mids)
+    wip = data.get("wip_limits") if isinstance(data.get("wip_limits"), dict) else {"author": 3, "review": 2}
     cooldowns = {
         v: {"until": cd.get("expires_at") or cd.get("until"), "reason": cd.get("reason")}
         for v, cd in sorted((data.get("vendor_cooldowns") or {}).items())
@@ -233,14 +254,35 @@ def _build_scope_view(data: dict[str, Any], target_mids: list[str]) -> dict[str,
         "repo_dir": data.get("repo_dir"),
         "code_roots": list(data.get("code_roots") or []),
         "frozen_paths": list(data.get("frozen_paths") or []),
+        "wip_limits": {"author": int(wip.get("author", 3)), "review": int(wip.get("review", 2))},
         "integrity_mode": str(data.get("integrity_mode") or "development"),
         "request_locked": bool(anchor.get("locked", False)),
         "core_goal": str(anchor.get("core_goal") or "").strip() if anchor.get("locked") else "",
         "milestones": [{"id": mid, "title": milestones[mid].get("title"), "status": milestones[mid].get("status"), "active": bool(milestones[mid].get("active", False))} for mid in target_mids if isinstance(milestones.get(mid), dict)],
+        "ready_tasks": ready_tasks,
+        "parallel_layers": parallel_layers,
+        "max_parallel_width": max((len(layer) for layer in layers_raw), default=0),
         "tasks": [
-            {"id": tid, "milestone": t.get("milestone"), "title": t.get("title"), "status": t.get("status"), "owner_worker": t.get("owner_worker"), "deps": list(t.get("deps") or []), "review_lenses": list(t.get("review_lenses") or []), "rejection_rounds": int(t.get("rejection_rounds", 0)), "needs_arch_challenge": bool(t.get("needs_arch_challenge", False)), "awaiting_user_decision": bool(t.get("awaiting_user_decision", False))}
-            for tid, t in sorted(tasks.items())
-            if isinstance(t, dict) and t.get("milestone") in tset and not is_task_inactive(t)
+            {
+                "id": tid,
+                "milestone": t.get("milestone"),
+                "title": t.get("title"),
+                "status": t.get("status"),
+                "owner_worker": t.get("owner_worker"),
+                "files": list(t.get("files") or []),
+                "deps": list(t.get("deps") or []),
+                "blocked_by": sorted(
+                    d for d in (t.get("deps") or [])
+                    if isinstance(tasks.get(d), dict) and not is_task_inactive(tasks[d]) and tasks[d].get("status") != "done"
+                ),
+                "resource_lock": t.get("resource_lock"),
+                "review_lenses": list(t.get("review_lenses") or []),
+                "rejection_rounds": int(t.get("rejection_rounds", 0)),
+                "needs_arch_challenge": bool(t.get("needs_arch_challenge", False)),
+                "awaiting_user_decision": bool(t.get("awaiting_user_decision", False)),
+            }
+            for tid in scoped_tids
+            for t in (tasks[tid],)
         ],
         "active_workers": [
             {"name": wn, "tier": w.get("tier"), "parent": w.get("parent"), "role": w.get("role"), "model": w.get("model"), "workspace": w.get("workspace"), "milestone": w.get("milestone")}
@@ -258,14 +300,32 @@ def _build_scope_view(data: dict[str, Any], target_mids: list[str]) -> dict[str,
 
 
 def _format_scope_text(payload: dict[str, Any]) -> str:
+    wip = payload.get("wip_limits") or {}
     lines = [
-        f"Project: {payload['project']} | locale={payload['locale']} | vcs={payload['vcs']} | integrity={payload['integrity_mode']}",
+        f"Project: {payload['project']} | locale={payload['locale']} | vcs={payload['vcs']} | integrity={payload['integrity_mode']} | wip={wip.get('author', 3)}/{wip.get('review', 2)}",
         f"Request locked: {'yes' if payload['request_locked'] else 'no'}" + (f" | Goal: {payload['core_goal']}" if payload["core_goal"] else ""),
         f"Milestones ({len(payload['milestones'])}): " + (", ".join(f"{m['id']}[{m['status']}]" for m in payload["milestones"]) or "none"),
-        f"Tasks ({len(payload['tasks'])}):",
     ]
+    if payload.get("ready_tasks"):
+        lines.append(
+            "Ready to swarm (" + str(len(payload["ready_tasks"])) + "): "
+            + ", ".join(
+                f"{r['id']}(blocks={r['blocks_count']}" + (f",lock={r['resource_lock']}" if r.get("resource_lock") else "") + ")"
+                for r in payload["ready_tasks"]
+            )
+        )
+    if payload.get("parallel_layers"):
+        lines.append(
+            "Parallel layers (max_width=" + str(payload.get("max_parallel_width", 0)) + "): "
+            + " -> ".join(f"L{item['layer']}[{', '.join(item['tasks'])}]" for item in payload["parallel_layers"])
+        )
+    lines.append(f"Tasks ({len(payload['tasks'])}):")
     for t in payload["tasks"]:
         flags = []
+        if t.get("blocked_by"):
+            flags.append("waiting:" + ",".join(t["blocked_by"]))
+        if t.get("resource_lock"):
+            flags.append("lock:" + str(t["resource_lock"]))
         if t["needs_arch_challenge"]:
             flags.append("arch-challenge")
         if t["awaiting_user_decision"]:

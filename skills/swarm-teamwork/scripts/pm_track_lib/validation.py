@@ -116,6 +116,94 @@ def compute_dag_blocking(task_ids: list[str], deps_map: dict[str, list[str]]) ->
     return {tid: (len(desc[tid]), depth[tid]) for tid in task_ids}
 
 
+def compute_dag_layers(task_ids: list[str], deps_map: dict[str, list[str]]) -> list[list[str]]:
+    """Group acyclic tasks into parallel topological layers (L0 has no active deps)."""
+    topo, cycle_nodes, _ = detect_cycles_kahn(task_ids, deps_map)
+    if cycle_nodes:
+        return []
+    node_set = set(task_ids)
+    layer_of: dict[str, int] = {}
+    for tid in topo:
+        parent_layers = [layer_of[d] for d in deps_map.get(tid, []) if d in node_set and d in layer_of]
+        layer_of[tid] = (max(parent_layers) + 1) if parent_layers else 0
+    if not layer_of:
+        return []
+    max_layer = max(layer_of.values())
+    return [sorted(tid for tid, lv in layer_of.items() if lv == idx) for idx in range(max_layer + 1)]
+
+
+def compute_ready_tasks(data: dict[str, Any], target_mids: list[str] | None = None) -> list[dict[str, Any]]:
+    """Return todo tasks in target/active milestones whose active dependencies are all done."""
+    milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
+    dropped_ms = {mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_dropped(m)}
+    if target_mids is None:
+        mset = {
+            mid for mid, m in milestones.items()
+            if isinstance(m, dict) and not is_milestone_closed(m) and not is_milestone_dropped(m)
+        }
+    else:
+        mset = set(target_mids) - dropped_ms
+
+    active_tids = sorted(
+        tid for tid, t in tasks.items()
+        if isinstance(t, dict) and not is_task_inactive(t) and t.get("milestone") not in dropped_ms
+    )
+    active_set = set(active_tids)
+    deps_map = {tid: [d for d in (tasks[tid].get("deps") or []) if d in active_set] for tid in active_tids}
+    _, cycle_nodes, _ = detect_cycles_kahn(active_tids, deps_map)
+    blocking = compute_dag_blocking(active_tids, deps_map) if not cycle_nodes else {}
+
+    ready: list[dict[str, Any]] = []
+    for tid in active_tids:
+        t = tasks[tid]
+        if t.get("milestone") not in mset or t.get("status") != "todo":
+            continue
+        if all(tasks[d].get("status") == "done" for d in deps_map[tid]):
+            blk_cnt, _ = blocking.get(tid, (0, 0))
+            ready.append({
+                "id": tid,
+                "milestone": t.get("milestone"),
+                "title": t.get("title"),
+                "files": list(t.get("files") or []),
+                "blocks_count": blk_cnt,
+                "resource_lock": t.get("resource_lock"),
+            })
+    ready.sort(key=lambda item: (-int(item["blocks_count"]), str(item["id"])))
+    return ready
+
+
+def find_wide_scope_warnings(data: dict[str, Any]) -> list[str]:
+    """Warn when an active task claims an entire code_root directory, structurally blocking parallel edits."""
+    raw_roots = [normalize_path(str(cr)) for cr in (data.get("code_roots") or []) if normalize_path(str(cr))]
+    if not raw_roots:
+        return []
+    root_set = {r.rstrip("/") for r in raw_roots}
+    milestones = data.get("milestones") if isinstance(data.get("milestones"), dict) else {}
+    dropped_ms = {mid for mid, m in milestones.items() if isinstance(m, dict) and is_milestone_dropped(m)}
+    warnings: list[str] = []
+    for tid, t in sorted((data.get("tasks") or {}).items()):
+        if not isinstance(t, dict) or is_task_inactive(t) or t.get("milestone") in dropped_ms:
+            continue
+        if t.get("status") not in ("todo", "in_progress"):
+            continue
+        for raw_f in t.get("files") or []:
+            norm = normalize_path(str(raw_f))
+            if not norm:
+                continue
+            stripped = norm.rstrip("/")
+            if stripped.endswith("/**"):
+                stripped = stripped[:-3].rstrip("/")
+            elif stripped.endswith("/*"):
+                stripped = stripped[:-2].rstrip("/")
+            if stripped in root_set:
+                warnings.append(
+                    f"[scope] Task '{tid}' claims entire code_root '{norm}', which blocks concurrent tasks under '{stripped}'; "
+                    "narrow files to disjoint module paths when sub-units can run in parallel."
+                )
+    return warnings
+
+
 def same_competitive_group(task_a: dict[str, Any], task_b: dict[str, Any]) -> bool:
     ga = str(task_a.get("competitive_group") or "").strip()
     gb = str(task_b.get("competitive_group") or "").strip()
@@ -738,6 +826,7 @@ def validate_schedule(
     if wip_r > 0 and cnt_r > wip_r:
         errors.append(f"WIP review limit exceeded: {cnt_r} in_review tasks > limit {wip_r}.")
 
+    warnings.extend(find_wide_scope_warnings(data))
     warnings.extend(find_worker_reuse_warnings(data, transcript_dir=transcript_dir))
 
     if check_completion:

@@ -51,8 +51,6 @@ from .validation import (
 from .verify_cmd import run_code_check
 from .workspace_fs import verify_frozen_baseline
 
-_OVERHEAD_WARN_THRESHOLD_PCT = 25.0
-
 _WAVE_H2_RE = re.compile(
     r"^##\s+(?:\[([A-Za-z0-9_-]+)\]|Wave\s+([A-Za-z0-9_-]+)\b|([A-Za-z0-9_-]+)\s*:)",
     re.IGNORECASE,
@@ -168,11 +166,6 @@ def _evaluate_wave_entropy(data: dict[str, Any], art_dir: Path) -> tuple[dict[st
         "passed": bool(res.get("passed")),
     }
     warns: list[str] = []
-    if base_lines > 0 and delta_lines >= 100 and delta_pct > 20.0:
-        warns.append(
-            f"[entropy] Source lines grew by +{delta_lines} ({delta_pct}% over saved baseline {base_lines}); "
-            "review for dead code or structural consolidation."
-        )
     if dup_cnt > 0:
         warns.append(f"[entropy] AST scan detected {dup_cnt} duplicate code block(s); run 'pm_track.py verify --check-code --diagnose'.")
     if unref_cnt > 0:
@@ -388,13 +381,6 @@ def render_handoff_markdown(
             "",
             f"- Total tokens: input=`{tot['input_tokens']}`, cache_read=`{tot['cache_read_tokens']}` ({tel['cache_read_pct']}%), output=`{tot['output_tokens']}`, turns=`{tot['turns']}`, verify_sec=`{tot['verify_sec']}`",
             f"- Orchestration overhead share: `{tel['overhead_token_share_pct']}%`",
-        ])
-        if float(tel.get("overhead_token_share_pct") or 0.0) > _OVERHEAD_WARN_THRESHOLD_PCT:
-            lines.append(
-                f"- Overhead advisory: orchestration share `{tel['overhead_token_share_pct']}%` exceeds "
-                f"`{_OVERHEAD_WARN_THRESHOLD_PCT:g}%`; consider flatter tier depth (`depth=1`) or fewer concurrent workers on small/serial waves."
-            )
-        lines.extend([
             "",
             "| Task | Pass0 Active Tok | Local Rework Tok | Escaped Rework Tok | Rework Ratio | Verify Sec |",
             "| --- | --- | --- | --- | --- | --- |",
@@ -571,13 +557,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
         ms["active"] = False
         ms["closed_at"] = now
         record_seq_snapshot(data, seq)
-        tel = refresh_schedule_cost_snapshots(data, state_path=state_path, transcript_dir=tr_dir)
-        overhead_warnings: list[str] = []
-        if tel.get("has_cost_data") and float(tel.get("overhead_token_share_pct") or 0.0) > _OVERHEAD_WARN_THRESHOLD_PCT:
-            overhead_warnings.append(
-                f"[overhead] Orchestration overhead share is {tel['overhead_token_share_pct']}% "
-                f"(> {_OVERHEAD_WARN_THRESHOLD_PCT:g}% threshold); consider flatter tier depth (depth=1) or reduced parallelism for small/serial waves."
-            )
+        refresh_schedule_cost_snapshots(data, state_path=state_path, transcript_dir=tr_dir)
         entropy_report, entropy_warnings = _evaluate_wave_entropy(data, art_dir)
 
         stats, _ = compute_model_stats(data, transcript_dir=tr_dir, state_path=state_path)
@@ -597,7 +577,7 @@ def cmd_close_wave(args: argparse.Namespace, state_path: Path) -> int:
             state_path=state_path,
             transcript_dir=tr_dir,
         )
-        val_warns = [*discard_warnings, *overhead_warnings, *entropy_warnings, *val_warns]
+        val_warns = [*discard_warnings, *entropy_warnings, *val_warns]
         if val_errs:
             for e in val_errs:
                 print(f"Error: {e}", file=sys.stderr)

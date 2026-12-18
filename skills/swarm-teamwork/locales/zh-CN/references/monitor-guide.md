@@ -1,4 +1,4 @@
-# 波次监控员指南（v2.1.0）
+# 波次监控员指南（v2.1.1）
 
 适用于 `monitor` 与 `monitor-m{N}` 代理，需配合 Antigravity 内置 `swarm_monitor` 技能使用。每个波次均使用全新监控员，并在 `close-wave` 前销毁轮换。
 

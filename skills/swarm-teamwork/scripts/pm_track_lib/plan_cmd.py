@@ -786,9 +786,32 @@ def cmd_plan(args: argparse.Namespace, state_path: Path) -> int:
             else:
                 errors.append("baseline_cmd must be a string or null.")
 
+        if "wip_limits" in plan:
+            raw_wip = plan.get("wip_limits")
+            if not isinstance(raw_wip, dict):
+                errors.append("wip_limits must be a JSON object with optional integer author and review fields.")
+            else:
+                cur_wip = candidate.setdefault("wip_limits", {"author": 3, "review": 2})
+                new_a = raw_wip.get("author", cur_wip.get("author", 3))
+                new_r = raw_wip.get("review", cur_wip.get("review", 2))
+                if not is_exact_int(new_a) or new_a < 0 or not is_exact_int(new_r) or new_r < 0:
+                    errors.append("wip_limits.author and wip_limits.review must be integers >= 0.")
+                else:
+                    old_str = f"author={cur_wip.get('author', 3)}, review={cur_wip.get('review', 2)}"
+                    cur_wip["author"] = int(new_a)
+                    cur_wip["review"] = int(new_r)
+                    append_replan_log(
+                        candidate,
+                        "update-wip-limits",
+                        "project",
+                        f"{old_str} -> author={new_a}, review={new_r}",
+                        _s(raw_wip.get("reason")) or "wip_limits updated",
+                    )
+
         summary = {
             "initialized": "init" in plan,
             "baseline_cmd": candidate.get("baseline_cmd"),
+            "wip_limits": candidate.get("wip_limits"),
             "sources": _apply_sources(candidate, plan.get("sources") or [], state_path, now, errors),
             "metrics": _apply_metrics(candidate, plan.get("metrics") or [], now, errors),
             "milestones": _apply_milestones(candidate, plan.get("milestones") or [], now, errors),

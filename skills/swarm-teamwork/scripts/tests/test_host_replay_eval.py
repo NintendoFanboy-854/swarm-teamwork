@@ -228,10 +228,79 @@ class TestHostReplayEval(BaseV2TestCase):
         self.assertIn("entropy_report", cw_out)
         self.assertGreater(cw_out["entropy_report"]["duplicate_blocks_count"], 0)
         self.assertTrue(any(w.startswith("[entropy]") for w in cw_out["warnings"]))
-        self.assertTrue(any(w.startswith("[overhead]") for w in cw_out["warnings"]))
+        self.assertFalse(any(w.startswith("[overhead]") for w in cw_out["warnings"]))
         handoff_txt = (self.art / "HANDOFF.md").read_text(encoding="utf-8")
         self.assertIn("## Structural Entropy Summary", handoff_txt)
-        self.assertIn("Overhead advisory:", handoff_txt)
+        self.assertIn("Orchestration overhead share:", handoff_txt)
+
+    def test_view_parallel_layers_ready_tasks_jit_hint_wip_update_and_wide_scope_warning(self) -> None:
+        (self.repo / "src").mkdir(parents=True, exist_ok=True)
+        for name in ("t0.py", "t1.py", "t2.py", "t3.py", "t4.py", "t5.py"):
+            (self.repo / "src" / name).write_text("x = 1\n", encoding="utf-8")
+
+        p_init = self.run_plan({
+            "init": {"project": "dag-fanout", "depth": 1, "vcs": "fs", "repo_dir": str(self.repo), "code_roots": ["src"]},
+            "milestones": [{"id": "M1", "title": "Fanout Wave", "active": True}],
+            "requirements": [{"id": "REQ-1", "kind": "must", "title": "Parallel pipeline"}],
+            "lock_request": {"goal": "Build fanout pipeline"},
+            "tasks": [
+                {"id": "T0", "milestone": "M1", "title": "Contracts", "files": ["src/"], "reqs": ["REQ-1"]},
+                {"id": "T1", "milestone": "M1", "title": "Leaf 1", "files": ["src/t1.py"], "deps": ["T0"], "reqs": ["REQ-1"]},
+                {"id": "T2", "milestone": "M1", "title": "Leaf 2", "files": ["src/t2.py"], "deps": ["T0"], "reqs": ["REQ-1"]},
+                {"id": "T3", "milestone": "M1", "title": "Leaf 3", "files": ["src/t3.py"], "deps": ["T0"], "reqs": ["REQ-1"]},
+                {"id": "T4", "milestone": "M1", "title": "Leaf 4", "files": ["src/t4.py"], "deps": ["T0"], "reqs": ["REQ-1"]},
+                {"id": "T5", "milestone": "M1", "title": "Integrate", "files": ["src/t5.py"], "deps": ["T1", "T2", "T3", "T4"], "reqs": ["REQ-1"]},
+            ],
+        })
+        self.assertEqual(p_init.returncode, 0, msg=p_init.stderr)
+        init_out = json.loads(p_init.stdout)
+        self.assertTrue(any("[scope]" in w for w in init_out.get("warnings") or []))
+
+        # Narrow T0 from entire code_root 'src/' to 'src/t0.py'; [scope] warning clears
+        p_narrow = self.run_plan({"tasks": [{"id": "T0", "op": "update", "files": ["src/t0.py"]}]})
+        self.assertEqual(p_narrow.returncode, 0, msg=p_narrow.stderr)
+        self.assertFalse(any("[scope]" in w for w in json.loads(p_narrow.stdout).get("warnings") or []))
+
+        v0 = self.run_cli("view", "--active", "--json")
+        self.assertEqual(v0.returncode, 0, msg=v0.stderr)
+        v0_out = json.loads(v0.stdout)
+        self.assertEqual([r["id"] for r in v0_out["ready_tasks"]], ["T0"])
+        self.assertEqual(v0_out["ready_tasks"][0]["blocks_count"], 5)
+        self.assertEqual(v0_out["max_parallel_width"], 4)
+        self.assertEqual(
+            v0_out["parallel_layers"],
+            [
+                {"layer": 0, "tasks": ["T0"]},
+                {"layer": 1, "tasks": ["T1", "T2", "T3", "T4"]},
+                {"layer": 2, "tasks": ["T5"]},
+            ],
+        )
+
+        # Complete T0; gate JIT hint should announce parallel ready batch T1..T4
+        self.assertEqual(self.run_cli("spawn", "--worker", "impl-0", "--role", "implementer", "--model", "gemini-2.5-pro", "--task", "T0", "--bind-owner").returncode, 0)
+        self.assertEqual(self.run_cli("spawn", "--worker", "ver-0", "--role", "verifier", "--model", "claude-sonnet-4", "--task", "T0").returncode, 0)
+        self.assertEqual(self.run_cli("verify", "--task", "T0", "--cmd", f'"{sys.executable}" -B -c "print(\'1 passed\')"').returncode, 0)
+        p_gate0 = self.run_cli("gate", "--task", "T0", "--reviewer", "ver-0", "--result", "pass", "--complete", "--kill-worker", "--seq", "1")
+        self.assertEqual(p_gate0.returncode, 0, msg=p_gate0.stderr)
+        self.assertIn("ready to swarm in parallel now", p_gate0.stderr)
+
+        v1 = self.run_cli("view", "--active", "--json")
+        self.assertEqual(v1.returncode, 0, msg=v1.stderr)
+        self.assertEqual([r["id"] for r in json.loads(v1.stdout)["ready_tasks"]], ["T1", "T2", "T3", "T4"])
+
+        # Default wip_author=3 blocks 4 concurrent in_progress leaves; explicit runtime wip_limits update unblocks them
+        p_wip_fail = self.run_plan({
+            "tasks": [{"id": tid, "op": "status", "status": "in_progress"} for tid in ("T1", "T2", "T3", "T4")],
+        })
+        self.assertEqual(p_wip_fail.returncode, 1)
+        self.assertIn("WIP author limit exceeded", p_wip_fail.stderr)
+
+        p_wip_ok = self.run_plan({
+            "wip_limits": {"author": 4, "review": 3, "reason": "Wave M1 has 4 disjoint independent leaves"},
+            "tasks": [{"id": tid, "op": "status", "status": "in_progress"} for tid in ("T1", "T2", "T3", "T4")],
+        })
+        self.assertEqual(p_wip_ok.returncode, 0, msg=p_wip_ok.stderr)
+        self.assertEqual(json.loads(p_wip_ok.stdout)["wip_limits"], {"author": 4, "review": 3})
 
 
 if __name__ == "__main__":

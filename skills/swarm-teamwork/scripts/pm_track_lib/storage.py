@@ -782,6 +782,36 @@ def emit_jit_hints(
                 f"Next: Re-evaluate open milestone(s) {', '.join(open_mids)} against wave findings via 'pm_track.py plan' before activating the next wave."
             )
 
+    if context in ("plan", "gate"):
+        active_ms = {
+            mid for mid, ms in milestones.items()
+            if isinstance(ms, dict) and not is_milestone_closed(ms) and not is_milestone_dropped(ms)
+        }
+        wip = data.get("wip_limits") if isinstance(data.get("wip_limits"), dict) else {}
+        wip_a = int(wip.get("author", 3))
+        in_prog = sum(
+            1 for t in tasks.values()
+            if isinstance(t, dict) and not is_task_inactive(t) and t.get("milestone") not in dropped_ms and t.get("status") == "in_progress"
+        )
+        slots = (wip_a - in_prog) if wip_a > 0 else 999
+        if slots >= 2:
+            ready_tids = sorted(
+                tid for tid, t in tasks.items()
+                if isinstance(t, dict)
+                and t.get("milestone") in active_ms
+                and t.get("status") == "todo"
+                and all(
+                    isinstance(tasks.get(d), dict) and (is_task_inactive(tasks[d]) or tasks[d].get("status") == "done")
+                    for d in (t.get("deps") or [])
+                )
+            )
+            if len(ready_tids) >= 2:
+                batch = ready_tids[:slots]
+                hints.append(
+                    f"Next: {len(ready_tids)} independent task(s) are ready to swarm in parallel now ({', '.join(batch)}); "
+                    "launch them in one batch within wip_limits."
+                )
+
     done_owners = {str(t.get("owner_worker") or "").strip() for t in tasks.values() if isinstance(t, dict) and t.get("status") == "done" and str(t.get("owner_worker") or "").strip()}
     busy_owners = {
         str(t.get("owner_worker") or "").strip()

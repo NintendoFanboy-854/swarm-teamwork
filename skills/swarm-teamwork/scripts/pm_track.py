@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swarm Teamwork v2.1.0 lifecycle CLI (7 commands, Python 3.10+ stdlib only)."""
+"""Swarm Teamwork v2.1.1 lifecycle CLI (7 commands, Python 3.10+ stdlib only)."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="pm_track.py",
-        description="Swarm Teamwork v2.1.0 lifecycle CLI: probe, plan, spawn, verify, gate, close-wave, view.",
+        description="Swarm Teamwork v2.1.1 lifecycle CLI: probe, plan, spawn, verify, gate, close-wave, view.",
         allow_abbrev=False,
     )
     parser.add_argument("-f", "--file", default="schedule.json", help="Path to schedule.json state file.")

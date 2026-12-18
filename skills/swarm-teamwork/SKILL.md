@@ -6,7 +6,7 @@ description: >-
 disable-model-invocation: true
 ---
 
-# Swarm Teamwork Coordinator (v2.1.0)
+# Swarm Teamwork Coordinator (v2.1.1)
 
 Live-model workers (`schema_version` 5; clean init only, zero legacy migration; `pm_track.py --help`: `probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`).
 
@@ -52,8 +52,8 @@ Read `setup-models-and-env.md` on every call (including `[skip-interview]`):
 
 See `lead-guide.md`:
 
-1. **Plan**: Treat plans as revisable hypotheses (detail only the active wave, keep later milestones coarse). Update, reopen, or prune via `pm_track.py plan --json ...` after `M0`, blockers, or wave closes.
-2. **Spawn**: Register worker, stage isolated deliverables if applicable, and emit localized brief + `board_pointer` in one call via `pm_track.py spawn`; spawn via `swarm{action:"add"}` using `board_pointer`, set `title`, print `open_board`, and `swarm_wait`. Always spawn a fresh `monitor-m{N}` per wave.
+1. **Plan**: Treat plans as revisable hypotheses (detail only the active wave, keep later milestones coarse). Align wave topology to task coupling: decompose decouplable work into `contracts/interfaces -> disjoint parallel leaf tasks -> integration`, keep strongly coupled sequential logic serial, and adjust `wip_limits` via `pm_track.py plan` (or raise `depth`) when quotas and `--resource-lock` permit higher concurrency rather than merging independent units into mega-tasks. Update, reopen, or prune via `pm_track.py plan --json ...` after `M0`, blockers, or wave closes.
+2. **Spawn**: Inspect `pm_track.py view --active` for `ready_tasks` and `parallel_layers`, and launch independent ready tasks in one parallel batch within `wip_limits`. Register each worker, stage isolated deliverables if applicable, and emit localized brief + `board_pointer` in one call via `pm_track.py spawn`; spawn via `swarm{action:"add"}` using `board_pointer`, set `title`, print `open_board`, and `swarm_wait`. Always spawn a fresh `monitor-m{N}` per wave.
 3. **Verify and Gate**: Run tests, registered baseline checks (`--baseline`), adversarial probes, `--resource-lock` serialized compute, and AST diagnostics via `pm_track.py verify`. Record reviews, resolve challenges, and complete tasks via `pm_track.py gate` (enforces host transcript audit, `code_roots`/Git diff, always-on `frozen_paths` SHA-256, and orthogonal `review_lenses`).
 4. **Changes and Reality Conflicts**: Only `coordinator` runs `lock_request` (`amend_goal` with authorizing user message sequence `user_seq`), requirement updates, or `clear_user_decision` (unlocking an `escalate-user` conflict after user decision with `user_seq`). On `needs_arch_challenge` or `blocked` reality conflicts, spawn a fresh `challenger` and run `pm_track.py gate --task <tid> --challenger <w> --decision <continue|replan|escalate-user> --reason <text>` (passing `--review-file <path>` for `escalate-user`). On `escalate-user`, stop workarounds and present reproduced evidence and options to the user.
 5. **Close Wave**: Destroy wave workers and `monitor-m{N}` bottom up (`swarm{action:"kill"}` + `spawn --worker <csv> --kill`; for aborted zero-contribution workers replaced cleanly, use `spawn --worker <w> --kill --discard --reason <text>`), then run `pm_track.py close-wave --milestone <mid> --seq <seq>` (monotonic wave sequence number) to audit wave transcripts, check `frozen_paths`, archive `archive/<mid>/schedule_slice.json`, backfill DAG cost and model stats, and write `HANDOFF.md` and `PROGRESS.md`.

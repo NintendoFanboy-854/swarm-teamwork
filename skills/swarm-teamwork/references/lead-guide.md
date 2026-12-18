@@ -1,13 +1,13 @@
-# Wave Lead Guide (v2.1.0)
+# Wave Lead Guide (v2.1.1)
 
 For `program-lead`, `orch-m{N}`, `lead-<area>`, and Block B `coordinator`. Run `pm_track.py <cmd> --help` (`probe`, `plan`, `spawn`, `verify`, `gate`, `close-wave`, `view`). Escalate requirement or goal edits to `@coordinator`.
 
 ## 1. Planning and Spawning
 
-- Inspect state with `pm_track.py view --active` (`--milestone`, `--task`, `--stats`, `--validate`), not by reading `schedule.json` directly.
-- Treat plans as revisable hypotheses: detail only the active wave, keep parallel `files` disjoint (`competitive_group` for A/B variants), and serialize shared files with `deps`.
-- Use `pm_track.py plan --json <json|file>` to configure tasks (`review_lenses`, `required_metrics`, `resource_lock`, `require_adversarial`, `require_cold_review`), metric bounds (`metrics`), optional `baseline_cmd`, and `code_roots` / `frozen_paths`.
-- Register workers, stage isolated blind-review deliverables (`--sources`), and generate localized briefs in one atomic call via `pm_track.py spawn`; pass the returned `board_pointer` to `swarm{action:"add"}`. Spawn a fresh `monitor-m{N}` for every wave.
+- Inspect state, `ready_tasks`, and `parallel_layers` with `pm_track.py view --active` (`--milestone`, `--task`, `--stats`, `--validate`), not by reading `schedule.json` directly.
+- Treat plans as revisable hypotheses and align wave decomposition to task coupling: detail only the active wave; split decouplable modules, cases, extractors, figures, or test suites into `contracts/interfaces -> disjoint parallel leaves -> integration` (`competitive_group` for A/B variants); keep tightly coupled sequential logic serial rather than forcing artificial splits; never claim a whole `code_roots` directory on one task when sub-units can run in parallel.
+- Use `pm_track.py plan --json <json|file>` to configure tasks (`review_lenses`, `required_metrics`, `resource_lock`, `require_adversarial`, `require_cold_review`), metric bounds (`metrics`), optional `baseline_cmd`, `code_roots` / `frozen_paths`, and runtime `wip_limits` (raise `wip_limits` or `depth` when vendor quotas and `--resource-lock` support wider fan-out, rather than collapsing independent tasks into mega-workers).
+- Launch ready independent tasks from `view --active` (`ready_tasks`) together in parallel batches within `wip_limits`. Register workers, stage isolated blind-review deliverables (`--sources`), and generate localized briefs in one atomic call via `pm_track.py spawn`; pass the returned `board_pointer` to `swarm{action:"add"}`. Spawn a fresh `monitor-m{N}` for every wave.
 - Respect deterministic role reuse boundaries: zero cross-task or cross-lens reviewer reuse; authors may be reused serially within the same wave only on overlapping `files` or direct `deps` and never across waves or after an architecture challenge.
 - Cite contract and equation locators verbatim rather than paraphrasing formulas or indexing; scrub internal code identifiers, raw CSV column headers, and shorthand from external deliverable briefs.
 - Upstream solver or code conservation checks never exempt downstream extractors, figures, tables, or headline claims from primary-data and cross-observable checks.
